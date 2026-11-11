@@ -878,7 +878,7 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.sort_by_key(|f| std::cmp::Reverse(f.0));
         self.scene_files = files.into_iter().map(|(_, n)| n).collect();
     }
 
@@ -1175,7 +1175,8 @@ impl App {
             JointKind::Revolute { motor, friction_torque } => {
                 ui.text(&format!("PIN: BODY {} TO {}", j.body_b, j.body_a.map_or("WORLD".into(), |a| format!("BODY {a}"))), COL_TEXT);
                 let mut f = friction_torque;
-                if { let txt = format!("{f:.0} NM"); ui.slider("BEARING FRICTION", &mut f, 0.1, 5000.0, true, &txt) } {
+                let txt = format!("{f:.0} NM");
+                if ui.slider("BEARING FRICTION", &mut f, 0.1, 5000.0, true, &txt) {
                     self.grid.set_joint_friction(k, f);
                 }
                 let mut on = motor.is_some();
@@ -1196,7 +1197,8 @@ impl App {
             JointKind::Prismatic { friction_force, .. } => {
                 ui.text(&format!("SLIDE: BODY {}", j.body_b), COL_TEXT);
                 let mut f = friction_force;
-                if { let txt = format!("{f:.0} N"); ui.slider("SLIDE FRICTION", &mut f, 0.1, 5000.0, true, &txt) } {
+                let txt = format!("{f:.0} N");
+                if ui.slider("SLIDE FRICTION", &mut f, 0.1, 5000.0, true, &txt) {
                     self.grid.set_joint_friction(k, f);
                 }
             }

@@ -188,7 +188,7 @@ impl GpuTransport {
             pass.set_pipeline(&self.to_soa);
             pass.dispatch_workgroups(gc, 1, 1);
             for sub in 0..inp.n_sub {
-                let bg = if sub % 2 == 0 { &b.bind_ab } else { &b.bind_ba };
+                let bg = if sub.is_multiple_of(2) { &b.bind_ab } else { &b.bind_ba };
                 pass.set_bind_group(0, bg, &[]);
                 pass.set_pipeline(&self.faces);
                 pass.dispatch_workgroups(gf, 1, 1);
@@ -198,11 +198,11 @@ impl GpuTransport {
                 pass.dispatch_workgroups(gc, 1, 1);
             }
             // Wynik SoA (sa przy parzystej liczbie podkroków) → AoS w drugim buforze.
-            pass.set_bind_group(0, if inp.n_sub % 2 == 0 { &b.bind_ab } else { &b.bind_ba }, &[]);
+            pass.set_bind_group(0, if inp.n_sub.is_multiple_of(2) { &b.bind_ab } else { &b.bind_ba }, &[]);
             pass.set_pipeline(&self.to_aos);
             pass.dispatch_workgroups(gc, 1, 1);
         }
-        let result = if inp.n_sub % 2 == 0 { &b.sb } else { &b.sa };
+        let result = if inp.n_sub.is_multiple_of(2) { &b.sb } else { &b.sa };
         let bytes = (w * h * NQ * 4) as u64;
         enc.copy_buffer_to_buffer(result, 0, &b.staging, 0, bytes);
         self.queue.submit(Some(enc.finish()));
