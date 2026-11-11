@@ -2601,3 +2601,76 @@ fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
     assert!((wa - wb).abs() < 0.05 * wa.abs().max(1.0), "crank speed differs: {wa} vs {wb}");
 }
 
+
+// ── M8: testy akceptacyjne silników (wolne — uruchamiać z --ignored) ──
+
+fn accept_engine(diesel: bool, remove_spark: bool, ticks: usize, remove_starter_at: Option<usize>) -> (Vec<f32>, usize) {
+    let mut sc = if diesel { crate::scenes::engine_diesel() } else { crate::scenes::engine_otto() };
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    if remove_spark {
+        let k = g.automation_rules().iter().position(|r| matches!(r.actuator, crate::simulation::automation::Actuator::Spark { .. })).expect("spark rule");
+        g.remove_automation_rule(k);
+    }
+    let mut rpm = Vec::with_capacity(ticks);
+    let mut fires = 0usize;
+    let mut was_hot = false;
+    for t in 0..ticks {
+        if Some(t) == remove_starter_at {
+            let k = g.automation_rules().iter().position(|r| matches!(r.actuator, crate::simulation::automation::Actuator::JointMotor { .. })).expect("starter rule");
+            g.remove_automation_rule(k);
+        }
+        g.step(1.0 / 60.0);
+        let w = g.body_kinematics(sc.flywheel).unwrap().3;
+        rpm.push(w * 60.0 / std::f32::consts::TAU);
+        // Zapłon: komórka w komorze powyżej 1500 K.
+        let tmax = (111..=130).flat_map(|x| (135..180).map(move |y| (x, y))).filter(|&(x, y)| g.gas_open(g.idx(x, y))).map(|(x, y)| g.temperature_at(x, y)).fold(0.0f32, f32::max);
+        let hot = tmax > 1500.0;
+        if hot && !was_hot {
+            fires += 1;
+        }
+        was_hot = hot;
+        if t % 60 == 0 {
+            println!("t={t} rpm={:.0} fires={fires} cyl Tmax={tmax:.0}", rpm[t]);
+        }
+    }
+    (rpm, fires)
+}
+
+#[test]
+#[ignore]
+fn accept_otto_keeps_running_without_starter() {
+    let (rpm, fires) = accept_engine(false, false, 900, Some(200));
+    let tail = &rpm[600..];
+    let min = tail.iter().copied().fold(f32::MAX, f32::min);
+    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+    println!("fires={fires} tail mean rpm={mean:.0} min={min:.0}");
+    assert!(fires >= 3, "engine should fire repeatedly, fires={fires}");
+    assert!(mean > 60.0 && min > 20.0, "engine should keep turning without the starter: mean {mean}, min {min}");
+}
+
+#[test]
+#[ignore]
+fn accept_otto_without_spark_does_not_start() {
+    // Rozrusznik kręci 5 s, potem zostaje odłączony: bez iskry nie ma
+    // zapłonu (benzyna przy tym sprężeniu nie zapala się sama) i wał staje.
+    let (rpm, fires) = accept_engine(false, true, 600, Some(300));
+    let tail = &rpm[480..];
+    // Wał może się jeszcze kołysać na sprężynie gazowej (zamknięte zawory),
+    // ale nie obraca się: średnia prędkość ze znakiem ≈ 0.
+    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+    println!("fires={fires} tail mean rpm={mean:.1}");
+    assert_eq!(fires, 0, "petrol must not ignite without a spark at this compression");
+    assert!(mean.abs() < 10.0, "without the starter the crank must not keep rotating: mean rpm {mean}");
+}
+
+#[test]
+#[ignore]
+fn accept_diesel_ignites_by_compression() {
+    let (rpm, fires) = accept_engine(true, false, 600, None);
+    let max = rpm.iter().copied().fold(f32::MIN, f32::max);
+    println!("fires={fires} max rpm={max:.0}");
+    assert!(fires >= 1, "diesel should self-ignite");
+    assert!(max > 80.0, "combustion should drive the crank above starter speed, max {max}");
+}
+
