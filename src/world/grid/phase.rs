@@ -180,8 +180,13 @@ impl Grid {
     /// gazem; jej objętość wypełnia gaz od sąsiadów (masa zachowana —
     /// każdy gazowy sąsiad oddaje część swojego gazu).
     pub(super) fn convert_to_gas_from_neighbors(&mut self, i: usize) {
+        self.convert_to_gas_from_neighbors_as(i, Material::Empty);
+    }
+
+    /// Jak wyżej, z wybranym materiałem gazowym (np. otwarty zawór).
+    pub(super) fn convert_to_gas_from_neighbors_as(&mut self, i: usize, gas_material: Material) {
         let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
-        self.material[i] = Material::Empty;
+        self.material[i] = gas_material;
         self.fuel_fraction[i] = 0.0;
         self.composition[i] = EMPTY_COMPOSITION;
         self.latent_energy_buffer[i] = 0.0;

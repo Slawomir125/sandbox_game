@@ -10,17 +10,30 @@ impl Grid {
 
     pub fn add_automation_rule(&mut self, rule: AutomationRule) {
         self.automation_rules.push(rule);
+        self.automation_prev.push(false);
+    }
+
+    #[allow(dead_code)]
+    pub fn automation_rules(&self) -> &[AutomationRule] {
+        &self.automation_rules
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_automation_rule(&mut self, idx: usize) {
+        if idx < self.automation_rules.len() {
+            self.automation_rules.remove(idx);
+            self.automation_prev.remove(idx);
+        }
     }
 
     pub fn step_automation(&mut self, dt: f32) {
-        // Reguły skopiowane na bok: apply_actuator potrzebuje &mut self, więc
-        // trzymanie pożyczonego &self.automation_rules podczas iteracji by
-        // się z tym pogryzło. Wszystkie warianty tu są Copy, więc to tanie.
         let rules = self.automation_rules.clone();
-        for rule in &rules {
+        for (k, rule) in rules.iter().enumerate() {
             let value = self.read_sensor(&rule.sensor);
             let active = rule.mode.is_active(value, rule.threshold);
-            self.apply_actuator(&rule.actuator, active, dt);
+            let rising = active && !self.automation_prev[k];
+            self.automation_prev[k] = active;
+            self.apply_actuator_edge(&rule.actuator, active, rising, dt);
         }
     }
 
@@ -31,23 +44,33 @@ impl Grid {
             Sensor::LiquidLevel { x, y_top, y_bottom } => {
                 let (lo, hi) = (y_top.min(y_bottom), y_top.max(y_bottom));
                 let total = hi - lo + 1;
-                let filled = (lo..=hi).filter(|&y| self.material_at(x, y) == Material::Water).count();
+                let filled = (lo..=hi).filter(|&y| is_liquid(self.material_at(x, y))).count();
                 filled as f32 / total as f32
             }
+            Sensor::BodyAngle { body } => self
+                .rotating_bodies
+                .get(body)
+                .map(|b| b.angle.to_degrees().rem_euclid(360.0))
+                .unwrap_or(0.0),
+            Sensor::BodyRpm { body } => self
+                .rotating_bodies
+                .get(body)
+                .map(|b| b.angular_vel * 60.0 / std::f32::consts::TAU)
+                .unwrap_or(0.0),
+            Sensor::BodyPositionX { body } => self.rotating_bodies.get(body).map(|b| b.pos_x).unwrap_or(0.0),
+            Sensor::BodyPositionY { body } => self.rotating_bodies.get(body).map(|b| b.pos_y).unwrap_or(0.0),
         }
     }
 
+    /// Siłownik bez informacji o zboczu (dla testów / prostych wywołań).
+    #[allow(dead_code)]
     pub(super) fn apply_actuator(&mut self, actuator: &Actuator, active: bool, dt: f32) {
+        self.apply_actuator_edge(actuator, active, active, dt);
+    }
+
+    pub(super) fn apply_actuator_edge(&mut self, actuator: &Actuator, active: bool, rising: bool, dt: f32) {
         match *actuator {
-            Actuator::Valve { x, y } => {
-                if active {
-                    self.set_material(x, y, Material::Wall);
-                } else if self.material_at(x, y) == Material::Wall {
-                    // Otwórz TYLKO jeśli to zawór tu wcześniej postawił Wall —
-                    // nie ruszamy ściany, która i tak tam zawsze była.
-                    self.set_material(x, y, Material::Empty);
-                }
-            }
+            Actuator::Valve { x, y } => self.set_valve_group(x, y, active),
             Actuator::Heater { x, y, radius, power_watts } => {
                 if !active {
                     return;
@@ -61,8 +84,7 @@ impl Grid {
                             continue;
                         }
                         let (nx, ny) = (xi + dx, yi + dy);
-                        if nx >= 0 && ny >= 0 && (nx as usize) < self.width && (ny as usize) < self.height
-                        {
+                        if nx >= 0 && ny >= 0 && (nx as usize) < self.width && (ny as usize) < self.height {
                             targets.push(self.idx(nx as usize, ny as usize));
                         }
                     }
@@ -72,11 +94,9 @@ impl Grid {
                 }
                 let power_per_cell = power_watts / targets.len() as f32;
                 for i in targets {
-                    let props = properties(self.material[i]);
-                    let mass = props.density * combustion::CELL_VOLUME_M3;
-                    let heat_capacity = mass * props.specific_heat;
-                    if heat_capacity > 0.0 {
-                        self.temperature[i] += power_per_cell * dt / heat_capacity;
+                    let c = self.cell_heat_capacity(i) as f32;
+                    if c > 0.0 {
+                        self.temperature[i] += power_per_cell * dt / c;
                     }
                 }
             }
@@ -92,8 +112,7 @@ impl Grid {
                             continue;
                         }
                         let (nx, ny) = (xi + dx, yi + dy);
-                        if nx >= 0 && ny >= 0 && (nx as usize) < self.width && (ny as usize) < self.height
-                        {
+                        if nx >= 0 && ny >= 0 && (nx as usize) < self.width && (ny as usize) < self.height {
                             let i = self.idx(nx as usize, ny as usize);
                             if properties(self.material[i]).is_gas {
                                 self.set_cell_face_velocity(nx as usize, ny as usize, vx, vy);
@@ -102,6 +121,156 @@ impl Grid {
                     }
                 }
             }
+            Actuator::Spark { x, y } => {
+                if rising {
+                    self.fire_spark(x, y);
+                }
+            }
+            Actuator::Injector { x, y, nozzle_area_mm2, rail_pressure_bar } => {
+                if active {
+                    self.inject_fuel(x, y, nozzle_area_mm2, rail_pressure_bar, dt);
+                }
+            }
+            Actuator::JointMotor { joint, speed_rad_s, max_torque } => {
+                let motor = active.then_some(crate::simulation::joints::Motor { speed_rad_s, max_torque });
+                self.set_joint_motor(joint, motor);
+            }
         }
+    }
+
+    /// Otwiera/zamyka spójną grupę komórek zaworu zawierającą (x, y).
+    pub fn set_valve_group(&mut self, x: usize, y: usize, open: bool) {
+        let start = self.idx(x, y);
+        if !matches!(self.material[start], Material::Valve | Material::ValveOpen) {
+            return;
+        }
+        let mut group = vec![start];
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(start);
+        let mut k = 0;
+        while k < group.len() && group.len() < 256 {
+            let i = group[k];
+            k += 1;
+            let (cx, cy) = ((i % self.width) as isize, (i / self.width) as isize);
+            for (nx, ny) in [(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)] {
+                if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                    continue;
+                }
+                let n = ny as usize * self.width + nx as usize;
+                if matches!(self.material[n], Material::Valve | Material::ValveOpen) && seen.insert(n) {
+                    group.push(n);
+                }
+            }
+        }
+        for i in group {
+            let (cx, cy) = (i % self.width, i / self.width);
+            match (self.material[i], open) {
+                (Material::Valve, true) => {
+                    self.convert_to_gas_from_neighbors_as(i, Material::ValveOpen);
+                    self.wake_cell(cx, cy);
+                }
+                (Material::ValveOpen, false) => {
+                    // Gaz z zamykanej komórki do otwartych sąsiadów.
+                    let nbs: Vec<usize> = self
+                        .open_gas_neighbors_pub(i)
+                        .into_iter()
+                        .filter(|&n| self.material[n] != Material::ValveOpen)
+                        .collect();
+                    let cnt = nbs.len();
+                    for (c, n) in nbs.into_iter().enumerate() {
+                        self.move_gas(i, n, 1.0 / (cnt - c) as f32);
+                    }
+                    self.material[i] = Material::Valve;
+                    self.gas[i] = species::NO_GAS;
+                    self.pressure[i] = 0.0;
+                    self.set_cell_face_velocity(cx, cy, 0.0, 0.0);
+                    self.wake_cell(cx, cy);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Gorące jądro zapłonu w gazie przy świecy: gaz doprowadzony do
+    /// 1500 K (energia liczona z jego pojemności cieplnej) i oznaczony jako
+    /// zapalony.
+    pub fn fire_spark(&mut self, x: usize, y: usize) {
+        const KERNEL_T: f32 = 1500.0;
+        let (xi, yi) = (x as isize, y as isize);
+        for (nx, ny) in [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)] {
+            if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                continue;
+            }
+            let n = self.idx(nx as usize, ny as usize);
+            if !self.gas_open(n) {
+                continue;
+            }
+            let t = self.temperature[n];
+            if t < KERNEL_T {
+                // Dokładnie: E(1500 K) − E(T) (c_v rośnie z temperaturą).
+                let de = species::internal_energy(&self.gas[n], KERNEL_T as f64)
+                    - species::internal_energy(&self.gas[n], t as f64);
+                self.add_gas_energy(n, de * combustion::CELL_VOLUME_M3 as f64);
+            }
+            self.ignition_progress[n] = self.ignition_progress[n].max(1.0);
+            self.wake_cell(nx as usize, ny as usize);
+        }
+    }
+
+    /// Wtrysk: paliwo ciekłe z sąsiedniej komórki → krople w sąsiednim gazie.
+    fn inject_fuel(&mut self, x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32, dt: f32) {
+        const DISCHARGE_COEFFICIENT: f64 = 0.7;
+        let (xi, yi) = (x as isize, y as isize);
+        let mut supply = None;
+        let mut target = None;
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+            let (nx, ny) = (xi + dx, yi + dy);
+            if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                continue;
+            }
+            let n = self.idx(nx as usize, ny as usize);
+            if matches!(self.material[n], Material::Gasoline | Material::Diesel) && supply.is_none() {
+                supply = Some((n, dx, dy));
+            }
+        }
+        let Some((s, sdx, sdy)) = supply else { return };
+        // Dysza po przeciwnej stronie niż zasilanie, a jeśli tam nie ma
+        // gazu — dowolny gazowy sąsiad.
+        let mut candidates = vec![(-sdx, -sdy)];
+        candidates.extend([(-1, 0), (1, 0), (0, -1), (0, 1)]);
+        for (dx, dy) in candidates {
+            let (nx, ny) = (xi + dx, yi + dy);
+            if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                continue;
+            }
+            let n = self.idx(nx as usize, ny as usize);
+            if self.gas_open(n) {
+                target = Some(n);
+                break;
+            }
+        }
+        let Some(t) = target else { return };
+        let fuel = self.material[s];
+        let rho_l = properties(fuel).density as f64;
+        let dp = rail_pressure_bar as f64 * 1.0e5 - self.cell_gas_pressure(t);
+        if dp <= 0.0 {
+            return; // przeciwciśnienie w cylindrze wyższe niż ciśnienie wtrysku
+        }
+        let area = nozzle_area_mm2 as f64 * 1.0e-6;
+        let mdot = DISCHARGE_COEFFICIENT * area * (2.0 * rho_l * dp).sqrt();
+        let v = combustion::CELL_VOLUME_M3 as f64;
+        let available = self.fuel_fraction[s].max(0.0) as f64 * rho_l * v;
+        let m = (mdot * dt as f64).min(available);
+        if m <= 0.0 {
+            return;
+        }
+        self.fuel_fraction[s] -= (m / (rho_l * v)) as f32;
+        let mist = if fuel == Material::Gasoline { Species::GasolineMist } else { Species::DieselMist };
+        let t_fuel = self.temperature[s] as f64;
+        self.add_species_mass(t, mist, m, t_fuel, 0.0);
+        if self.fuel_fraction[s] < 1e-4 {
+            self.convert_to_gas_from_neighbors(s);
+        }
+        self.wake_cell(x, y);
     }
 }

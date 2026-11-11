@@ -61,6 +61,8 @@ pub struct Grid {
     heat_release: Vec<f32>,
     /// Reguły automatyki (krok 8): czujnik -> próg -> siłownik.
     automation_rules: Vec<AutomationRule>,
+    /// Stan aktywności każdej reguły w poprzednim ticku (zbocza sygnału).
+    automation_prev: Vec<bool>,
     /// Skład gazu: gęstości cząstkowe gatunków [kg/m³] (patrz
     /// `simulation::species`). Niezerowe tylko w komórkach gazowych.
     gas: Vec<GasState>,
@@ -179,6 +181,7 @@ impl Grid {
             ignition_progress: vec![0.0; width * height],
             heat_release: vec![0.0; width * height],
             automation_rules: Vec::new(),
+            automation_prev: Vec::new(),
             gas: vec![species::NO_GAS; width * height],
             face_u: vec![0.0; (width + 1) * height],
             face_v: vec![0.0; width * (height + 1)],

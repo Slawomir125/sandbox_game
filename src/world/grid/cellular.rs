@@ -326,8 +326,8 @@ impl Grid {
             for reach in 1..=max_spread {
                 let tx = xi + dx * reach;
                 let tm = self.material_i(tx, yi);
-                if !properties(tm).is_gas { break; } // zablokowane — nie przelatujemy przez ściany
-                if reach == max_spread || !properties(self.material_i(tx + dx, yi)).is_gas {
+                if !Self::open_for_movers(tm) { break; } // zablokowane — nie przelatujemy przez ściany
+                if reach == max_spread || !Self::open_for_movers(self.material_i(tx + dx, yi)) {
                     // To jest najdalszy osiągalny pusty cel (albo granica skanu)
                     self.swap_all(xi, yi, tx, yi);
                     moved = true;
@@ -388,9 +388,15 @@ impl Grid {
         count
     }
 
+    /// Gaz, w który może wejść ciecz/sypki materiał (otwarty zawór nie —
+    /// zamiana miejsc przesunęłaby sam zawór).
+    pub(super) fn open_for_movers(m: Material) -> bool {
+        properties(m).is_gas && m != Material::ValveOpen
+    }
+
     pub(super) fn can_displace(mover: Material, other: Material) -> bool {
         if properties(other).is_gas {
-            return true;
+            return Self::open_for_movers(other);
         }
         let other_props = properties(other);
         other_props.movable && properties(mover).density > other_props.density

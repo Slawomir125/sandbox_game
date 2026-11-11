@@ -35,6 +35,17 @@ pub enum Material {
     /// Olej napędowy — mało lotna ciecz (surogat: n-dodekan), łatwy
     /// samozapłon oparów (wysoka liczba cetanowa).
     Diesel = 18,
+    /// Zawór gazowy — zamknięty (stalowy grzybek, nieprzepuszczalny).
+    /// Otwierany sygnałem automatyki (siłownik Valve) → `ValveOpen`.
+    Valve = 19,
+    /// Zawór gazowy otwarty — komórka przepuszcza gaz (zachowuje się jak
+    /// gaz), ale pamięta, że jest zaworem i może się z powrotem zamknąć.
+    ValveOpen = 20,
+    /// Świeca zapłonowa — na sygnał tworzy gorące jądro zapłonu w gazie obok.
+    SparkPlug = 21,
+    /// Wtryskiwacz (pompowtryskiwacz) — na sygnał rozpyla ciekłe paliwo z
+    /// sąsiedniej komórki do gazu po drugiej stronie.
+    Injector = 22,
 }
 
 /// Ciecze: poruszają się automatem cieczy, parują, mogą wrzeć.

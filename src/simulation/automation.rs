@@ -10,44 +10,51 @@
 //! simulation::heat / simulation::combustion (wzory tutaj, dane tam).
 
 /// Odczytuje ciągłą wartość ze świata. Jednostki zależą od typu: K dla
-/// temperatury, Pa dla ciśnienia, 0..1 (ułamek wypełnienia) dla poziomu cieczy.
+/// temperatury, Pa dla ciśnienia, 0..1 dla poziomu cieczy, stopnie [0, 360)
+/// dla kąta bryły, obr/min dla prędkości obrotowej, komórki dla położenia.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // w pełni zaimplementowane i przetestowane; domyślna scena w main.rs używa na razie tylko Temperature
 pub enum Sensor {
     Temperature { x: usize, y: usize },
     Pressure { x: usize, y: usize },
-    /// Ułamek komórek Material::Water w pionowej kolumnie [y_top, y_bottom]
-    /// (włącznie) pod x — "poziom cieczy w zbiorniku" z sekcji 8, ciągły,
-    /// nie binarny pełny/pusty.
+    /// Ułamek komórek cieczy w pionowej kolumnie [y_top, y_bottom] pod x.
     LiquidLevel { x: usize, y_top: usize, y_bottom: usize },
+    /// Kąt bryły w stopniach [0, 360) — "czujnik położenia wału".
+    BodyAngle { body: usize },
+    /// Prędkość obrotowa bryły [obr/min].
+    BodyRpm { body: usize },
+    /// Położenie środka masy bryły [komórki].
+    BodyPositionX { body: usize },
+    BodyPositionY { body: usize },
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // jw. — Valve/Pump przetestowane w world::grid::tests, nieużyte jeszcze w domyślnej scenie
 pub enum Actuator {
-    /// Blokuje przepływ (zamienia komórkę w Wall) gdy aktywny; przywraca
-    /// Empty przy dezaktywacji — ale TYLKO jeśli sam zawór ją tam wcześniej
-    /// postawił (nie nadpisuje np. wody, która organicznie tam wpłynęła przy
-    /// otwartym zaworze).
+    /// Zawór gazowy: aktywny = OTWARTY. Działa na całą spójną grupę komórek
+    /// zaworu (Valve/ValveOpen) zawierającą (x, y).
     Valve { x: usize, y: usize },
-    /// Dodaje energię cieplną komórkom w promieniu, rozłożoną wg RZECZYWISTEJ
-    /// masy cieplnej każdej komórki (masa = gęstość materiału × objętość
-    /// komórki, ciepło właściwe z bazy materiałów) — nie stały przyrost
-    /// temperatury na komórkę.
+    /// Grzałka: energia rozłożona wg rzeczywistej pojemności cieplnej komórek.
     Heater { x: usize, y: usize, radius: isize, power_watts: f32 },
-    /// Wymusza (nadpisuje, nie dodaje) prędkość komórek gazu w promieniu —
-    /// "pompa" z sekcji 8. Nie działa na ciała stałe/ciecze (te i tak nie
-    /// niosą velocity w tym modelu, patrz krok 4).
+    /// Wymusza prędkość gazu w promieniu (wentylator).
     Pump { x: usize, y: usize, radius: isize, vx: f32, vy: f32 },
+    /// Świeca zapłonowa: przy włączeniu sygnału (zbocze) gorące jądro
+    /// zapłonu w gazie przy świecy.
+    Spark { x: usize, y: usize },
+    /// Wtryskiwacz: póki aktywny, rozpyla ciekłe paliwo z sąsiedniej
+    /// komórki; wydatek z równania kryzy ṁ = C_d·A·√(2ρ·Δp).
+    Injector { x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32 },
+    /// Silnik przegubu (np. rozrusznik): aktywny = włączony.
+    JointMotor { joint: usize, speed_rad_s: f32, max_torque: f32 },
 }
 
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)] // ActivateAbove przetestowane, nieużyte jeszcze w domyślnej scenie
 pub enum ThresholdMode {
     /// Siłownik aktywny, gdy wartość czujnika > próg.
     ActivateAbove,
     /// Siłownik aktywny, gdy wartość czujnika < próg.
     ActivateBelow,
+    /// Aktywny w oknie [from, to]; gdy from > to — okno przez zero
+    /// (np. kąt 340°…20°).
+    Window { from: f32, to: f32 },
 }
 
 impl ThresholdMode {
@@ -55,6 +62,13 @@ impl ThresholdMode {
         match self {
             ThresholdMode::ActivateAbove => value > threshold,
             ThresholdMode::ActivateBelow => value < threshold,
+            ThresholdMode::Window { from, to } => {
+                if from <= to {
+                    value >= from && value <= to
+                } else {
+                    value >= from || value <= to
+                }
+            }
         }
     }
 }

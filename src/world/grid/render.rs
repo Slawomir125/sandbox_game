@@ -12,6 +12,12 @@ impl Grid {
                 let base = composition::weighted_liquid_color(&self.composition[i]);
                 crate::materials::tint_with_heat(base, self.temperature[i])
             }
+            Material::ValveOpen => {
+                // Otwarty zawór: kolor gazu przemieszany z kolorem zaworu.
+                let g = self.gas_color(i, visual_smoke_scale);
+                let v = properties(Material::ValveOpen).base_color;
+                [((g[0] as u16 + v[0] as u16) / 2) as u8, ((g[1] as u16 + v[1] as u16) / 2) as u8, ((g[2] as u16 + v[2] as u16) / 2) as u8, 255]
+            }
             m if properties(m).is_gas => self.gas_color(i, visual_smoke_scale),
             _ => crate::materials::color_for(self.material[i], self.temperature[i]),
         }

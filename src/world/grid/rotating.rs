@@ -798,6 +798,10 @@ impl Grid {
         self.pressure[i] = if open_new { self.cell_gas_pressure(i) as f32 } else { 0.0 };
     }
 
+    pub(super) fn open_gas_neighbors_pub(&self, i: usize) -> Vec<usize> {
+        self.open_gas_neighbors(i)
+    }
+
     fn open_gas_neighbors(&self, i: usize) -> Vec<usize> {
         let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
         let mut out = Vec::with_capacity(4);

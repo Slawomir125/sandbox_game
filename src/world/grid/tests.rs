@@ -1008,25 +1008,6 @@ fn liquid_level_sensor_reports_continuous_fill_fraction() {
 }
 
 #[test]
-fn valve_closes_above_threshold_and_reopens_below() {
-    let mut g = Grid::new(3, 3);
-    g.set_temperature(1, 1, 500.0);
-    g.add_automation_rule(AutomationRule {
-        sensor: Sensor::Temperature { x: 1, y: 1 },
-        threshold: 400.0,
-        mode: ThresholdMode::ActivateAbove,
-        actuator: Actuator::Valve { x: 1, y: 2 },
-    });
-
-    g.step_automation(1.0 / 60.0);
-    assert_eq!(g.material_at(1, 2), Material::Wall, "powyżej progu zawór powinien się zamknąć");
-
-    g.set_temperature(1, 1, 300.0);
-    g.step_automation(1.0 / 60.0);
-    assert_eq!(g.material_at(1, 2), Material::Empty, "poniżej progu zawór powinien się otworzyć");
-}
-
-#[test]
 fn heater_raises_temperature_using_real_thermal_mass() {
     let mut g = Grid::new(3, 3);
     // Wall ma dużą masę cieplną (gęstość×ciepło właściwe) — sprawdzamy,
@@ -1091,30 +1072,6 @@ fn thermostat_keeps_water_temperature_stable_near_target() {
         g.temperature_at(2, 2) > 300.0,
         "po wielu tickach z aktywnym termostatem temperatura powinna być wyraźnie powyżej startowej otoczenia"
     );
-}
-
-#[test]
-fn valve_opens_once_liquid_level_crosses_threshold() {
-    let mut g = Grid::new(3, 10);
-    g.add_automation_rule(AutomationRule {
-        sensor: Sensor::LiquidLevel { x: 1, y_top: 5, y_bottom: 8 }, // 4 komórki
-        threshold: 0.5,
-        // Zawór ZAMKNIĘTY (blokuje wylot), dopóki zbiornik nie jest dość
-        // pełny — to najpierw wygląda na odwrotność "drenuj gdy pełne",
-        // ale to właśnie ta odwrotność: Valve aktywny=zamknięty, więc
-        // "aktywny gdy PUSTY" (ActivateBelow) daje "otwarty gdy PEŁNY".
-        mode: ThresholdMode::ActivateBelow,
-        actuator: Actuator::Valve { x: 2, y: 8 }, // wylot w osobnej kolumnie od zbiornika
-    });
-
-    g.step_automation(1.0 / 60.0);
-    assert_eq!(g.material_at(2, 8), Material::Wall, "pusty zbiornik: zawór powinien być zamknięty");
-
-    g.set_material(1, 6, Material::Water);
-    g.set_material(1, 7, Material::Water);
-    g.set_material(1, 8, Material::Water); // 3/4 = 0.75, nie < 0.5
-    g.step_automation(1.0 / 60.0);
-    assert_eq!(g.material_at(2, 8), Material::Empty, "pełny (3/4) zbiornik: zawór powinien się otworzyć (drenaż)");
 }
 
 #[test]
@@ -1973,4 +1930,151 @@ fn wooden_block_floats_in_water() {
     }
     let y_end = g.rotating_bodies[b].pos_y;
     assert!(y_end < y_start - 3.0, "klocek powinien wypłynąć w górę: {y_start} → {y_end}");
+}
+
+// ── M5: elementy silnika ────────────────────────────────────────────
+
+#[test]
+fn valve_actuator_opens_and_closes_a_whole_valve_group() {
+    let mut g = Grid::new(10, 10);
+    for x in 3..6 {
+        g.set_material(x, 5, Material::Valve);
+    }
+    g.add_automation_rule(AutomationRule {
+        sensor: Sensor::Temperature { x: 1, y: 1 },
+        threshold: 400.0,
+        mode: ThresholdMode::ActivateAbove,
+        actuator: Actuator::Valve { x: 4, y: 5 },
+    });
+    g.step_automation(1.0 / 60.0);
+    assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "poniżej progu zawór zamknięty");
+    g.set_temperature(1, 1, 500.0);
+    g.step_automation(1.0 / 60.0);
+    assert!((3..6).all(|x| g.material_at(x, 5) == Material::ValveOpen), "powyżej progu cała grupa otwarta");
+    assert!(g.species_at(4, 5, Species::O2) > 0.0, "otwarty zawór wypełnia się gazem od sąsiadów");
+    g.set_temperature(1, 1, 300.0);
+    g.step_automation(1.0 / 60.0);
+    assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "znów zamknięty");
+}
+
+#[test]
+fn closed_valve_seals_and_open_valve_lets_pressure_through() {
+    // Zbiornik z nadciśnieniem po lewej, zawór w ścianie działowej.
+    let run = |open: bool| -> f32 {
+        let mut g = closed_box(30, 12);
+        for y in 1..11 {
+            g.set_material(15, y, Material::Wall);
+        }
+        for y in 5..7 {
+            g.set_material(15, y, Material::Valve);
+        }
+        for y in 1..11 {
+            for x in 1..15 {
+                let i = g.idx(x, y);
+                for k in 0..species::NS {
+                    g.gas[i][k] *= 2.0;
+                }
+            }
+        }
+        if open {
+            g.set_valve_group(15, 5, true);
+        }
+        for _ in 0..240 {
+            g.step_pressure(1.0 / 60.0);
+        }
+        g.pressure_at(25, 6)
+    };
+    let sealed = run(false);
+    let opened = run(true);
+    assert!(sealed.abs() < 50.0, "zamknięty zawór przepuścił ciśnienie: {sealed} Pa");
+    assert!(opened > 20_000.0, "otwarty zawór powinien wyrównać ciśnienie: {opened} Pa");
+}
+
+#[test]
+fn window_mode_handles_angle_wraparound() {
+    let w = ThresholdMode::Window { from: 340.0, to: 20.0 };
+    assert!(w.is_active(350.0, 0.0));
+    assert!(w.is_active(10.0, 0.0));
+    assert!(!w.is_active(180.0, 0.0));
+    let n = ThresholdMode::Window { from: 90.0, to: 180.0 };
+    assert!(n.is_active(120.0, 0.0) && !n.is_active(200.0, 0.0));
+}
+
+#[test]
+fn injector_sprays_fuel_droplets_until_backpressure_exceeds_rail_pressure() {
+    let make = || {
+        let mut g = closed_box(12, 12);
+        g.set_material(3, 5, Material::Diesel);
+        g.set_material(4, 5, Material::Injector);
+        g
+    };
+    let act = Actuator::Injector { x: 4, y: 5, nozzle_area_mm2: 4.0, rail_pressure_bar: 200.0 };
+    let mut g = make();
+    let fill0 = g.fuel_fraction_at(3, 5);
+    for _ in 0..5 {
+        g.apply_actuator(&act, true, 1.0 / 600.0);
+    }
+    let mist = g.species_at(5, 5, Species::DieselMist);
+    assert!(mist > 0.0, "wtrysk powinien dać krople paliwa w gazie");
+    let injected = mist as f64 * combustion::CELL_VOLUME_M3 as f64;
+    let used = (fill0 - g.fuel_fraction_at(3, 5)) as f64 * 832.0 * combustion::CELL_VOLUME_M3 as f64;
+    assert!((injected - used).abs() < 1e-6 + 1e-3 * used, "masa paliwa zachowana: {injected} vs {used}");
+    // ṁ = 0.7·A·√(2ρΔp): 5 × 1/600 s przy ~199 bar.
+    let expected = 0.7 * 4.0e-6 * (2.0 * 832.0 * 199.0e5f64).sqrt() * 5.0 / 600.0;
+    assert!((injected - expected).abs() < 0.05 * expected, "wydatek {injected} kg, z równania kryzy {expected} kg");
+
+    // Komora sprężona ponad ciśnienie wtrysku — nic nie wpływa.
+    let mut g = make();
+    let i = g.idx(5, 5);
+    for k in 0..species::NS {
+        g.gas[i][k] *= 250.0;
+    }
+    g.apply_actuator(&act, true, 1.0 / 60.0);
+    assert_eq!(g.species_at(5, 5, Species::DieselMist), 0.0, "przeciwciśnienie > 200 bar blokuje wtrysk");
+}
+
+#[test]
+fn spark_plug_ignites_a_stoichiometric_gasoline_charge() {
+    let mut g = closed_box(16, 16);
+    for y in 1..15 {
+        for x in 1..15 {
+            let i = g.idx(x, y);
+            g.gas[i] = stoich_mixture(Species::Gasoline, 3.501, 101_325.0, 293.15);
+        }
+    }
+    g.set_material(8, 14, Material::SparkPlug);
+    let fuel0: f64 = g.gas.iter().map(|gs| gs[Species::Gasoline as usize] as f64).sum();
+    g.add_automation_rule(AutomationRule {
+        sensor: Sensor::Temperature { x: 0, y: 0 },
+        threshold: 0.0,
+        mode: ThresholdMode::ActivateAbove,
+        actuator: Actuator::Spark { x: 8, y: 14 },
+    });
+    for _ in 0..240 {
+        g.step_automation(1.0 / 60.0);
+        g.step_heat_and_combustion(1.0 / 60.0);
+        g.step_pressure(1.0 / 60.0);
+    }
+    let fuel1: f64 = g.gas.iter().map(|gs| gs[Species::Gasoline as usize] as f64).sum();
+    assert!(fuel1 < 0.1 * fuel0, "płomień od iskry powinien spalić mieszankę: zostało {:.1}%", 100.0 * fuel1 / fuel0);
+    let p = g.absolute_pressure_at(8, 8);
+    assert!(p > 3.0 * 101_325.0, "spalenie w zamkniętej komorze podnosi ciśnienie: {p} Pa");
+}
+
+#[test]
+fn spark_needs_a_rising_edge_not_a_steady_signal() {
+    let mut g = closed_box(8, 8);
+    g.set_material(4, 6, Material::SparkPlug);
+    g.add_automation_rule(AutomationRule {
+        sensor: Sensor::Temperature { x: 0, y: 0 },
+        threshold: 0.0,
+        mode: ThresholdMode::ActivateAbove,
+        actuator: Actuator::Spark { x: 4, y: 6 },
+    });
+    g.step_automation(1.0 / 60.0);
+    let t1 = g.temperature_at(4, 5);
+    assert!(t1 >= 1499.0, "pierwszy tick sygnału = iskra (T = {t1})");
+    g.set_temperature(4, 5, 300.0);
+    g.step_automation(1.0 / 60.0);
+    assert!(g.temperature_at(4, 5) < 301.0, "trwający sygnał nie powinien iskrzyć co tick");
 }
