@@ -37,7 +37,7 @@ const POST_SWEEPS: usize = 2;
 const COARSEST_SWEEPS: usize = 40;
 const COARSEST_MAX_CELLS: usize = 64;
 /// Mnożnik korekty z grubej siatki (kompensacja agregacji stałej po kawałkach).
-const COARSE_CORRECTION_SCALE: f32 = 1.6;
+pub const COARSE_CORRECTION_SCALE: f32 = 1.6;
 /// Liczba wywołań grubszego poziomu na poziom (1 = V-cykl, 2 = W-cykl).
 const CYCLE_GAMMA: usize = 2;
 
@@ -180,7 +180,24 @@ pub struct Multigrid {
     levels: Vec<Level>,
 }
 
+/// Widok poziomu hierarchii (do przesłania na GPU).
+pub struct LevelView<'a> {
+    pub w: usize,
+    pub h: usize,
+    pub unk: &'a [bool],
+    pub kx: &'a [f32],
+    pub ky: &'a [f32],
+    pub diag: &'a [f32],
+}
+
 impl Multigrid {
+    pub fn levels(&self) -> Vec<LevelView<'_>> {
+        self.levels
+            .iter()
+            .map(|l| LevelView { w: l.w, h: l.h, unk: &l.unk, kx: &l.kx, ky: &l.ky, diag: &l.diag })
+            .collect()
+    }
+
     /// Buduje hierarchię dla prostokątnego obszaru `w`×`h` (indeksy lokalne
     /// y·w+x). `kx[i]`/`ky[i]` — współczynniki ścianek do sąsiada +x/+y
     /// (0, gdy któraś strona nie jest niewiadomą), `extra[i]` — człon własny.

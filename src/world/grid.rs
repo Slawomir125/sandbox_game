@@ -89,6 +89,8 @@ pub struct Grid {
     p_amb_row: Vec<f64>,
     /// Bufory robocze solvera gazu.
     pressure_scratch: fluid::PressureScratch,
+    /// Solver ciśnienia na GPU (None = CPU). Nie należy do stanu sceny.
+    gpu_pcg: Option<Box<crate::simulation::gpu_pcg::GpuPcg>>,
     /// Scratch: komórka przepuszcza gaz (gaz i nie zajęta przez bryłę).
     open_gas_scratch: Vec<bool>,
     /// Parametry globalne solvera, zmienialne w locie (specyfikacja, sekcja 5:
@@ -199,6 +201,7 @@ impl Grid {
             pressure_solved: vec![0.0; width * height],
             p_amb_row: Vec::new(),
             pressure_scratch: fluid::PressureScratch::new(width * height),
+            gpu_pcg: None,
             open_gas_scratch: vec![true; width * height],
             ambient_pressure_pa: pressure::DEFAULT_AMBIENT_PRESSURE_PA,
             gravity_m_s2: pressure::DEFAULT_GRAVITY_M_S2,
@@ -530,6 +533,19 @@ impl Grid {
     /// wszystkich chunków). Przydatne do wyświetlenia w UI/konsoli, żeby
     /// widzieć, jak bardzo dirty-chunk tracking realnie odciąża silnik przy
     /// konkretnej scenie gracza.
+    /// Podłącza (albo odłącza) solver ciśnienia na GPU.
+    pub fn set_gpu_solver(&mut self, gpu: Option<Box<crate::simulation::gpu_pcg::GpuPcg>>) {
+        self.gpu_pcg = gpu;
+    }
+
+    pub fn take_gpu_solver(&mut self) -> Option<Box<crate::simulation::gpu_pcg::GpuPcg>> {
+        self.gpu_pcg.take()
+    }
+
+    pub fn gpu_solver_name(&self) -> Option<&str> {
+        self.gpu_pcg.as_ref().map(|g| g.adapter_name.as_str())
+    }
+
     pub fn active_chunk_stats(&self) -> (usize, usize) {
         (self.chunk_active.iter().filter(|&&a| a).count(), self.chunk_active.len())
     }

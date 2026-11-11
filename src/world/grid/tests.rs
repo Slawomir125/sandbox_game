@@ -2219,6 +2219,10 @@ fn profile_engine() {
     use std::time::{Duration, Instant};
     let mut sc = crate::scenes::engine_otto();
     let g = &mut sc.grid;
+    if std::env::var_os("SBX_GPU").is_some() {
+        g.set_gpu_solver(crate::simulation::gpu_pcg::GpuPcg::new().map(Box::new));
+        println!("GPU: {:?}", g.gpu_solver_name());
+    }
     for _ in 0..60 { g.step(1.0 / 60.0); }
     let dt = 1.0 / 60.0;
     let names = ["heat", "rad", "pressure", "phase", "destr", "falling", "bodies", "liquid", "equalize", "solid", "pumps", "auto"];
@@ -2634,3 +2638,70 @@ fn scene_roundtrip_continues_bit_identically() {
     assert_eq!(g.save_scene_bytes((0, 0)), copy.save_scene_bytes((0, 0)), "simulation diverged after reload");
 }
 
+
+
+/// Solver GPU daje tę samą fizykę co CPU (z dokładnością tolerancji):
+/// krótki horyzont silnika z rozruchem, porównanie ciśnienia w komorze i
+/// prędkości wału.
+#[test]
+fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
+    let Some(gpu) = crate::simulation::gpu_pcg::GpuPcg::new() else {
+        eprintln!("no GPU — skipped");
+        return;
+    };
+    let mut a = crate::scenes::engine_otto();
+    let mut b = crate::scenes::engine_otto();
+    b.grid.set_gpu_solver(Some(Box::new(gpu)));
+    for _ in 0..40 {
+        a.grid.step(1.0 / 60.0);
+        b.grid.step(1.0 / 60.0);
+    }
+    let pa = a.grid.absolute_pressure_at(120, 147);
+    let pb = b.grid.absolute_pressure_at(120, 147);
+    let wa = a.grid.body_kinematics(a.flywheel).unwrap().3;
+    let wb = b.grid.body_kinematics(b.flywheel).unwrap().3;
+    println!("chamber p cpu={pa:.0} gpu={pb:.0}; omega cpu={wa:.3} gpu={wb:.3}");
+    assert!((pa - pb).abs() / pa < 0.02, "chamber pressure differs: {pa} vs {pb}");
+    assert!((wa - wb).abs() < 0.05 * wa.abs().max(1.0), "crank speed differs: {wa} vs {wb}");
+}
+
+#[test]
+#[ignore]
+fn debug_valve_first_ticks() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    for t in 0..4 {
+        for y in 140..146 {
+            let row: Vec<String> = (122..131).map(|x| { let i = g.idx(x, y); format!("{}{:5.1}", match g.material[i] { Material::Valve => 'V', Material::ValveOpen => 'o', Material::SteelPipe => '#', m if properties(m).is_gas => '.', _ => '?' }, g.pressure[i] / 1e5) }).collect();
+            println!("t={t} y={y}: {}", row.join(" "));
+        }
+        g.step(1.0 / 60.0);
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_far_field_pressure() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    let t0 = std::time::Instant::now();
+    for t in 0..150 {
+        g.step(1.0 / 60.0);
+        if t == 149 { println!("time {:?}", t0.elapsed()); }
+        if t % 10 == 0 {
+            let (mut lo, mut hi, mut hi_at) = (f32::MAX, f32::MIN, (0, 0));
+            let (mut vmax, mut tmax) = (0.0f32, 0.0f32);
+            let mut mism = 0.0f32;
+            for y in 0..95 { for x in 0..g.width {
+                let i = g.idx(x, y);
+                if !g.gas_open(i) { continue; }
+                let p = g.pressure_solved[i];
+                lo = lo.min(p); if p > hi { hi = p; hi_at = (x, y); }
+                let (vx, vy) = g.velocity_at(x, y); vmax = vmax.max(vx.abs().max(vy.abs()));
+                tmax = tmax.max(g.temperature[i]);
+                mism = mism.max(((g.pressure[i] - p) / p).abs());
+            }}
+            println!("t={t} mismatch={:.1}% far field p_solved {:.3}..{:.3} bar (max at {:?}) vmax={vmax:.1} Tmax={tmax:.0} p_cell={:.3}", mism * 100.0, lo / 1e5, hi / 1e5, hi_at, g.pressure[g.idx(hi_at.0, hi_at.1)] / 1e5);
+        }
+    }
+}

@@ -3,6 +3,7 @@ pub mod combustion;
 pub mod falling_body;
 pub mod heat;
 pub mod joints;
+pub mod gpu_pcg;
 pub mod multigrid;
 pub mod pressure;
 pub mod rotating_body;

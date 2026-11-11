@@ -188,6 +188,9 @@ pub(crate) struct App {
     rt_factor: f32,
     /// Kursor nad światem [komórki, środek komórki = liczba całkowita].
     pub(crate) cursor_world: Option<(f32, f32)>,
+    /// Solver GPU odłączony przyciskiem (trzymany tutaj, żeby nie tworzyć
+    /// urządzenia od nowa).
+    parked_gpu: Option<Box<crate::simulation::gpu_pcg::GpuPcg>>,
 }
 
 fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f32) {
@@ -204,7 +207,10 @@ fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f
 
 impl App {
     pub(crate) fn new() -> Self {
-        let grid = scenes::sandbox_world();
+        let mut grid = scenes::sandbox_world();
+        if std::env::var_os("SBX_CPU").is_none() {
+            grid.set_gpu_solver(crate::simulation::gpu_pcg::GpuPcg::new().map(Box::new));
+        }
         let (t, f, to) = default_threshold(SensorKind::Angle, 720.0, &grid);
         Self {
             grid,
@@ -250,6 +256,7 @@ impl App {
             tick_ms: 0.0,
             rt_factor: 1.0,
             cursor_world: None,
+            parked_gpu: None,
         }
     }
 
@@ -265,7 +272,8 @@ impl App {
 
     // ── Scena ────────────────────────────────────────────────────────────
 
-    fn set_world(&mut self, grid: Grid, cam: (isize, isize)) {
+    fn set_world(&mut self, mut grid: Grid, cam: (isize, isize)) {
+        grid.set_gpu_solver(self.grid.take_gpu_solver());
         self.grid = grid;
         self.cam = cam;
         self.clamp_camera();
@@ -1125,6 +1133,18 @@ impl App {
             self.view = modes[i].0;
         }
         ui.checkbox("SHOW JOINTS", &mut self.show_joints);
+        let mut gpu_on = self.grid.gpu_solver_name().is_some();
+        let label = match (self.grid.gpu_solver_name(), &self.parked_gpu) {
+            (Some(_), _) | (None, Some(_)) => "GPU PRESSURE SOLVER",
+            (None, None) => "GPU SOLVER (UNAVAILABLE)",
+        };
+        if ui.checkbox(label, &mut gpu_on) {
+            if gpu_on {
+                self.grid.set_gpu_solver(self.parked_gpu.take());
+            } else {
+                self.parked_gpu = self.grid.take_gpu_solver();
+            }
+        }
         ui.text("CLICK THE WORLD TO PROBE A CELL (PRESSURE) OR A BODY (RPM).", COL_DIM);
         ui.heading("SIMULATION");
         let mut paused = self.paused;
@@ -1219,8 +1239,9 @@ impl App {
         let speed_col = if self.rt_factor < 0.5 * self.sim_speed { COL_WARN } else { COL_TEXT };
         lines.push((
             format!(
-                "{}SIM {:.2}X REALTIME  TICK {:.0} MS  CHUNKS {}/{}",
+                "{}{} SIM {:.2}X REALTIME  TICK {:.0} MS  CHUNKS {}/{}",
                 if self.paused { "PAUSED  " } else { "" },
+                if self.grid.gpu_solver_name().is_some() { "GPU" } else { "CPU" },
                 self.rt_factor,
                 self.tick_ms,
                 self.grid.active_chunk_stats().0,

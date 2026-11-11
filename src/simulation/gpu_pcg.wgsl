@@ -1,0 +1,263 @@
+// MG-PCG dla równania ciśnienia gazu na GPU (f32). Operator na siatce:
+// (A x)_i = diag_i x_i − Σ_f k_f x_j, k ≥ 0 (patrz simulation::multigrid).
+// Poziomy hierarchii leżą w jednym buforze, każdy pod swoim przesunięciem.
+// Wektory PCG (q, r, s, z, a) tylko na poziomie 0 (przesunięcie 0).
+
+struct P {
+    off: u32,     // przesunięcie poziomu
+    w: u32,
+    h: u32,
+    coff: u32,    // poziom grubszy (restrykcja/przedłużenie)
+    cw: u32,
+    ch: u32,
+    color: u32,
+    n: u32,       // liczba komórek poziomu 0 (kernele PCG)
+    scale: f32,
+    slot: u32,
+    sweeps: u32,
+    pad: u32,
+};
+
+struct Coef {
+    kx: f32,    // ścianka do (x+1, y)
+    ky: f32,    // ścianka do (x, y+1)
+    diag: f32,
+    unk: f32,   // 1 = niewiadoma
+};
+
+struct V {
+    q: f32,
+    r: f32,
+    s: f32,
+    z: f32,
+    a: f32,
+};
+
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read> coef: array<Coef>;
+@group(0) @binding(2) var<storage, read_write> xs: array<f32>;
+@group(0) @binding(3) var<storage, read_write> bs: array<f32>;
+@group(0) @binding(4) var<storage, read_write> v: array<V>;
+@group(0) @binding(5) var<storage, read_write> partials: array<f32>;
+@group(0) @binding(6) var<storage, read_write> sc: array<f32>;
+
+const SIGMA: u32 = 0u;
+const DENOM: u32 = 1u;
+const SNEW: u32 = 2u;
+const WG: u32 = 256u;
+
+var<workgroup> red: array<f32, 256>;
+
+// Σ k·x sąsiadów komórki (x, y) poziomu (off, w, h).
+fn nb_sum(off: u32, w: u32, h: u32, x: u32, y: u32) -> f32 {
+    let i = off + y * w + x;
+    var s = 0.0;
+    if (x + 1u < w) { s += coef[i].kx * xs[i + 1u]; }
+    if (x > 0u) { s += coef[i - 1u].kx * xs[i - 1u]; }
+    if (y + 1u < h) { s += coef[i].ky * xs[i + w]; }
+    if (y > 0u) { s += coef[i - w].ky * xs[i - w]; }
+    return s;
+}
+
+@compute @workgroup_size(256)
+fn mg_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.w * p.h) { return; }
+    let x = k % p.w;
+    let y = k / p.w;
+    if (((x + y) & 1u) != p.color) { return; }
+    let i = p.off + k;
+    let c = coef[i];
+    if (c.unk == 0.0) { return; }
+    xs[i] = (bs[i] + nb_sum(p.off, p.w, p.h, x, y)) / c.diag;
+}
+
+// Reszta poziomu drobnego zsumowana do b poziomu grubego (R = Pᵀ); x grubego = 0.
+@compute @workgroup_size(256)
+fn mg_restrict(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.cw * p.ch) { return; }
+    let cx = k % p.cw;
+    let cy = k / p.cw;
+    var sum = 0.0;
+    for (var dy = 0u; dy < 2u; dy++) {
+        for (var dx = 0u; dx < 2u; dx++) {
+            let fx = 2u * cx + dx;
+            let fy = 2u * cy + dy;
+            if (fx < p.w && fy < p.h) {
+                let i = p.off + fy * p.w + fx;
+                let c = coef[i];
+                if (c.unk != 0.0) {
+                    sum += bs[i] - (c.diag * xs[i] - nb_sum(p.off, p.w, p.h, fx, fy));
+                }
+            }
+        }
+    }
+    bs[p.coff + k] = sum;
+    xs[p.coff + k] = 0.0;
+}
+
+@compute @workgroup_size(256)
+fn mg_prolong(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.w * p.h) { return; }
+    let i = p.off + k;
+    if (coef[i].unk == 0.0) { return; }
+    let x = k % p.w;
+    let y = k / p.w;
+    xs[i] += p.scale * xs[p.coff + (y / 2u) * p.cw + x / 2u];
+}
+
+// Najgrubszy poziom: jedna grupa robocza, wiele przebiegów red-black od x = 0.
+@compute @workgroup_size(256)
+fn mg_coarse(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let n = p.w * p.h;
+    for (var k = lid.x; k < n; k += WG) { xs[p.off + k] = 0.0; }
+    storageBarrier();
+    workgroupBarrier();
+    for (var it = 0u; it < p.sweeps; it++) {
+        for (var col = 0u; col < 2u; col++) {
+            let color = select(col, 1u - col, (it & 1u) == 1u);
+            for (var k = lid.x; k < n; k += WG) {
+                let x = k % p.w;
+                let y = k / p.w;
+                if (((x + y) & 1u) == color) {
+                    let i = p.off + k;
+                    let c = coef[i];
+                    if (c.unk != 0.0) {
+                        xs[i] = (bs[i] + nb_sum(p.off, p.w, p.h, x, y)) / c.diag;
+                    }
+                }
+            }
+            storageBarrier();
+            workgroupBarrier();
+        }
+    }
+}
+
+// b₀ = r, x₀ = 0 (wejście prekondycjonera).
+@compute @workgroup_size(256)
+fn pre_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    bs[i] = v[i].r;
+    xs[i] = 0.0;
+}
+
+@compute @workgroup_size(256)
+fn post_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    v[i].z = xs[i] * coef[i].unk;
+}
+
+// Pierwsza iteracja: z = M r, s = z, q = 0.
+@compute @workgroup_size(256)
+fn post_precond_first(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    let z = xs[i] * coef[i].unk;
+    v[i].z = z;
+    v[i].s = z;
+    v[i].q = 0.0;
+}
+
+@compute @workgroup_size(256)
+fn matvec(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    let c = coef[i];
+    if (c.unk == 0.0) { v[i].a = 0.0; return; }
+    let x = i % p.w;
+    let y = i / p.w;
+    var s = 0.0;
+    if (x + 1u < p.w) { s += c.kx * v[i + 1u].s; }
+    if (x > 0u) { s += coef[i - 1u].kx * v[i - 1u].s; }
+    if (y + 1u < p.h) { s += c.ky * v[i + p.w].s; }
+    if (y > 0u) { s += coef[i - p.w].ky * v[i - p.w].s; }
+    v[i].a = c.diag * v[i].s - s;
+}
+
+fn reduce_store(lid: u32, wid: u32, val: f32) {
+    red[lid] = val;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid < st) { red[lid] += red[lid + st]; }
+        workgroupBarrier();
+    }
+    if (lid == 0u) { partials[wid] = red[0]; }
+}
+
+@compute @workgroup_size(256)
+fn dot_sa(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var val = 0.0;
+    if (i < p.n) { val = v[i].s * v[i].a; }
+    reduce_store(lid.x, wid.x, val);
+}
+
+@compute @workgroup_size(256)
+fn dot_zr(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var val = 0.0;
+    if (i < p.n) { val = v[i].z * v[i].r; }
+    reduce_store(lid.x, wid.x, val);
+}
+
+// Suma sum częściowych → sc[slot] (stała kolejność — deterministycznie).
+@compute @workgroup_size(256)
+fn dot_final(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let groups = (p.n + WG - 1u) / WG;
+    var acc = 0.0;
+    for (var k = lid.x; k < groups; k += WG) { acc += partials[k]; }
+    red[lid.x] = acc;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid.x < st) { red[lid.x] += red[lid.x + st]; }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) { sc[p.slot] = red[0]; }
+}
+
+@compute @workgroup_size(256)
+fn update_qr(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    let d = sc[DENOM];
+    var alpha = 0.0;
+    if (abs(d) > 1e-30) { alpha = sc[SIGMA] / d; }
+    v[i].q += alpha * v[i].s;
+    v[i].r -= alpha * v[i].a;
+}
+
+@compute @workgroup_size(256)
+fn update_s(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    let sg = sc[SIGMA];
+    var beta = 0.0;
+    if (abs(sg) > 1e-30) { beta = sc[SNEW] / sg; }
+    v[i].s = v[i].z + beta * v[i].s;
+}
+
+@compute @workgroup_size(1)
+fn rotate_scalars() {
+    sc[SIGMA] = sc[SNEW];
+}
+
+// Wejście: r przesłane do bs[0..n] (4 B/komórkę zamiast całego V).
+@compute @workgroup_size(256)
+fn load_r(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    v[i].r = bs[i];
+    v[i].q = 0.0;
+}
+
+// Wyjście: q do bs[0..n] (odczyt 4 B/komórkę).
+@compute @workgroup_size(256)
+fn extract_q(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    bs[i] = v[i].q;
+}

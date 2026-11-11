@@ -45,8 +45,8 @@ const MOLECULAR_DIFFUSIVITY: f32 = 2.0e-5;
 const TURBULENT_SCHMIDT: f32 = 0.7;
 /// Docelowa liczba Couranta dla transportu (2D, nierozdzielony MUSCL).
 const TRANSPORT_CFL: f32 = 0.45;
-/// Maks. poziom transportu wielotempowego (2^10 = 1024 podkroki).
-const MAX_TRANSPORT_LEVEL: u32 = 10;
+/// Maks. podkroków transportu na krok gazu.
+const MAX_TRANSPORT_SUBSTEPS: usize = 1024;
 /// Poniżej tego ułamka otwartej objętości komórka (zajęta prawie w całości
 /// przez bryłę) jest dla gazu zamknięta.
 pub(super) const PHI_MIN: f32 = 0.05;
@@ -55,6 +55,14 @@ pub(super) const PHI_MIN: f32 = 0.05;
 /// (jednostki dywergencji, 1/s) przelicza się na błąd ciśnienia przez
 /// δp ≈ r·γ·p·Δt — próg ≪ PRESSURE_EPS aktywności i skal fizycznych.
 const PRESSURE_ERROR_PA: f64 = 0.05;
+/// Względny próg reszty (wobec największego członu prawej strony).
+const RELATIVE_RESIDUAL: f64 = 1e-9;
+/// Obszar (komórki prostokąta niewiadomych), od którego opłaca się GPU.
+const GPU_MIN_CELLS: usize = 4096;
+/// Maks. rund poprawiania (każda = jedno rozwiązanie na GPU).
+const GPU_MAX_OUTER: usize = 6;
+/// Typowa redukcja reszty na iterację MG-PCG na GPU.
+const GPU_RATE: f64 = 0.47;
 const PRESSURE_MAX_ITERATIONS: usize = 600;
 
 /// Bufory robocze solvera ciśnienia (f64) — trzymane w `Grid`, żeby nie
@@ -915,6 +923,7 @@ impl Grid {
         // Rozgrzewka: q z poprzedniego rozwiązania (przeskalowane o Δt/Δt_poprz),
         // r ← b − A·q. Między podkrokami przepływ zmienia się niewiele.
         let (qr0, qr1) = ps.q_range;
+        let max_b = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
         let scale = if ps.q_dt > 0.0 { dtd / ps.q_dt } else { 0.0 };
         let mut warm = false;
         for i in r0..r1 {
@@ -930,13 +939,33 @@ impl Grid {
             Self::matvec(adiag, ax, ay, unknown, q, as_, r0, r1, w);
             r[r0..r1].par_iter_mut().zip(as_[r0..r1].par_iter()).for_each(|(rv, av)| *rv -= av);
         }
+        if warm {
+            // Rozgrzewka, która pogarsza resztę (np. zawór właśnie zmienił stan
+            // albo tłok zawrócił) — odrzucamy ją: r = b, q = 0.
+            let max_warm = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
+            if max_warm > max_b {
+                let PressureScratch { q, as_, r, .. } = &mut *ps;
+                for i in r0..r1 {
+                    r[i] += as_[i];
+                    q[i] = 0.0;
+                }
+            }
+        }
         ps.q_range = (r0, r1);
         ps.q_dt = dtd;
         let tolerance = PRESSURE_ERROR_PA / (1.4 * crate::simulation::pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64 * dtd);
         let max_r = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
+        if std::env::var_os("SBX_TRACE_WARM").is_some() {
+            let qm = (r0..r1).map(|i| ps.q[i].abs()).fold(0.0, f64::max);
+            let im = (r0..r1).max_by(|&a, &b| ps.q[a].abs().total_cmp(&ps.q[b].abs())).unwrap();
+            eprintln!("warm: max_b={max_b:.3e} max_r={max_r:.3e} max|q|={qm:.3e} at ({},{}) p*={:.0} unk={}", im % w, im / w, ps.p_star[im], ps.unknown[im]);
+        }
         // Zawsze co najmniej 20× redukcji reszty (spokojne sceny zostają
         // dokładne), ale nie ponad fizyczną potrzebę w scenach gwałtownych.
-        let tolerance = tolerance.min(0.05 * max_r).max(1e-9);
+        // W scenach z dużymi różnicami ciśnień (wydmuch spalin przy 10 bar)
+        // wystarcza błąd dywergencji 1e-6 największego członu prawej strony —
+        // 0,05 Pa wobec 10 bar wymagałoby redukcji reszty o 10 rzędów.
+        let tolerance = tolerance.max(RELATIVE_RESIDUAL * max_b).min(0.05 * max_r).max(1e-9);
         if max_r <= 1e-9 {
             ps.last_iterations = 0;
             return;
@@ -1006,6 +1035,64 @@ impl Grid {
             ps.z[i] = 0.0;
         }
         stage_add(7, &mut tt);
+        // Ścieżka GPU: MG-PCG w f32 na karcie, iteracyjne poprawianie w f64
+        // (reszta liczona tu dokładnie) — ten sam wynik co CPU z dokładnością
+        // tolerancji, a dla dużych obszarów wielokrotnie szybciej.
+        if nl >= GPU_MIN_CELLS {
+            if let Some(gpu) = self.gpu_pcg.as_mut() {
+                let mut iters = 0;
+                let mut rate = GPU_RATE;
+                let mut prev: Option<(f64, usize)> = None;
+                for round in 0..GPU_MAX_OUTER {
+                    let max_r = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
+                    if max_r <= tolerance {
+                        break;
+                    }
+                    // Tempo zbieżności zmierzone w poprzedniej rundzie.
+                    if let Some((r_before, it)) = prev {
+                        rate = (max_r / r_before).powf(1.0 / it as f64).clamp(0.3, 0.9);
+                    }
+                    for y in by0..by1 {
+                        ps.mg_r[(y - by0) * wl..(y - by0 + 1) * wl].copy_from_slice(&ps.r[y * w + bx0..y * w + bx1]);
+                    }
+                    // Iteracje dobrane do potrzebnej redukcji reszty (≈0,47/iterację).
+                    let ratio = (0.5 * tolerance / max_r).clamp(1e-12, 1.0);
+                    let min_it = if round == 0 { 2.0 } else { 6.0 };
+                    let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
+                    prev = Some((max_r, inner));
+                    if std::env::var_os("SBX_TRACE_GPU").is_some() {
+                        let im = (r0..r1).max_by(|&a, &b| ps.r[a].abs().total_cmp(&ps.r[b].abs())).unwrap();
+                        eprintln!(
+                            "gpu outer: max_r={max_r:.3e} at ({},{}) phi={:.3} phi_old={:.3} diag={:.3e} q={:.3e} tol={tolerance:.3e} inner={inner}",
+                            im % w, im / w, ps.phi[im], ps.phi_old[im], ps.adiag[im], ps.q[im]
+                        );
+                    }
+                    if round == 0 {
+                        gpu.set_matrix(&ps.mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+                    }
+                    let e = gpu.solve_rhs(&ps.mg_r[..nl], inner);
+                    for i in r0..r1 {
+                        ps.s[i] = 0.0;
+                    }
+                    for y in by0..by1 {
+                        for x in bx0..bx1 {
+                            let v = e[(y - by0) * wl + (x - bx0)] as f64;
+                            ps.s[y * w + x] = v;
+                            ps.q[y * w + x] += v;
+                        }
+                    }
+                    {
+                        let PressureScratch { adiag, ax, ay, s, unknown, as_, r, .. } = &mut *ps;
+                        Self::matvec(adiag, ax, ay, unknown, s, as_, r0, r1, w);
+                        r[r0..r1].par_iter_mut().zip(as_[r0..r1].par_iter()).for_each(|(rv, av)| *rv -= av);
+                    }
+                    iters += inner;
+                }
+                ps.last_iterations = iters;
+                stage_add(8, &mut tt);
+                return;
+            }
+        }
         let apply_precond = |ps: &mut PressureScratch| {
             let mut t = std::time::Instant::now();
             let PressureScratch { r, z, mg, mg_r, mg_z, .. } = ps;
@@ -1242,21 +1329,13 @@ impl Grid {
                 }
             }
         }
-        // Transport wielotempowy: ścianka o CFL (dla pełnego kroku) c dostaje
-        // poziom L = ⌈log₂(c/TRANSPORT_CFL)⌉ — 2^L podkroków; najszybsza
-        // wyznacza K i n_sub = 2^K. Ścianka poziomu L liczona co 2^(K−L)
-        // podkroków, na odpowiednio dłuższy czas. Każdy strumień trafia do
-        // obu komórek przy ściance — masa zachowana dokładnie.
-        let level_of = |vel: f32| -> u32 {
-            let c = vel.abs() * dt / dx;
-            if c <= TRANSPORT_CFL {
-                0
-            } else {
-                ((c / TRANSPORT_CFL).log2().ceil() as u32).min(MAX_TRANSPORT_LEVEL)
-            }
-        };
-        let k_max = level_of(max_vel);
-        let n_sub = 1usize << k_max;
+        // Transport z jednakowymi podkrokami dla wszystkich ścianek (CFL ≤
+        // TRANSPORT_CFL). Próby wielotempowe (wolne ścianki raz na krok,
+        // szybkie w podkrokach) zachowywały masę, ale strumień wolnej ścianki
+        // liczony z gęstości z początku kroku, przy zmieniającej się zawartości
+        // dawcy, gromadził gaz — lokalnie kilkakrotne ciśnienie.
+        let cfl_total = max_vel * dt / dx;
+        let n_sub = ((cfl_total / TRANSPORT_CFL).ceil() as usize).clamp(1, MAX_TRANSPORT_SUBSTEPS);
         let dts = dt / n_sub as f32;
         let ratio = dts / dx;
 
@@ -1285,57 +1364,9 @@ impl Grid {
         let mut flux_v = std::mem::take(&mut self.pressure_scratch.flux_v);
         flux_u.resize((w + 1) * h, [0.0; NQ]);
         flux_v.resize(w * (h + 1), [0.0; NQ]);
-        // Prostokąt (y0, y1, x0, x1) ścianek poziomu ≥ k, dla k ≥ 1.
-        let mut rects = [(usize::MAX, 0usize, usize::MAX, 0usize); MAX_TRANSPORT_LEVEL as usize + 1];
-        let mark = |rects: &mut [(usize, usize, usize, usize)], lvl: u32, ylo: usize, yhi: usize, xlo: usize, xhi: usize| {
-            for r in rects.iter_mut().take(lvl as usize + 1).skip(1) {
-                r.0 = r.0.min(ylo);
-                r.1 = r.1.max(yhi);
-                r.2 = r.2.min(xlo);
-                r.3 = r.3.max(xhi);
-            }
-        };
-        if k_max > 0 {
-            for y in y0..y1 {
-                for x in 0..=w {
-                    if Self::u_face_active(&self.process_mask, w, x, y) && Self::u_face_open(&self.open_gas_scratch, w, x, y) {
-                        let l = level_of(self.face_u[self.u_idx(x, y)]);
-                        if l > 0 {
-                            mark(&mut rects, l, y, y + 1, x.saturating_sub(1), x + 1);
-                        }
-                    }
-                }
-            }
-            for y in y0..(y1 + 1).min(h + 1) {
-                for x in 0..w {
-                    if Self::v_face_active(&self.process_mask, w, h, x, y) && Self::v_face_open(&self.open_gas_scratch, w, h, x, y) {
-                        let l = level_of(self.face_v[self.v_idx(x, y)]);
-                        if l > 0 {
-                            mark(&mut rects, l, y.saturating_sub(1), y + 1, x, x + 1);
-                        }
-                    }
-                }
-            }
-        }
-        // Margines 3: szablon MUSCL sięga 2 komórek, a ścianki na brzegu
-        // prostokąta mają niższy poziom (w tym podkroku nieliczone).
-        for r in rects.iter_mut() {
-            if r.0 == usize::MAX {
-                *r = (0, 0, 0, 0);
-            } else {
-                *r = (r.0.saturating_sub(3).max(ys), (r.1 + 3).min(ye), r.2.saturating_sub(3), (r.3 + 3).min(w));
-            }
-        }
-        if std::env::var_os("SBX_TRACE_TRANSPORT").is_some() {
-            let areas: Vec<usize> = rects.iter().take(k_max as usize + 1).skip(1).map(|r| (r.1 - r.0) * (r.3 - r.2)).collect();
-            eprintln!("transport n_sub={n_sub} rows {ys}..{ye} rect areas {areas:?} vmax={max_vel:.1}");
-        }
         for sub in 0..n_sub {
-            let k_min = if sub == 0 { 0 } else { k_max - sub.trailing_zeros() };
-            let (rs, re, xa, xb) = if k_min == 0 { (ys, ye, 0, w) } else { rects[k_min as usize] };
-            if rs >= re || xa >= xb {
-                continue;
-            }
+            let _ = sub;
+            let (rs, re, xa, xb) = (ys, ye, 0, w);
             // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.
             {
                 let ps = &mut self.pressure_scratch;
@@ -1387,15 +1418,10 @@ impl Grid {
                             continue;
                         }
                         let vel = fu[y * (w + 1) + x];
-                        let lvl = level_of(vel);
-                        if lvl < k_min {
-                            *out = [0.0; NQ];
-                            continue;
-                        }
-                        let stride = (1usize << (k_max - lvl)) as f32;
+
                         let (xi, yi) = (x as isize, y as isize);
-                        let a = Self::u_aperture(phi, w, x, y) * stride;
-                        let cfl = vel * ratio * stride;
+                        let a = Self::u_aperture(phi, w, x, y);
+                        let cfl = vel * ratio;
                         *out = Self::muscl_flux(
                             phys, amb_ref,
                             cell(xi - 2, yi), cell(xi - 1, yi), cell(xi, yi), cell(xi + 1, yi),
@@ -1419,15 +1445,10 @@ impl Grid {
                             continue;
                         }
                         let vel = fv[y * w + x];
-                        let lvl = level_of(vel);
-                        if lvl < k_min {
-                            *out = [0.0; NQ];
-                            continue;
-                        }
-                        let stride = (1usize << (k_max - lvl)) as f32;
+
                         let (xi, yi) = (x as isize, y as isize);
-                        let a = Self::v_aperture(phi, w, h, x, y) * stride;
-                        let cfl = vel * ratio * stride;
+                        let a = Self::v_aperture(phi, w, h, x, y);
+                        let cfl = vel * ratio;
                         *out = Self::muscl_flux(
                             phys, amb_ref,
                             cell(xi, yi - 2), cell(xi, yi - 1), cell(xi, yi), cell(xi, yi + 1),

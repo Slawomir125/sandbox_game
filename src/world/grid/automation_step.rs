@@ -168,27 +168,30 @@ impl Grid {
                 }
             }
         }
+        // Zamknięty zawór zachowuje swoją kieszeń gazu (komórki są ścianą dla
+        // przepływu, ale gaz w nich nie znika ani nie jest wpychany do
+        // sąsiadów); otwarcie tylko odblokowuje ścianki. Masa zachowana, bez
+        // sztucznych skoków ciśnienia (wcześniej otwarcie robiło w zaworze
+        // prawie próżnię, a jej gwałtowne wypełnienie dawało ~30 bar).
         for i in group {
             let (cx, cy) = (i % self.width, i / self.width);
             match (self.material[i], open) {
                 (Material::Valve, true) => {
-                    self.convert_to_gas_from_neighbors_as(i, Material::ValveOpen);
+                    self.material[i] = Material::ValveOpen;
+                    if species::total_density(&self.gas[i]) <= 1e-9 {
+                        // Zawór nigdy nieotwarty (np. świeżo postawiony):
+                        // powietrze otoczenia w jego objętości.
+                        let p = self.ambient_pressure_row(cy as isize);
+                        self.gas[i] = species::air_state(p, self.temperature[i].max(1.0) as f64);
+                    }
+                    self.fuel_fraction[i] = 0.0;
+                    self.phi_prev[i] = 1.0 - self.body_fraction[i];
+                    self.pressure[i] = self.cell_gas_pressure(i) as f32;
+                    self.pressure_solved[i] = self.pressure[i];
                     self.wake_cell(cx, cy);
                 }
                 (Material::ValveOpen, false) => {
-                    // Gaz z zamykanej komórki do otwartych sąsiadów.
-                    let nbs: Vec<usize> = self
-                        .open_gas_neighbors_pub(i)
-                        .into_iter()
-                        .filter(|&n| self.material[n] != Material::ValveOpen)
-                        .collect();
-                    let cnt = nbs.len();
-                    for (c, n) in nbs.into_iter().enumerate() {
-                        self.move_gas(i, n, 1.0 / (cnt - c) as f32);
-                    }
                     self.material[i] = Material::Valve;
-                    self.gas[i] = species::NO_GAS;
-                    self.pressure[i] = 0.0;
                     self.set_cell_face_velocity(cx, cy, 0.0, 0.0);
                     self.wake_cell(cx, cy);
                 }
