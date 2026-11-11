@@ -12,7 +12,37 @@ use super::substance::{Material, MaterialProps};
 
 pub const AMBIENT_TEMPERATURE: f32 = 293.15; // 20°C
 
+/// Liczba wariantów `Material` (dyskryminanty 0..MATERIAL_COUNT, `#[repr(u8)]`).
+/// Dodając nowy materiał: dopisz go do `ALL` niżej i zaktualizuj ostatni wariant tutaj.
+const MATERIAL_COUNT: usize = Material::Coal as usize + 1;
+
+/// Tablica właściwości liczona w czasie kompilacji — `properties()` jest
+/// wołane per komórka w każdej pętli fizyki, więc zwykły odczyt z tablicy
+/// zamiast dużego `match` budującego strukturę za każdym razem.
+static PROPERTIES_TABLE: [MaterialProps; MATERIAL_COUNT] = {
+    const ALL: [Material; MATERIAL_COUNT] = [
+        Material::Empty, Material::Sand, Material::Water, Material::Wall,
+        Material::Wood, Material::Ash, Material::Rubble, Material::Steam,
+        Material::Iron, Material::Copper, Material::Aluminium, Material::SteelPipe,
+        Material::PlasticPipe, Material::Ice, Material::LiquidNitrogen, Material::Pump,
+        Material::Fire, Material::Gunpowder, Material::Gasoline, Material::Coal,
+    ];
+    let mut table = [build_properties(Material::Empty); MATERIAL_COUNT];
+    let mut i = 0;
+    while i < MATERIAL_COUNT {
+        assert!(ALL[i] as usize == i);
+        table[i] = build_properties(ALL[i]);
+        i += 1;
+    }
+    table
+};
+
+#[inline]
 pub fn properties(m: Material) -> MaterialProps {
+    PROPERTIES_TABLE[m as usize]
+}
+
+const fn build_properties(m: Material) -> MaterialProps {
     match m {
         Material::Empty => MaterialProps {
             thermal_conductivity: 0.026,

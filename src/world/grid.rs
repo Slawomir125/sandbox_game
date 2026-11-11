@@ -74,6 +74,8 @@ pub struct Grid {
     /// gazu — tego dostarcza dopiero `gas_moles` niżej (patrz simulation/gas.rs).
     pressure: Vec<f32>,
     pressure_scratch: Vec<f32>,
+    /// Scratch dla `project`: komórka jest gazem i nie należy do RotatingBody.
+    open_gas_scratch: Vec<bool>,
     divergence: Vec<f32>,
     /// mol gazu w komórce — dopiero to daje ściśliwość: sprężenie/rozprężenie,
     /// realne nadciśnienie w zamkniętym zbiorniku, lokalny (nie globalny) punkt
@@ -178,6 +180,7 @@ impl Grid {
             vy_scratch: vec![0.0; width * height],
             pressure: vec![0.0; width * height],
             pressure_scratch: vec![0.0; width * height],
+            open_gas_scratch: vec![true; width * height],
             divergence: vec![0.0; width * height],
             gas_moles: vec![
                 gas::moles_at(pressure::DEFAULT_AMBIENT_PRESSURE_PA, AMBIENT_TEMPERATURE);
@@ -1028,41 +1031,58 @@ impl Grid {
     /// Granice dokładnie jak w diffuse_gas_in_air/pressure_ghost: ciało
     /// stałe/woda = nieprzepuszczalne (brak członu), poza siatką = otwarta
     /// atmosfera przy ambient_pressure_pa (rezerwuar Dirichleta).
-    fn step_gas_transport(&mut self) {
+    /// Relaksacja ciśnienia gazu między sąsiadami (patrz simulation/gas.rs).
+    /// Liczona tylko w wierszach [y0, y1) (aktywne chunki + halo, patrz
+    /// `active_row_range`) i równolegle per wiersz: każda komórka czyta
+    /// wyłącznie `gas_moles` z poprzedniej iteracji, więc kolejność nie ma
+    /// znaczenia, a wynik jest bit-identyczny z wersją sekwencyjną. Poza
+    /// zakresem `gas_moles` nie jest dotykane (jak w `project`), dlatego
+    /// zamiast swapu całych buforów kopiujemy z powrotem tylko ten zakres.
+    fn step_gas_transport(&mut self, y0: usize, y1: usize) {
+        let width = self.width;
+        let height = self.height;
+        let ambient = self.ambient_pressure_pa;
+        let (row0, row1) = (y0 * width, y1 * width);
         for _ in 0..gas::TRANSPORT_ITERATIONS {
-            for i in 0..self.material.len() {
-                if !self.process_mask[i] {
-                    self.gas_moles_scratch[i] = self.gas_moles[i];
-                    continue;
-                }
-                if !properties(self.material[i]).is_gas {
-                    self.gas_moles_scratch[i] = self.gas_moles[i];
-                    continue;
-                }
-                let x = (i % self.width) as isize;
-                let y = (i / self.width) as isize;
-                let t_self = self.temperature[i];
-                let mut delta = 0.0f32;
-                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-                    let (nx, ny) = (x + dx, y + dy);
-                    let neighbor_pressure = if nx < 0 || ny < 0
-                        || nx as usize >= self.width
-                        || ny as usize >= self.height
-                    {
-                        self.ambient_pressure_pa
-                    } else {
-                        let n_i = self.idx(nx as usize, ny as usize);
-                        if !properties(self.material[n_i]).is_gas {
-                            continue; // ciało stałe/woda: nieprzepuszczalne, brak wymiany
+            let gas_moles = &self.gas_moles;
+            let material = &self.material;
+            let temperature = &self.temperature;
+            let process_mask = &self.process_mask;
+            self.gas_moles_scratch[row0..row1]
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(local_y, out_row)| {
+                    let y = (y0 + local_y) as isize;
+                    for (x, out) in out_row.iter_mut().enumerate() {
+                        let i = y as usize * width + x;
+                        if !process_mask[i] || !properties(material[i]).is_gas {
+                            *out = gas_moles[i];
+                            continue;
                         }
-                        gas::pressure_from_moles(self.gas_moles[n_i], self.temperature[n_i])
-                    };
-                    let target_moles = gas::moles_at(neighbor_pressure, t_self);
-                    delta += gas::PRESSURE_RELAXATION_PER_NEIGHBOR * (target_moles - self.gas_moles[i]);
-                }
-                self.gas_moles_scratch[i] = (self.gas_moles[i] + delta).max(0.0);
-            }
-            std::mem::swap(&mut self.gas_moles, &mut self.gas_moles_scratch);
+                        let x = x as isize;
+                        let t_self = temperature[i];
+                        let mut delta = 0.0f32;
+                        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                            let (nx, ny) = (x + dx, y + dy);
+                            let neighbor_pressure = if nx < 0 || ny < 0
+                                || nx as usize >= width
+                                || ny as usize >= height
+                            {
+                                ambient
+                            } else {
+                                let n_i = ny as usize * width + nx as usize;
+                                if !properties(material[n_i]).is_gas {
+                                    continue; // ciało stałe/woda: nieprzepuszczalne, brak wymiany
+                                }
+                                gas::pressure_from_moles(gas_moles[n_i], temperature[n_i])
+                            };
+                            let target_moles = gas::moles_at(neighbor_pressure, t_self);
+                            delta += gas::PRESSURE_RELAXATION_PER_NEIGHBOR * (target_moles - gas_moles[i]);
+                        }
+                        *out = (gas_moles[i] + delta).max(0.0);
+                    }
+                });
+            self.gas_moles[row0..row1].copy_from_slice(&self.gas_moles_scratch[row0..row1]);
         }
     }
 
@@ -1115,7 +1135,7 @@ impl Grid {
             return;
         };
 
-        self.step_gas_transport();
+        self.step_gas_transport(y0, y1);
         self.apply_buoyancy(dt, y0, y1);
         self.enforce_solid_velocity_boundary(y0, y1);
         self.project(dt, y0, y1);
@@ -1288,71 +1308,104 @@ impl Grid {
             });
             // Reset pressure on solid cells (must be separate since we borrow material above).
         }
+        // Maska "otwarty gaz" (gaz i nie zajęty przez obracającą się bryłę)
+        // liczona RAZ na wywołanie, zamiast `properties()` + `rotating_body_mask`
+        // dla komórki i 4 sąsiadów w każdej z JACOBI_ITERATIONS iteracji.
+        // Obejmuje [y0-1, y1+1), bo pętle niżej czytają sąsiadów o 1 wiersz
+        // poza przetwarzanym zakresem.
+        {
+            let m0 = y0.saturating_sub(1) * width;
+            let m1 = (y1 + 1).min(height) * width;
+            let material = &self.material;
+            let rotating_mask = &self.rotating_body_mask;
+            self.open_gas_scratch[m0..m1]
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(r, out_row)| {
+                    let base = m0 + r * width;
+                    for (x, out) in out_row.iter_mut().enumerate() {
+                        let i = base + x;
+                        *out = properties(material[i]).is_gas && !rotating_mask[i];
+                    }
+                });
+        }
+        let open = &self.open_gas_scratch;
+
         for i in row0..row1 {
-            if !self.process_mask[i] { continue; }
-            if !properties(self.material[i]).is_gas || self.rotating_body_mask[i] {
+            if self.process_mask[i] && !open[i] {
                 self.pressure[i] = 0.0;
+            }
+        }
+
+        // Inline pressure_ghost: gaz → jego ciśnienie; ciało stałe → Neumann
+        // (self_p); poza siatką → Dirichlet (0).
+        #[inline(always)]
+        fn p_neighbor(
+            pressure: &[f32], open: &[bool], width: usize, height: usize,
+            nx: isize, ny: isize, self_p: f32,
+        ) -> f32 {
+            if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
+                0.0
+            } else {
+                let n_i = ny as usize * width + nx as usize;
+                if open[n_i] { pressure[n_i] } else { self_p }
             }
         }
 
         // Jacobi iterations — each iteration is fully parallelizable.
         for _ in 0..pressure::JACOBI_ITERATIONS {
             let pressure = &self.pressure;
-            let material = &self.material;
             let divergence = &self.divergence;
             let mask = &self.process_mask;
-            let rotating_mask = &self.rotating_body_mask;
-            self.pressure_scratch[row0..row1].par_iter_mut().enumerate().for_each(|(local_i, out)| {
-                let i = row0 + local_i;
-                if !mask[i] {
-                    // Spoczęty obszar: ciśnienie już zbiegło w poprzednich
-                    // tickach, nie ma sensu przeliczać Jacobiego 20×/tick.
-                    *out = pressure[i];
-                    return;
-                }
-                if !properties(material[i]).is_gas || rotating_mask[i] {
-                    *out = 0.0;
-                    return;
-                }
-                let x = (i % width) as isize;
-                let y = (i / width) as isize;
-                let self_p = pressure[i];
-                // Inline pressure_ghost: gas neighbour → its pressure; solid → Neumann (self_p); OOB → Dirichlet (0).
-                let p_neighbor = |nx: isize, ny: isize| -> f32 {
-                    if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
-                        0.0
-                    } else {
-                        let n_i = ny as usize * width + nx as usize;
-                        if properties(material[n_i]).is_gas && !rotating_mask[n_i] { pressure[n_i] } else { self_p }
+            self.pressure_scratch[row0..row1]
+                .par_chunks_mut(width)
+                .enumerate()
+                .for_each(|(local_y, out_row)| {
+                    let y = (y0 + local_y) as isize;
+                    for (x, out) in out_row.iter_mut().enumerate() {
+                        let i = y as usize * width + x;
+                        if !mask[i] {
+                            // Spoczęty obszar: ciśnienie już zbiegło w poprzednich
+                            // tickach, nie ma sensu przeliczać Jacobiego 20×/tick.
+                            *out = pressure[i];
+                            continue;
+                        }
+                        if !open[i] {
+                            *out = 0.0;
+                            continue;
+                        }
+                        let x = x as isize;
+                        let self_p = pressure[i];
+                        let p_l = p_neighbor(pressure, open, width, height, x - 1, y, self_p);
+                        let p_r = p_neighbor(pressure, open, width, height, x + 1, y, self_p);
+                        let p_u = p_neighbor(pressure, open, width, height, x, y - 1, self_p);
+                        let p_d = p_neighbor(pressure, open, width, height, x, y + 1, self_p);
+                        *out = (p_l + p_r + p_u + p_d - dx * dx * (rho / dt) * divergence[i]) / 4.0;
                     }
-                };
-                let p_l = p_neighbor(x-1, y);
-                let p_r = p_neighbor(x+1, y);
-                let p_u = p_neighbor(x, y-1);
-                let p_d = p_neighbor(x, y+1);
-                *out = (p_l + p_r + p_u + p_d - dx * dx * (rho / dt) * divergence[i]) / 4.0;
-            });
+                });
             self.pressure[row0..row1].copy_from_slice(&self.pressure_scratch[row0..row1]);
         }
 
-        // Velocity correction — serial (writes velocity, unique per cell, no conflicts).
-        for i in row0..row1 {
-            if !self.process_mask[i] { continue; }
-            if !properties(self.material[i]).is_gas || self.rotating_body_mask[i] { continue; }
-            let x = (i % width) as isize;
-            let y = (i / width) as isize;
-            let self_p = self.pressure[i];
-            let p_neighbor = |nx: isize, ny: isize| -> f32 {
-                if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
-                    0.0
-                } else {
-                    let n_i = ny as usize * width + nx as usize;
-                    if properties(self.material[n_i]).is_gas && !self.rotating_body_mask[n_i] { self.pressure[n_i] } else { self_p }
+        // Velocity correction — każda komórka pisze tylko własną prędkość,
+        // czyta tylko ciśnienie, więc równolegle po wierszach.
+        let pressure = &self.pressure;
+        let mask = &self.process_mask;
+        self.velocity_x[row0..row1]
+            .par_chunks_mut(width)
+            .zip(self.velocity_y[row0..row1].par_chunks_mut(width))
+            .enumerate()
+            .for_each(|(local_y, (vx_row, vy_row))| {
+                let y = (y0 + local_y) as isize;
+                for x in 0..width {
+                    let i = y as usize * width + x;
+                    if !mask[i] || !open[i] { continue; }
+                    let xi = x as isize;
+                    let self_p = pressure[i];
+                    let pn = |nx, ny| p_neighbor(pressure, open, width, height, nx, ny, self_p);
+                    vx_row[x] -= (dt / rho) * (pn(xi + 1, y) - pn(xi - 1, y)) / (2.0 * dx);
+                    vy_row[x] -= (dt / rho) * (pn(xi, y + 1) - pn(xi, y - 1)) / (2.0 * dx);
                 }
-            };
-            self.velocity_x[i] -= (dt / rho) * (p_neighbor(x+1,y) - p_neighbor(x-1,y)) / (2.0 * dx);
-            self.velocity_y[i] -= (dt / rho) * (p_neighbor(x,y+1) - p_neighbor(x,y-1)) / (2.0 * dx);
-        }
+            });
     }
 
     /// Adwekcja semi-Lagrange'a własnej prędkości: dla każdej komórki cofamy
@@ -1482,7 +1535,7 @@ impl Grid {
     ) {
         let y0 = 0;
         let y1 = self.height;
-        self.step_gas_transport();
+        self.step_gas_transport(y0, y1);
         self.apply_buoyancy(dt, y0, y1);
         self.enforce_solid_velocity_boundary(y0, y1);
         self.project_with_external_jacobi(dt, y0, y1, &mut jacobi_solve);
@@ -1558,33 +1611,36 @@ impl Grid {
 
     fn advect_velocity(&mut self, dt: f32) {
         let dx = heat::CELL_SIZE_M;
-        for y in 0..self.height {
-            for x in 0..self.width {
-                let i = self.idx(x, y);
-                if !self.process_mask[i] {
-                    self.vx_scratch[i] = self.velocity_x[i];
-                    self.vy_scratch[i] = self.velocity_y[i];
-                    continue;
+        let (width, height) = (self.width, self.height);
+        let velocity_x = &self.velocity_x;
+        let velocity_y = &self.velocity_y;
+        let material = &self.material;
+        let process_mask = &self.process_mask;
+        self.vx_scratch
+            .par_chunks_mut(width)
+            .zip(self.vy_scratch.par_chunks_mut(width))
+            .enumerate()
+            .for_each(|(y, (vx_row, vy_row))| {
+                for x in 0..width {
+                    let i = y * width + x;
+                    if !process_mask[i] {
+                        vx_row[x] = velocity_x[i];
+                        vy_row[x] = velocity_y[i];
+                        continue;
+                    }
+                    if !properties(material[i]).is_gas {
+                        vx_row[x] = 0.0;
+                        vy_row[x] = 0.0;
+                        continue;
+                    }
+                    let back_x = x as f32 - dt * velocity_x[i] / dx;
+                    let back_y = y as f32 - dt * velocity_y[i] / dx;
+                    let (svx, svy) =
+                        sample_vector_bilinear(velocity_x, velocity_y, back_x, back_y, width, height);
+                    vx_row[x] = svx;
+                    vy_row[x] = svy;
                 }
-                if !properties(self.material[i]).is_gas {
-                    self.vx_scratch[i] = 0.0;
-                    self.vy_scratch[i] = 0.0;
-                    continue;
-                }
-                let back_x = x as f32 - dt * self.velocity_x[i] / dx;
-                let back_y = y as f32 - dt * self.velocity_y[i] / dx;
-                let (svx, svy) = sample_vector_bilinear(
-                    &self.velocity_x,
-                    &self.velocity_y,
-                    back_x,
-                    back_y,
-                    self.width,
-                    self.height,
-                );
-                self.vx_scratch[i] = svx;
-                self.vy_scratch[i] = svy;
-            }
-        }
+            });
         std::mem::swap(&mut self.velocity_x, &mut self.vx_scratch);
         std::mem::swap(&mut self.velocity_y, &mut self.vy_scratch);
     }
@@ -3714,18 +3770,18 @@ fn advect_scalar_in_air(
     phase_check: fn(Material) -> bool,
 ) {
     let dx = heat::CELL_SIZE_M;
-    for y in 0..height {
-        for x in 0..width {
+    scratch.par_chunks_mut(width).enumerate().for_each(|(y, out_row)| {
+        for (x, out) in out_row.iter_mut().enumerate() {
             let i = y * width + x;
             if !mask[i] || !phase_check(material[i]) {
-                scratch[i] = field[i];
+                *out = field[i];
                 continue;
             }
             let back_x = x as f32 - dt * vx[i] / dx;
             let back_y = y as f32 - dt * vy[i] / dx;
-            scratch[i] = sample_scalar_bilinear(field, back_x, back_y, width, height);
+            *out = sample_scalar_bilinear(field, back_x, back_y, width, height);
         }
-    }
+    });
 }
 
 fn is_gas_phase(m: Material) -> bool {
@@ -5380,5 +5436,69 @@ mod tests {
             max_velocity_diff < 1e-3,
             "prędkość rozjechała się o {max_velocity_diff} m/s mimo identycznego solvera Jacobiego"
         );
+    }
+
+    /// Profil kosztu poszczególnych kroków pipeline'u na scenie zbliżonej do
+    /// rozgrywki (pełny świat 480x270, dwa ogniska, woda, piasek). Nie jest
+    /// testem poprawności — uruchamiaj ręcznie:
+    /// `cargo test --release profile_pipeline -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn profile_pipeline_steps_on_gameplay_scene() {
+        use std::time::{Duration, Instant};
+        let (w, h) = (480usize, 270usize);
+        let mut g = Grid::new(w, h);
+        for x in 0..w { g.set_material(x, h - 1, Material::Wall); }
+        for (cx, cy) in [(120isize, 255isize), (330, 255)] {
+            g.paint_circle(cx, cy, 8, Material::Wood);
+            g.heat_circle(cx, cy - 8, 3, 1400.0);
+        }
+        g.paint_circle(220, 250, 12, Material::Water);
+        g.paint_circle(420, 200, 10, Material::Sand);
+
+        const NAMES: [&str; 13] = [
+            "begin_tick", "heat_and_combustion", "radiation", "pressure",
+            "phase_transitions", "destruction", "falling_bodies", "joints",
+            "rotating_bodies", "gravity_liquid x3", "liquid_equalize",
+            "gravity_solid", "gas_ca+pumps+automation+end_tick",
+        ];
+        let mut acc = [Duration::ZERO; 13];
+        let dt = 1.0 / 60.0;
+        let (warmup, measured) = (120, 300);
+        for tick in 0..warmup + measured {
+            let mut t = Instant::now();
+            let mut lap = |acc: &mut [Duration; 13], k: usize| {
+                let now = Instant::now();
+                if tick >= warmup { acc[k] += now - t; }
+                t = now;
+            };
+            g.begin_tick(); lap(&mut acc, 0);
+            g.step_heat_and_combustion(dt); lap(&mut acc, 1);
+            g.step_radiation(dt); lap(&mut acc, 2);
+            g.step_pressure(dt); lap(&mut acc, 3);
+            g.step_phase_transitions(); lap(&mut acc, 4);
+            g.step_destruction(); lap(&mut acc, 5);
+            g.step_falling_bodies(dt); lap(&mut acc, 6);
+            g.step_joints(dt); lap(&mut acc, 7);
+            g.step_rotating_bodies(dt); lap(&mut acc, 8);
+            for _ in 0..3 { g.step_gravity_liquid(); } lap(&mut acc, 9);
+            g.step_liquid_pressure_equalize(); lap(&mut acc, 10);
+            g.step_gravity_solid(); lap(&mut acc, 11);
+            g.step_gas_ca(); g.step_pumps(); g.step_automation(dt); g.end_tick(); lap(&mut acc, 12);
+        }
+        let total: Duration = acc.iter().sum();
+        let (active, all) = g.active_chunk_stats();
+        println!("\n[profile] {measured} ticków, aktywne chunki na końcu: {active}/{all}");
+        println!("[profile] średnio {:.2} ms/tick", total.as_secs_f64() * 1000.0 / measured as f64);
+        let mut order: Vec<usize> = (0..13).collect();
+        order.sort_by(|&a, &b| acc[b].cmp(&acc[a]));
+        for k in order {
+            println!(
+                "[profile] {:>36}: {:7.3} ms/tick ({:4.1}%)",
+                NAMES[k],
+                acc[k].as_secs_f64() * 1000.0 / measured as f64,
+                100.0 * acc[k].as_secs_f64() / total.as_secs_f64()
+            );
+        }
     }
 }

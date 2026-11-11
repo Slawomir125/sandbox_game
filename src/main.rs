@@ -520,6 +520,9 @@ fn build_ui_vertices(
 /// tu na razie napędza tylko grawitację, ale szkielet zostaje ten sam.
 const SIM_HZ: f64 = 60.0;
 const SIM_DT: f64 = 1.0 / SIM_HZ;
+/// Maksymalna liczba ticków fizyki liczonych w jednej klatce (patrz pętla
+/// w `RedrawRequested`). Przy wolniejszej fizyce gra zwalnia zamiast zamarzać.
+const MAX_TICKS_PER_FRAME: u32 = 4;
 
 /// Temperatura "iskry" narzucanej pędzlem grzewczym (PPM) — powyżej progu
 /// zapłonu drewna (600K), więc trafienie w drewno faktycznie je zapala.
@@ -1301,7 +1304,14 @@ fn main() {
                             }
                         }
 
-                        while sim_accumulator >= SIM_DT {
+                        // Ochrona przed "spiralą śmierci": gdy tick fizyki trwa
+                        // dłużej niż SIM_DT, akumulator rósłby z klatki na klatkę
+                        // i każda klatka liczyłaby coraz więcej ticków (aż do
+                        // zamrożenia gry). Ograniczamy liczbę ticków na klatkę i
+                        // odrzucamy nadmiar — symulacja zwalnia zamiast się zawieszać.
+                        let mut ticks_this_frame = 0u32;
+                        while sim_accumulator >= SIM_DT && ticks_this_frame < MAX_TICKS_PER_FRAME {
+                            ticks_this_frame += 1;
                             let tick_start = Instant::now();
                             grid.begin_tick();
                             grid.step_heat_and_combustion(SIM_DT as f32);
@@ -1362,6 +1372,9 @@ fn main() {
                                     100.0 * active as f64 / total as f64,
                                 );
                             }
+                        }
+                        if ticks_this_frame == MAX_TICKS_PER_FRAME {
+                            sim_accumulator = sim_accumulator.min(SIM_DT);
                         }
 
                         grid.render_rgba_viewport(&mut rgba_buf, cam_x as usize, cam_y as usize, VIEWPORT_W, VIEWPORT_H);
