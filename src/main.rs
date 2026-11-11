@@ -102,6 +102,9 @@ fn main() {
                                     }
                                 }
                             } else {
+                                if !press_in_panel && app.menu.is_none() {
+                                    app.world_release();
+                                }
                                 dragging_slider = None;
                                 press_in_panel = false;
                             }

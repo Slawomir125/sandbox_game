@@ -46,6 +46,18 @@ pub(crate) enum Tab {
 const TABS: [(Tab, &str); 6] =
     [(Tab::Mat, "MAT"), (Tab::Body, "BODY"), (Tab::Joint, "JOINT"), (Tab::Auto, "AUTO"), (Tab::Scene, "SCENE"), (Tab::View, "VIEW")];
 
+/// Kształt pędzla: okrąg (malowanie ciągłe) albo figura przeciągana
+/// myszą od punktu naciśnięcia do puszczenia.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum BrushShape {
+    Circle,
+    Line,
+    Rect,
+    Box,
+}
+
+const SHAPES: [(BrushShape, &str); 4] = [(BrushShape::Circle, "BRUSH"), (BrushShape::Line, "LINE"), (BrushShape::Rect, "RECT"), (BrushShape::Box, "BOX")];
+
 #[derive(Clone, Copy, PartialEq)]
 enum BodyTool {
     Draw,
@@ -178,6 +190,9 @@ pub(crate) struct App {
     pub(crate) brush: Brush,
     pub(crate) tab: Tab,
     body_tool: BodyTool,
+    pub(crate) shape: BrushShape,
+    /// Początek przeciąganej figury [komórki].
+    drag_start: Option<(isize, isize)>,
     body_buffer: HashMap<(i32, i32), (Material, f32, f32)>,
     body_spin: bool,
     body_fixed: bool,
@@ -236,6 +251,8 @@ impl App {
             brush: Brush { paint: PaintKind::Material(Material::Sand), radius: 3, pump_dir: 0 },
             tab: Tab::Mat,
             body_tool: BodyTool::Draw,
+            shape: BrushShape::Circle,
+            drag_start: None,
             body_buffer: HashMap::new(),
             body_spin: true,
             body_fixed: false,
@@ -473,6 +490,11 @@ impl App {
             }
             K::BracketLeft => self.brush.radius = (self.brush.radius - 1).max(0),
             K::BracketRight => self.brush.radius = (self.brush.radius + 1).min(30),
+            K::KeyB => {
+                let i = SHAPES.iter().position(|(sh, _)| *sh == self.shape).unwrap_or(0);
+                self.shape = SHAPES[(i + 1) % SHAPES.len()].0;
+                self.say(format!("BRUSH SHAPE: {}", SHAPES[(i + 1) % SHAPES.len()].1));
+            }
             K::KeyR => {
                 self.brush.pump_dir = (self.brush.pump_dir + 1) % 4;
                 let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
@@ -514,8 +536,23 @@ impl App {
         if !left {
             return;
         }
+        if self.shape != BrushShape::Circle && self.draws_in_world() {
+            return; // figura: rysowana przy puszczeniu przycisku
+        }
+        let r = self.brush.radius;
+        self.stamp(gx, gy, r);
+    }
+
+    /// Czy bieżąca zakładka maluje w świecie (materiał albo kształt bryły).
+    fn draws_in_world(&self) -> bool {
+        self.tab == Tab::Mat || (self.tab == Tab::Body && self.body_tool == BodyTool::Draw)
+    }
+
+    /// Jedno przyłożenie pędzla o promieniu `r` w (gx, gy): materiał (MAT)
+    /// albo komórki rysowanej bryły (BODY).
+    fn stamp(&mut self, gx: isize, gy: isize, r: isize) {
         match self.tab {
-            Tab::Mat => self.paint(gx, gy),
+            Tab::Mat => self.paint(gx, gy, r),
             Tab::Body if self.body_tool == BodyTool::Draw => {
                 let PaintKind::Material(m) = self.brush.paint else {
                     self.warn("PICK A SOLID MATERIAL IN MAT TAB");
@@ -523,7 +560,7 @@ impl App {
                 };
                 if m == Material::Empty {
                     // Gumka: usuwa z bufora.
-                    let r = self.brush.radius as i32;
+                    let r = r as i32;
                     self.body_buffer.retain(|&(x, y), _| (x - gx as i32).pow(2) + (y - gy as i32).pow(2) > r * r);
                     return;
                 }
@@ -533,7 +570,6 @@ impl App {
                     _ => materials::AMBIENT_TEMPERATURE,
                 };
                 let fuel = if materials::properties(m).flammable { 1.0 } else { 0.0 };
-                let r = self.brush.radius;
                 for dy in -r..=r {
                     for dx in -r..=r {
                         if dx * dx + dy * dy > r * r {
@@ -550,8 +586,59 @@ impl App {
         }
     }
 
-    fn paint(&mut self, gx: isize, gy: isize) {
+    /// Komórki figury od `a` do `b`: (x, y, promień przyłożenia).
+    fn shape_cells(&self, a: (isize, isize), b: (isize, isize)) -> Vec<(isize, isize, isize)> {
         let r = self.brush.radius;
+        let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
+        let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
+        match self.shape {
+            BrushShape::Circle => vec![(b.0, b.1, r)],
+            BrushShape::Line => {
+                // Bresenham, każdy punkt z promieniem pędzla (grubość linii).
+                let (dx, dy) = ((b.0 - a.0).abs(), -(b.1 - a.1).abs());
+                let (sx, sy) = ((b.0 - a.0).signum(), (b.1 - a.1).signum());
+                let (mut x, mut y, mut err) = (a.0, a.1, dx + dy);
+                let mut out = Vec::new();
+                loop {
+                    out.push((x, y, r));
+                    if x == b.0 && y == b.1 {
+                        break;
+                    }
+                    let e2 = 2 * err;
+                    if e2 >= dy {
+                        err += dy;
+                        x += sx;
+                    }
+                    if e2 <= dx {
+                        err += dx;
+                        y += sy;
+                    }
+                }
+                out
+            }
+            BrushShape::Rect => (y0..=y1).flat_map(|y| (x0..=x1).map(move |x| (x, y, 0))).collect(),
+            BrushShape::Box => {
+                let t = r.max(1);
+                (y0..=y1)
+                    .flat_map(|y| (x0..=x1).map(move |x| (x, y)))
+                    .filter(|&(x, y)| x < x0 + t || x > x1 - t || y < y0 + t || y > y1 - t)
+                    .map(|(x, y)| (x, y, 0))
+                    .collect()
+            }
+        }
+    }
+
+    /// Puszczenie LPM nad światem: rysuje przeciąganą figurę.
+    pub(crate) fn world_release(&mut self) {
+        let Some(start) = self.drag_start.take() else { return };
+        let Some((fx, fy)) = self.cursor_world else { return };
+        let end = (fx.round() as isize, fy.round() as isize);
+        for (x, y, r) in self.shape_cells(start, end) {
+            self.stamp(x, y, r);
+        }
+    }
+
+    fn paint(&mut self, gx: isize, gy: isize, r: isize) {
         match self.brush.paint {
             PaintKind::Material(m) => self.grid.paint_circle(gx, gy, r, m),
             PaintKind::Mash => {
@@ -588,6 +675,10 @@ impl App {
     /// Pojedynczy klik LPM w świecie (narzędzia zakładek).
     pub(crate) fn world_press(&mut self) {
         let Some((fx, fy)) = self.cursor_world else { return };
+        if self.shape != BrushShape::Circle && self.draws_in_world() {
+            self.drag_start = Some((fx.round() as isize, fy.round() as isize));
+            return;
+        }
         let (cx, cy) = (fx.round().max(0.0) as usize, fy.round().max(0.0) as usize);
         let (cx, cy) = (cx.min(self.grid.width - 1), cy.min(self.grid.height - 1));
         match self.tab {
@@ -1030,6 +1121,7 @@ impl App {
         if let Some(i) = ui.swatches(&items, sel) {
             self.brush.paint = PAINT_OPTIONS[i];
         }
+        self.shape_choice(ui);
         let mut r = self.brush.radius as f32;
         if ui.slider("BRUSH RADIUS", &mut r, 0.0, 30.0, false, &format!("{}", self.brush.radius)) {
             self.brush.radius = r.round() as isize;
@@ -1042,6 +1134,16 @@ impl App {
         ui.text("VALVE: OPENED/CLOSED BY RULES. SPARK/INJECT: FIRED BY RULES (AUTO TAB)", COL_DIM);
     }
 
+    fn shape_choice(&mut self, ui: &mut ImUi) {
+        let sel = SHAPES.iter().position(|(sh, _)| *sh == self.shape);
+        if let Some(i) = ui.choice(&SHAPES.iter().map(|s| s.1).collect::<Vec<_>>(), sel, 4) {
+            self.shape = SHAPES[i].0;
+        }
+        if self.shape != BrushShape::Circle {
+            ui.text("DRAG FROM START TO END. LINE/BOX THICKNESS = BRUSH SIZE.", COL_DIM);
+        }
+    }
+
     fn panel_body(&mut self, ui: &mut ImUi) {
         ui.heading("RIGID BODIES");
         let tools = [(BodyTool::Draw, "DRAW"), (BodyTool::Select, "SELECT"), (BodyTool::Fix, "FIX"), (BodyTool::Delete, "DELETE")];
@@ -1052,6 +1154,7 @@ impl App {
         match self.body_tool {
             BodyTool::Draw => {
                 ui.text(&format!("MATERIAL: {} (MAT TAB)", self.brush.paint.label()), COL_TEXT);
+                self.shape_choice(ui);
                 ui.text("PAINT THE SHAPE, THEN CREATE. ERASE REMOVES FROM SHAPE.", COL_DIM);
                 ui.checkbox("ROTATING", &mut self.body_spin);
                 ui.checkbox("FIXED IN PLACE", &mut self.body_fixed);
@@ -1615,6 +1718,17 @@ impl App {
                 push_line(v, ax, ay, bx, by, th * 0.6, [1.0, 1.0, 1.0, 0.7], ww, wh);
             }
         }
+        // Podgląd przeciąganej figury.
+        if let (Some(a), Some((fx, fy))) = (self.drag_start, self.cursor_world) {
+            let b = (fx.round() as isize, fy.round() as isize);
+            let cells = self.shape_cells(a, b);
+            let c = [1.0, 0.85, 0.3, 0.45];
+            for (x, y, r) in cells.iter().take(20_000) {
+                let (sx, sy) = self.world_to_screen((*x as f32, *y as f32), ww, wh);
+                let half = cell_px * (*r as f32 + 0.5);
+                push_rect(v, sx - half, sy - half, 2.0 * half, 2.0 * half, c, ww, wh);
+            }
+        }
         // Cele wybranej reguły: czujnik (żółty) i siłownik (turkus).
         if let Some(r) = self.selected_rule.and_then(|k| self.grid.automation_rules().get(k).copied()) {
             let mark = |v: &mut Vec<UiVertex>, p: (f32, f32), half_cells: f32, c: [f32; 4]| {
@@ -2010,6 +2124,45 @@ mod tests {
         app.grid.joints().iter().position(|j| matches!(j.kind, JointKind::Revolute { .. }) && j.body_a.is_none()).unwrap()
     }
 
+
+    #[test]
+    fn shapes_draw_box_and_line() {
+        let mut app = App::new();
+        app.set_world(scenes::empty_world(60, 60), (0, 0));
+        app.menu = None;
+        app.tab = Tab::Mat;
+        app.brush.paint = PaintKind::Material(Material::SteelPipe);
+        app.brush.radius = 0;
+        app.shape = BrushShape::Box;
+        app.cursor_world = Some((10.0, 10.0));
+        app.world_press();
+        app.cursor_world = Some((20.0, 30.0));
+        app.world_hold(true, false); // przytrzymanie nie maluje figury
+        assert_eq!(app.grid.material_at(10, 10), Material::Empty);
+        app.world_release();
+        assert_eq!(app.grid.material_at(10, 10), Material::SteelPipe);
+        assert_eq!(app.grid.material_at(20, 30), Material::SteelPipe);
+        assert_eq!(app.grid.material_at(15, 10), Material::SteelPipe);
+        assert_eq!(app.grid.material_at(15, 20), Material::Empty, "box is hollow");
+        app.shape = BrushShape::Line;
+        app.cursor_world = Some((30.0, 5.0));
+        app.world_press();
+        app.cursor_world = Some((30.0, 25.0));
+        app.world_release();
+        assert!((5..=25).all(|y| app.grid.material_at(30, y) == Material::SteelPipe));
+        assert_eq!(app.grid.material_at(31, 15), Material::Empty, "1-cell line");
+        // Kształt bryły prostokątem.
+        app.tab = Tab::Body;
+        app.body_tool = BodyTool::Draw;
+        app.brush.paint = PaintKind::Material(Material::Iron);
+        app.shape = BrushShape::Rect;
+        app.cursor_world = Some((40.0, 40.0));
+        app.world_press();
+        app.cursor_world = Some((49.0, 43.0));
+        app.world_release();
+        assert_eq!(app.body_buffer.len(), 40);
+    }
+
 }
 
 const CONTROLS_TEXT: &[&str] = &[
@@ -2020,6 +2173,7 @@ const CONTROLS_TEXT: &[&str] = &[
     "KEYBOARD:",
     "WASD / ARROWS - MOVE CAMERA    TAB - NEXT PANEL",
     "1-9, 0 - MATERIALS    [ ] - BRUSH SIZE    R - FAN DIRECTION",
+    "B - BRUSH SHAPE: BRUSH / LINE / RECT / BOX (DRAG TO DRAW)",
     "ENTER - CREATE DRAWN BODY    SPACE - PAUSE    . - ONE STEP",
     "F5 / F9 - QUICK SAVE / LOAD    PGUP/PGDN - AIR PRESSURE",
     "ESC - CANCEL TOOL / MENU",
@@ -2039,7 +2193,7 @@ const GUIDE: &[(&str, &[&str])] = &[
     (
         "CYLINDER AND HEAD",
         &[
-            "- MAT TAB: PICK STEEL. DRAW TWO VERTICAL WALLS ABOUT 20 CELLS APART AND 40 TALL - THE BORE.",
+            "- MAT TAB: PICK STEEL, SHAPE LINE, BRUSH SIZE 0. DRAG TWO VERTICAL WALLS ABOUT 20 CELLS APART AND 40 TALL - THE BORE.",
             "- CLOSE THE TOP WITH A STEEL HEAD, BUT LEAVE TWO GAPS 3-4 CELLS WIDE: INTAKE AND EXHAUST PORTS.",
             "- PICK VALVE AND FILL BOTH GAPS. VALVES ARE CLOSED UNTIL A RULE OPENS THEM.",
             "- ABOVE EACH VALVE BUILD A STEEL DUCT (TWO WALLS) LEADING UP TO OPEN AIR.",
@@ -2049,7 +2203,7 @@ const GUIDE: &[(&str, &[&str])] = &[
     (
         "PISTON",
         &[
-            "- MAT TAB: PICK IRON. BODY TAB: DRAW TOOL, ROTATING ON. PAINT A RECTANGLE THAT FILLS THE BORE WIDTH EXACTLY, 4 CELLS TALL, A FEW CELLS BELOW THE HEAD.",
+            "- MAT TAB: PICK IRON. BODY TAB: DRAW TOOL, SHAPE RECT, ROTATING ON. DRAG A RECTANGLE THAT FILLS THE BORE WIDTH EXACTLY, 4 CELLS TALL, A FEW CELLS BELOW THE HEAD.",
             "- PRESS CREATE (ENTER). IT FALLS - THAT IS FINE FOR NOW.",
             "- JOINT TAB: SLIDE. CLICK THE PISTON, THEN CLICK A POINT STRAIGHT BELOW IT. IT NOW MOVES ONLY UP AND DOWN.",
             "THE SPACE BETWEEN PISTON TOP AND HEAD AT TOP DEAD CENTRE IS THE COMBUSTION CHAMBER. SMALLER = HIGHER COMPRESSION (PETROL ~5-8:1, DIESEL ~15-20:1).",
