@@ -77,6 +77,9 @@ pub(crate) fn font_glyph(c: u8) -> [u8; 5] {
         b'?' => [0x6, 0x1, 0x2, 0x0, 0x2],
         b'#' => [0xA, 0xF, 0xA, 0xF, 0xA],
         b'_' => [0x0, 0x0, 0x0, 0x0, 0xF],
+        b'~' => [0x0, 0x5, 0xA, 0x0, 0x0],
+        b'\'' => [0x4, 0x4, 0x0, 0x0, 0x0],
+        b'"' => [0xA, 0xA, 0x0, 0x0, 0x0],
         b'0' => [0x6, 0x9, 0x9, 0x9, 0x6],
         b'1' => [0x2, 0x6, 0x2, 0x2, 0x7],
         b'2' => [0x6, 0x1, 0x6, 0x8, 0xF],
@@ -152,29 +155,126 @@ pub(crate) enum UiInput {
     Drag(f32, u32),
 }
 
+/// Stan edycji pola tekstowego, trwały między klatkami (należy do gry).
+#[derive(Default)]
+pub(crate) struct UiState {
+    /// Edytowane pole: (id widgetu, bufor).
+    pub(crate) edit: Option<(u32, String)>,
+    /// Zatwierdzona wartość (Enter) czekająca na swój widget.
+    pub(crate) commit: Option<(u32, String)>,
+}
+
+impl UiState {
+    /// Klawisz dla edytowanego pola. Zwraca true, gdy zdarzenie zostało zużyte.
+    pub(crate) fn key(&mut self, code: winit::keyboard::KeyCode, text: Option<&str>) -> bool {
+        use winit::keyboard::KeyCode as K;
+        let Some((id, buf)) = self.edit.as_mut() else { return false };
+        match code {
+            K::Enter | K::NumpadEnter => {
+                self.commit = Some((*id, std::mem::take(buf)));
+                self.edit = None;
+            }
+            K::Escape => self.edit = None,
+            K::Backspace => {
+                buf.pop();
+            }
+            _ => {
+                if let Some(t) = text {
+                    for c in t.chars() {
+                        if (c.is_ascii_alphanumeric() || "._-+ ".contains(c)) && buf.len() < 40 {
+                            buf.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 pub(crate) struct ImUi<'a> {
     pub(crate) v: &'a mut Vec<UiVertex>,
     pub(crate) input: UiInput,
     pub(crate) y: f32,
     pub(crate) ww: f32,
     pub(crate) wh: f32,
+    /// Obszar widgetów: lewa krawędź i szerokość (panel albo okno menu).
+    x0: f32,
+    wdt: f32,
     next_id: u32,
     /// Klik trafił w jakiś widget.
     pub(crate) consumed: bool,
     /// Suwak chwycony tym klikiem (do dalszego przeciągania).
     pub(crate) grabbed_slider: Option<u32>,
+    state: &'a mut UiState,
 }
 
 impl<'a> ImUi<'a> {
-    pub(crate) fn new(v: &'a mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) -> Self {
+    pub(crate) fn new(v: &'a mut Vec<UiVertex>, state: &'a mut UiState, input: UiInput, ww: f32, wh: f32) -> Self {
         push_rect(v, 0.0, 0.0, PANEL_WIDTH_PX, wh, [0.08, 0.09, 0.11, 1.0], ww, wh);
-        Self { v, input, y: MARGIN, ww, wh, next_id: 0, consumed: false, grabbed_slider: None }
+        Self { v, input, y: MARGIN, ww, wh, x0: 0.0, wdt: PANEL_WIDTH_PX, next_id: 0, consumed: false, grabbed_slider: None, state }
     }
 
-    fn width() -> f32 {
-        PANEL_WIDTH_PX - 2.0 * MARGIN
+    /// Okno (menu) w zadanym prostokącie; id widgetów od 10000, żeby nie
+    /// kolidowały z panelem.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn window(v: &'a mut Vec<UiVertex>, state: &'a mut UiState, input: UiInput, ww: f32, wh: f32, x: f32, y: f32, w: f32, h: f32) -> Self {
+        push_rect(v, 0.0, 0.0, ww, wh, [0.0, 0.0, 0.0, 0.55], ww, wh);
+        push_rect(v, x - 2.0, y - 2.0, w + 4.0, h + 4.0, [0.35, 0.40, 0.48, 1.0], ww, wh);
+        push_rect(v, x, y, w, h, [0.07, 0.08, 0.10, 1.0], ww, wh);
+        // Klik poza oknem nie może trafić w panel ani świat pod spodem.
+        let consumed_outside = matches!(input, UiInput::Press(px, py) if !(px >= x && px < x + w && py >= y && py < y + h));
+        Self {
+            v,
+            input,
+            y: y + MARGIN,
+            ww,
+            wh,
+            x0: x,
+            wdt: w,
+            next_id: 10_000,
+            consumed: consumed_outside,
+            grabbed_slider: None,
+            state,
+        }
     }
 
+    fn left(&self) -> f32 {
+        self.x0 + MARGIN
+    }
+
+    fn inner_w(&self) -> f32 {
+        self.wdt - 2.0 * MARGIN
+    }
+
+    /// Duży nagłówek (tytuł okna).
+    pub(crate) fn title(&mut self, text: &str) {
+        let scale = 2.4;
+        let tw = text_width(text, scale);
+        draw_text(self.v, text, self.x0 + (self.wdt - tw) / 2.0, self.y + 2.0, scale, COL_HEAD, self.ww, self.wh);
+        self.y += 5.0 * scale + 12.0;
+    }
+
+    /// Pole tekstowe: klik → edycja, Enter → zwraca zatwierdzony tekst.
+    pub(crate) fn text_field(&mut self, label: &str, value: &str) -> Option<String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        draw_text(self.v, label, self.left(), self.y, 1.2, COL_DIM, self.ww, self.wh);
+        self.y += 9.0;
+        let (x, y, w, h) = (self.left(), self.y, self.inner_w(), ROW_H);
+        self.y += h + GAP;
+        let editing = self.state.edit.as_ref().is_some_and(|(e, _)| *e == id);
+        push_rect(self.v, x, y, w, h, if editing { [0.15, 0.20, 0.30, 1.0] } else { [0.13, 0.14, 0.16, 1.0] }, self.ww, self.wh);
+        let shown = if editing { format!("{}_", self.state.edit.as_ref().unwrap().1) } else { value.to_string() };
+        draw_text(self.v, &shown, x + 4.0, y + 4.5, TEXT_SCALE, COL_TEXT, self.ww, self.wh);
+        if self.pressed_in(x, y, w, h) {
+            self.state.edit = Some((id, value.to_string()));
+        }
+        if self.state.commit.as_ref().is_some_and(|(c, _)| *c == id) {
+            return self.state.commit.take().map(|(_, t)| t);
+        }
+        None
+    }
     fn pressed_in(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
         if let UiInput::Press(px, py) = self.input {
             if !self.consumed && px >= x && px < x + w && py >= y && py < y + h {
@@ -191,14 +291,14 @@ impl<'a> ImUi<'a> {
 
     pub(crate) fn heading(&mut self, text: &str) {
         self.y += 2.0;
-        draw_text(self.v, text, MARGIN, self.y, TEXT_SCALE, COL_HEAD, self.ww, self.wh);
+        draw_text(self.v, text, self.left(), self.y, TEXT_SCALE, COL_HEAD, self.ww, self.wh);
         self.y += 5.0 * TEXT_SCALE + 5.0;
     }
 
     pub(crate) fn text(&mut self, text: &str, color: [f32; 4]) {
         // Proste zawijanie po słowach do szerokości panelu.
         let scale = 1.2;
-        let max_chars = (Self::width() / (5.0 * scale)) as usize;
+        let max_chars = (self.inner_w() / (5.0 * scale)) as usize;
         let mut line = String::new();
         let mut lines = Vec::new();
         for word in text.split(' ') {
@@ -214,13 +314,13 @@ impl<'a> ImUi<'a> {
             lines.push(line);
         }
         for l in lines {
-            draw_text(self.v, &l, MARGIN, self.y, scale, color, self.ww, self.wh);
+            draw_text(self.v, &l, self.left(), self.y, scale, color, self.ww, self.wh);
             self.y += 5.0 * scale + 3.0;
         }
     }
 
     pub(crate) fn button(&mut self, label: &str, highlighted: bool) -> bool {
-        let (x, y, w, h) = (MARGIN, self.y, Self::width(), ROW_H);
+        let (x, y, w, h) = (self.left(), self.y, self.inner_w(), ROW_H);
         self.y += h + GAP;
         self.draw_button(x, y, w, h, label, highlighted);
         self.pressed_in(x, y, w, h)
@@ -241,11 +341,11 @@ impl<'a> ImUi<'a> {
         let per_row = per_row.max(1);
         for (row_i, row) in labels.chunks(per_row).enumerate() {
             let n = per_row as f32;
-            let bw = (Self::width() - GAP * (n - 1.0)) / n;
+            let bw = (self.inner_w() - GAP * (n - 1.0)) / n;
             let y = self.y;
             for (k, label) in row.iter().enumerate() {
                 let idx = row_i * per_row + k;
-                let x = MARGIN + k as f32 * (bw + GAP);
+                let x = self.left() + k as f32 * (bw + GAP);
                 self.draw_button(x, y, bw, ROW_H, label, selected == Some(idx));
                 if self.pressed_in(x, y, bw, ROW_H) {
                     hit = Some(idx);
@@ -257,14 +357,14 @@ impl<'a> ImUi<'a> {
     }
 
     pub(crate) fn checkbox(&mut self, label: &str, value: &mut bool) -> bool {
-        let (x, y) = (MARGIN, self.y);
+        let (x, y) = (self.left(), self.y);
         push_rect(self.v, x, y + 1.0, 12.0, 12.0, [0.18, 0.18, 0.20, 1.0], self.ww, self.wh);
         if *value {
             push_rect(self.v, x + 3.0, y + 4.0, 6.0, 6.0, [0.35, 0.9, 0.45, 1.0], self.ww, self.wh);
         }
         draw_text(self.v, label, x + 18.0, y + 3.0, TEXT_SCALE, COL_TEXT, self.ww, self.wh);
         self.y += ROW_H;
-        if self.pressed_in(x, y, Self::width(), ROW_H) {
+        if self.pressed_in(x, y, self.inner_w(), ROW_H) {
             *value = !*value;
             return true;
         }
@@ -276,18 +376,41 @@ impl<'a> ImUi<'a> {
     pub(crate) fn slider(&mut self, label: &str, value: &mut f32, min: f32, max: f32, log: bool, value_text: &str) -> bool {
         let id = self.next_id;
         self.next_id += 1;
-        draw_text(self.v, label, MARGIN, self.y, 1.2, COL_DIM, self.ww, self.wh);
-        let tw = text_width(value_text, 1.2);
-        draw_text(self.v, value_text, PANEL_WIDTH_PX - MARGIN - tw, self.y, 1.2, COL_TEXT, self.ww, self.wh);
+        draw_text(self.v, label, self.left(), self.y, 1.2, COL_DIM, self.ww, self.wh);
+        // Wartość klikalna: wpisanie dokładnej liczby (Enter zatwierdza).
+        let editing = self.state.edit.as_ref().is_some_and(|(e, _)| *e == id);
+        let shown = if editing { format!("{}_", self.state.edit.as_ref().unwrap().1) } else { value_text.to_string() };
+        let tw = text_width(&shown, 1.2);
+        let vx = self.x0 + self.wdt - MARGIN - tw;
+        if editing {
+            push_rect(self.v, vx - 2.0, self.y - 2.0, tw + 4.0, 10.0, [0.15, 0.20, 0.30, 1.0], self.ww, self.wh);
+        } else {
+            push_rect(self.v, vx - 2.0, self.y + 7.0, tw + 4.0, 1.0, [0.3, 0.35, 0.42, 1.0], self.ww, self.wh);
+        }
+        draw_text(self.v, &shown, vx, self.y, 1.2, COL_TEXT, self.ww, self.wh);
+        let value_hit = self.pressed_in(vx - 4.0, self.y - 3.0, tw + 8.0, 12.0);
+        if value_hit {
+            let num: String = value_text.chars().take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-').collect();
+            self.state.edit = Some((id, num));
+        }
+        let mut committed = false;
+        if self.state.commit.as_ref().is_some_and(|(c, _)| *c == id) {
+            if let Some((_, t)) = self.state.commit.take() {
+                if let Ok(v) = t.trim().parse::<f32>() {
+                    *value = v.clamp(min.min(max), max.max(min));
+                    committed = true;
+                }
+            }
+        }
         self.y += 9.0;
-        let (x, y, w, h) = (MARGIN, self.y, Self::width(), 8.0);
+        let (x, y, w, h) = (self.left(), self.y, self.inner_w(), 8.0);
         self.y += h + 6.0;
         let to_t = |v: f32| if log { ((v.max(min) / min).ln() / (max / min).ln()).clamp(0.0, 1.0) } else { ((v - min) / (max - min)).clamp(0.0, 1.0) };
         let from_t = |t: f32| if log { min * (max / min).powf(t) } else { min + t * (max - min) };
         push_rect(self.v, x, y, w, h, [0.18, 0.18, 0.20, 1.0], self.ww, self.wh);
         let t = to_t(*value);
         push_rect(self.v, x, y, w * t, h, [0.3, 0.6, 0.9, 1.0], self.ww, self.wh);
-        let mut changed = false;
+        let mut changed = committed;
         if self.pressed_in(x, y - 3.0, w, h + 6.0) {
             if let UiInput::Press(px, _) = self.input {
                 *value = from_t(((px - x) / w).clamp(0.0, 1.0));
@@ -307,11 +430,11 @@ impl<'a> ImUi<'a> {
     /// Siatka kafelków z kolorem i etykietą (2 kolumny).
     pub(crate) fn swatches(&mut self, items: &[([u8; 4], &str)], selected: Option<usize>) -> Option<usize> {
         let cols = 2;
-        let cw = (Self::width() - GAP) / cols as f32;
+        let cw = (self.inner_w() - GAP) / cols as f32;
         let mut hit = None;
         for (k, (color, label)) in items.iter().enumerate() {
             let (col, row) = (k % cols, k / cols);
-            let x = MARGIN + col as f32 * (cw + GAP);
+            let x = self.left() + col as f32 * (cw + GAP);
             let y = self.y + row as f32 * (ROW_H + 2.0);
             if selected == Some(k) {
                 push_rect(self.v, x - 1.0, y - 1.0, cw + 2.0, ROW_H + 2.0, [1.0, 0.9, 0.2, 1.0], self.ww, self.wh);
@@ -331,17 +454,17 @@ impl<'a> ImUi<'a> {
     /// Wiersz listy z tekstem, kolorową kropką stanu i przyciskiem "X".
     /// Zwraca true, gdy kliknięto "X".
     pub(crate) fn list_row(&mut self, text: &str, dot: Option<[f32; 4]>, color: [f32; 4]) -> bool {
-        let (x, y) = (MARGIN, self.y);
+        let (x, y) = (self.left(), self.y);
         let mut tx = x;
         if let Some(c) = dot {
             push_rect(self.v, x, y + 3.0, 6.0, 6.0, c, self.ww, self.wh);
             tx += 9.0;
         }
         let xw = 12.0;
-        let max_chars = ((Self::width() - (tx - x) - xw - 4.0) / 6.0) as usize;
+        let max_chars = ((self.inner_w() - (tx - x) - xw - 4.0) / 6.0) as usize;
         let shown: String = text.chars().take(max_chars).collect();
         draw_text(self.v, &shown, tx, y + 2.0, 1.2, color, self.ww, self.wh);
-        let bx = PANEL_WIDTH_PX - MARGIN - xw;
+        let bx = self.x0 + self.wdt - MARGIN - xw;
         push_rect(self.v, bx, y, xw, 11.0, [0.45, 0.16, 0.16, 1.0], self.ww, self.wh);
         draw_text(self.v, "X", bx + 3.5, y + 2.5, 1.2, [1.0, 0.9, 0.9, 1.0], self.ww, self.wh);
         self.y += 13.0;

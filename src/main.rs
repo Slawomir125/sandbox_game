@@ -38,6 +38,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(a) = args.first() {
         app.load_arg(a);
+        app.menu = None;
     }
     if let Some(v) = args.get(1) {
         // Drugi argument (diagnostyka): widok startowy.
@@ -82,31 +83,38 @@ fn main() {
                         MouseButton::Left => {
                             left_down = pressed;
                             if pressed {
-                                press_in_panel = cx < PANEL_WIDTH_PX;
-                                if press_in_panel {
-                                    let mut scratch = Vec::new();
-                                    let mut ui = ImUi::new(&mut scratch, UiInput::Press(cx, cy), ww, wh);
-                                    app.panel(&mut ui);
-                                    dragging_slider = ui.grabbed_slider;
+                                let mut scratch = Vec::new();
+                                if app.menu.is_some() {
+                                    // Menu nad wszystkim: klik nie trafia w panel ani świat.
+                                    press_in_panel = true;
+                                    let (_, grab) = app.run_menu(&mut scratch, UiInput::Press(cx, cy), ww, wh);
+                                    dragging_slider = grab;
+                                    if app.quit {
+                                        elwt.exit();
+                                    }
                                 } else {
-                                    app.world_press();
+                                    press_in_panel = cx < PANEL_WIDTH_PX;
+                                    if press_in_panel {
+                                        let (_, grab) = app.run_panel(&mut scratch, UiInput::Press(cx, cy), ww, wh);
+                                        dragging_slider = grab;
+                                    } else {
+                                        app.world_press();
+                                    }
                                 }
                             } else {
                                 dragging_slider = None;
                                 press_in_panel = false;
                             }
                         }
-                        MouseButton::Right => right_down = pressed && cx >= PANEL_WIDTH_PX,
-                        MouseButton::Middle if pressed => app.world_middle_press(),
+                        MouseButton::Right => right_down = pressed && cx >= PANEL_WIDTH_PX && app.menu.is_none(),
+                        MouseButton::Middle if pressed && app.menu.is_none() => app.world_middle_press(),
                         _ => {}
                     }
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     if event.state == ElementState::Pressed {
                         if let PhysicalKey::Code(code) = event.physical_key {
-                            if !app.key(code) {
-                                elwt.exit();
-                            }
+                            app.key(code, event.text.as_deref());
                         }
                     }
                 }
@@ -116,7 +124,7 @@ fn main() {
                     last_frame = now;
 
                     app.cursor_world = cursor_to_world(cursor_pos.x as f32, cursor_pos.y as f32, ww, wh, app.cam);
-                    if !press_in_panel {
+                    if !press_in_panel && app.menu.is_none() {
                         app.world_hold(left_down, right_down);
                     }
                     app.step_frame(frame_dt);
@@ -129,11 +137,14 @@ fn main() {
                         Some(id) if left_down => UiInput::Drag(cursor_pos.x as f32, id),
                         _ => UiInput::None,
                     };
-                    {
-                        let mut ui = ImUi::new(&mut verts, input, ww, wh);
-                        app.panel(&mut ui);
+                    if app.menu.is_some() {
+                        app.run_panel(&mut verts, UiInput::None, ww, wh);
+                        app.overlay(&mut verts, ww, wh);
+                        app.run_menu(&mut verts, input, ww, wh);
+                    } else {
+                        app.run_panel(&mut verts, input, ww, wh);
+                        app.overlay(&mut verts, ww, wh);
                     }
-                    app.overlay(&mut verts, ww, wh);
                     gpu.upload_ui(&verts);
 
                     match gpu.render(PANEL_WIDTH_PX, verts.len() as u32) {

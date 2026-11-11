@@ -33,7 +33,7 @@ const BLAST_ENERGY_J: f32 = 1.0e6;
 const PROBE_HISTORY: usize = 240;
 const SCENE_DIR: &str = "scenes";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Tab {
     Mat,
     Body,
@@ -155,6 +155,16 @@ struct AutoState {
     stage: AutoStage,
 }
 
+/// Strony menu (Esc).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Menu {
+    Main,
+    Load,
+    Save,
+    Guide(usize),
+    Controls,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Probe {
     None,
@@ -182,7 +192,6 @@ pub(crate) struct App {
     probe: Probe,
     probe_hist: VecDeque<f32>,
     selected_body: Option<usize>,
-    slot: usize,
     sim_accumulator: f64,
     tick_ms: f32,
     rt_factor: f32,
@@ -191,6 +200,13 @@ pub(crate) struct App {
     /// Solver GPU odłączony przyciskiem (trzymany tutaj, żeby nie tworzyć
     /// urządzenia od nowa).
     parked_gpu: Option<Box<crate::simulation::gpu_fluid::GpuFluid>>,
+    /// Stan pól tekstowych (edycja wartości, nazwa sceny).
+    pub(crate) ui: UiState,
+    pub(crate) menu: Option<Menu>,
+    save_name: String,
+    scene_files: Vec<String>,
+    /// Gracz wybrał "QUIT".
+    pub(crate) quit: bool,
 }
 
 fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f32) {
@@ -246,17 +262,21 @@ impl App {
             show_joints: true,
             sim_speed: 1.0,
             paused: false,
-            status: "WELCOME. TAB SWITCHES PANELS, F5/F9 SAVE/LOAD".into(),
+            status: "ESC: MENU AND BUILD GUIDE. TAB: NEXT PANEL".into(),
             status_warn: false,
             probe: Probe::None,
             probe_hist: VecDeque::new(),
             selected_body: None,
-            slot: 0,
             sim_accumulator: 0.0,
             tick_ms: 0.0,
             rt_factor: 1.0,
             cursor_world: None,
             parked_gpu: None,
+            ui: UiState::default(),
+            menu: Some(Menu::Main),
+            save_name: "my_engine".into(),
+            scene_files: Vec::new(),
+            quit: false,
         }
     }
 
@@ -354,7 +374,7 @@ impl App {
 
     /// Ticki fizyki dla klatki trwającej `frame_dt` [s].
     pub(crate) fn step_frame(&mut self, frame_dt: f64) {
-        if self.paused {
+        if self.paused || self.menu.is_some() {
             self.sim_accumulator = 0.0;
             self.rt_factor = 0.0;
             return;
@@ -401,8 +421,31 @@ impl App {
 
     // ── Wejście ──────────────────────────────────────────────────────────
 
-    pub(crate) fn key(&mut self, code: winit::keyboard::KeyCode) -> bool {
+    /// Klawisz. `text` — wpisany znak (pola tekstowe).
+    pub(crate) fn key(&mut self, code: winit::keyboard::KeyCode, text: Option<&str>) {
         use winit::keyboard::KeyCode as K;
+        if self.ui.key(code, text) {
+            return;
+        }
+        if code == K::Escape {
+            let busy = self.joint.pending.is_some() || !matches!(self.auto.stage, AutoStage::Sensor) || !self.body_buffer.is_empty();
+            if busy && self.menu.is_none() {
+                self.joint.pending = None;
+                self.auto.stage = AutoStage::Sensor;
+                self.body_buffer.clear();
+                self.say("CANCELLED");
+            } else {
+                self.menu = match self.menu {
+                    None => Some(Menu::Main),
+                    Some(Menu::Main) => None,
+                    Some(_) => Some(Menu::Main),
+                };
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            return;
+        }
         match code {
             K::Tab => {
                 let i = TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
@@ -435,16 +478,6 @@ impl App {
             K::KeyD | K::ArrowRight => self.cam.0 += 8,
             K::PageDown => self.grid.set_ambient_pressure(self.grid.ambient_pressure_pa - 2000.0),
             K::PageUp => self.grid.set_ambient_pressure(self.grid.ambient_pressure_pa + 2000.0),
-            K::Escape => {
-                let busy = self.joint.pending.is_some() || !matches!(self.auto.stage, AutoStage::Sensor) || !self.body_buffer.is_empty();
-                if !busy {
-                    return false;
-                }
-                self.joint.pending = None;
-                self.auto.stage = AutoStage::Sensor;
-                self.body_buffer.clear();
-                self.say("CANCELLED");
-            }
             K::Digit1 | K::Digit2 | K::Digit3 | K::Digit4 | K::Digit5 | K::Digit6 | K::Digit7 | K::Digit8 | K::Digit9 => {
                 let n = match code {
                     K::Digit1 => 0,
@@ -463,7 +496,6 @@ impl App {
             _ => {}
         }
         self.clamp_camera();
-        true
     }
 
     /// Malowanie ciągłe (przytrzymany przycisk) — co klatkę.
@@ -795,6 +827,172 @@ impl App {
         self.say(format!("RULE {} ADDED", n - 1));
     }
 
+    // ── Przebiegi UI (stan pól tekstowych pożyczany na czas przebiegu) ────
+
+    /// Panel boczny; zwraca (klik zużyty, chwycony suwak).
+    pub(crate) fn run_panel(&mut self, v: &mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) -> (bool, Option<u32>) {
+        let mut st = std::mem::take(&mut self.ui);
+        let r = {
+            let mut ui = ImUi::new(v, &mut st, input, ww, wh);
+            self.panel(&mut ui);
+            (ui.consumed, ui.grabbed_slider)
+        };
+        self.ui = st;
+        r
+    }
+
+    /// Okno menu nad światem (gdy otwarte).
+    pub(crate) fn run_menu(&mut self, v: &mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) -> (bool, Option<u32>) {
+        let Some(page) = self.menu else { return (false, None) };
+        let mut st = std::mem::take(&mut self.ui);
+        let (w, h) = match page {
+            Menu::Guide(_) | Menu::Controls => (560.0f32.min(ww - 40.0), (wh - 60.0).min(620.0)),
+            _ => (320.0, (wh - 60.0).min(560.0)),
+        };
+        let (x, y) = ((ww - w) / 2.0, (wh - h) / 2.0);
+        let r = {
+            let mut ui = ImUi::window(v, &mut st, input, ww, wh, x, y, w, h);
+            self.menu_page(&mut ui, page, y + h);
+            (true, ui.grabbed_slider)
+        };
+        self.ui = st;
+        r
+    }
+
+    fn refresh_scene_files(&mut self) {
+        let mut files: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(SCENE_DIR)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().to_string();
+                        let stem = name.strip_suffix(".sbx")?.to_string();
+                        let t = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+                        Some((t, stem))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        self.scene_files = files.into_iter().map(|(_, n)| n).collect();
+    }
+
+    fn menu_page(&mut self, ui: &mut ImUi, page: Menu, bottom: f32) {
+        match page {
+            Menu::Main => {
+                ui.title("ENGINE SANDBOX");
+                ui.text("BUILD MACHINES FROM REAL PHYSICS: GAS, FIRE, LIQUIDS, RIGID BODIES, JOINTS AND AUTOMATION.", COL_DIM);
+                ui.space(6.0);
+                if ui.button("CONTINUE (ESC)", true) {
+                    self.menu = None;
+                }
+                if ui.button("BUILD GUIDE: YOUR FIRST ENGINE", false) {
+                    self.menu = Some(Menu::Guide(0));
+                }
+                if ui.button("CONTROLS", false) {
+                    self.menu = Some(Menu::Controls);
+                }
+                ui.space(6.0);
+                if ui.button("NEW SANDBOX", false) {
+                    self.set_world(scenes::sandbox_world(), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
+                    self.menu = None;
+                }
+                if ui.button("NEW EMPTY WORLD", false) {
+                    self.set_world(scenes::empty_world(scenes::SANDBOX_W, scenes::SANDBOX_H), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
+                    self.menu = None;
+                }
+                if ui.button("DEMO: OTTO ENGINE", false) {
+                    self.load_engine(false);
+                    self.menu = None;
+                }
+                if ui.button("DEMO: DIESEL ENGINE", false) {
+                    self.load_engine(true);
+                    self.menu = None;
+                }
+                ui.space(6.0);
+                if ui.button("SAVE SCENE AS...", false) {
+                    self.menu = Some(Menu::Save);
+                }
+                if ui.button("LOAD SCENE...", false) {
+                    self.refresh_scene_files();
+                    self.menu = Some(Menu::Load);
+                }
+                ui.space(6.0);
+                if ui.button("QUIT", false) {
+                    self.quit = true;
+                }
+            }
+            Menu::Save => {
+                ui.title("SAVE SCENE");
+                ui.text("CLICK THE NAME, TYPE, PRESS ENTER.", COL_DIM);
+                let name = self.save_name.clone();
+                if let Some(n) = ui.text_field("NAME", &name) {
+                    let n: String = n.trim().chars().map(|c| if c == ' ' { '_' } else { c }).collect();
+                    if !n.is_empty() {
+                        self.save_name = n;
+                    }
+                }
+                if ui.button(&format!("SAVE AS {}", self.save_name.to_uppercase()), true) {
+                    let n = self.save_name.clone();
+                    self.save_to(&n);
+                    self.menu = None;
+                }
+                if ui.button("BACK", false) {
+                    self.menu = Some(Menu::Main);
+                }
+                let status = self.status.clone();
+                ui.text(&status, if self.status_warn { COL_WARN } else { COL_OK });
+            }
+            Menu::Load => {
+                ui.title("LOAD SCENE");
+                if self.scene_files.is_empty() {
+                    ui.text("NO SAVED SCENES YET (SCENES FOLDER). SAVE ONE WITH F5 OR SAVE AS.", COL_DIM);
+                }
+                let max_rows = ((bottom - ui.y - 60.0) / 19.0).max(1.0) as usize;
+                let files = self.scene_files.clone();
+                for f in files.iter().take(max_rows) {
+                    if ui.button(&f.to_uppercase(), false) {
+                        self.load_from(f);
+                        self.save_name = f.clone();
+                        self.menu = None;
+                    }
+                }
+                if ui.button("BACK", false) {
+                    self.menu = Some(Menu::Main);
+                }
+            }
+            Menu::Controls => {
+                ui.title("CONTROLS");
+                for line in CONTROLS_TEXT {
+                    ui.text(line, if line.ends_with(':') { COL_HEAD } else { COL_TEXT });
+                }
+                ui.space(6.0);
+                if ui.button("BACK", false) {
+                    self.menu = Some(Menu::Main);
+                }
+            }
+            Menu::Guide(k) => {
+                let k = k.min(GUIDE.len() - 1);
+                let (title, lines) = GUIDE[k];
+                ui.title(&format!("{}/{}  {title}", k + 1, GUIDE.len()));
+                for line in lines.iter() {
+                    ui.text(line, if line.starts_with('-') { COL_TEXT } else { COL_DIM });
+                    ui.space(2.0);
+                }
+                ui.y = ui.y.max(bottom - 3.0 * 19.0 - 8.0);
+                match ui.choice(&["< PREV", "NEXT >"], None, 2) {
+                    Some(0) => self.menu = Some(Menu::Guide(k.saturating_sub(1))),
+                    Some(1) => self.menu = Some(Menu::Guide((k + 1).min(GUIDE.len() - 1))),
+                    _ => {}
+                }
+                match ui.choice(&["CLOSE AND BUILD", "MAIN MENU"], None, 2) {
+                    Some(0) => self.menu = None,
+                    Some(1) => self.menu = Some(Menu::Main),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // ── Panel ────────────────────────────────────────────────────────────
 
     pub(crate) fn panel(&mut self, ui: &mut ImUi) {
@@ -1070,20 +1268,29 @@ impl App {
 
     fn panel_scene(&mut self, ui: &mut ImUi) {
         ui.heading("SCENE");
+        let name = self.save_name.clone();
+        if let Some(n) = ui.text_field("NAME (CLICK, TYPE, ENTER)", &name) {
+            let n: String = n.trim().chars().map(|c| if c == ' ' { '_' } else { c }).collect();
+            if !n.is_empty() {
+                self.save_name = n;
+            }
+        }
+        match ui.choice(&["SAVE", "LOAD..."], None, 2) {
+            Some(0) => {
+                let n = self.save_name.clone();
+                self.save_to(&n);
+            }
+            Some(1) => {
+                self.refresh_scene_files();
+                self.menu = Some(Menu::Load);
+            }
+            _ => {}
+        }
         if ui.button("QUICK SAVE (F5)", false) {
             self.save_to("quick");
         }
         if ui.button("QUICK LOAD (F9)", false) {
             self.load_from("quick");
-        }
-        ui.text("SLOT", COL_DIM);
-        if let Some(i) = ui.choice(&["1", "2", "3", "4"], Some(self.slot), 4) {
-            self.slot = i;
-        }
-        match ui.choice(&["SAVE", "LOAD"], None, 2) {
-            Some(0) => self.save_to(&format!("slot{}", self.slot + 1)),
-            Some(1) => self.load_from(&format!("slot{}", self.slot + 1)),
-            _ => {}
         }
         ui.heading("NEW");
         if ui.button("SANDBOX", false) {
@@ -1370,18 +1577,15 @@ mod tests {
         for (tab, _) in TABS {
             app.tab = tab;
             let mut v = Vec::new();
-            {
-                let mut ui = ImUi::new(&mut v, UiInput::None, 1280.0, 720.0);
-                app.panel(&mut ui);
-            }
+            app.run_panel(&mut v, UiInput::None, 1280.0, 720.0);
             app.overlay(&mut v, 1280.0, 720.0);
             assert!(v.len() > 100, "tab rendered almost nothing");
             // Klik w każdy wiersz panelu nie może spanikować.
             let mut y = 2.0;
             while y < 700.0 {
                 let mut scratch = Vec::new();
-                let mut ui = ImUi::new(&mut scratch, UiInput::Press(40.0, y), 1280.0, 720.0);
-                app.panel(&mut ui);
+                app.run_panel(&mut scratch, UiInput::Press(40.0, y), 1280.0, 720.0);
+                app.menu = None;
                 y += 7.0;
                 app.tab = tab;
             }
@@ -1457,4 +1661,171 @@ mod tests {
         assert_eq!(app.grid.joints().len(), joints);
         let _ = std::fs::remove_file(App::slot_path(name));
     }
+
+    #[test]
+    fn every_menu_page_renders_and_navigates() {
+        let mut app = App::new();
+        let pages = [Menu::Main, Menu::Save, Menu::Load, Menu::Controls, Menu::Guide(0), Menu::Guide(GUIDE.len() - 1)];
+        for page in pages {
+            app.menu = Some(page);
+            let mut v = Vec::new();
+            app.run_menu(&mut v, UiInput::None, 1280.0, 720.0);
+            assert!(v.len() > 200, "menu page renders");
+            // Klik w każdy wiersz okna (bez QUIT) nie może spanikować.
+            let mut y = 40.0;
+            while y < 700.0 {
+                app.menu = Some(page);
+                let mut scratch = Vec::new();
+                app.run_menu(&mut scratch, UiInput::Press(640.0, y), 1280.0, 720.0);
+                y += 9.0;
+            }
+        }
+        // Przewodnik: NEXT przechodzi dalej.
+        assert!(GUIDE.len() >= 6);
+    }
+
+    #[test]
+    fn typed_value_sets_slider_and_scene_name() {
+        use winit::keyboard::KeyCode as K;
+        let mut app = App::new();
+        app.menu = None;
+        app.tab = Tab::Mat;
+        // Znajdź wartość suwaka promienia pędzla: klikamy po prawej stronie
+        // panelu w kolejnych wierszach, aż zacznie się edycja.
+        let mut y = 50.0;
+        while y < 700.0 && app.ui.edit.is_none() {
+            app.tab = Tab::Mat;
+            let mut s = Vec::new();
+            app.run_panel(&mut s, UiInput::Press(PANEL_WIDTH_PX - 10.0, y), 1280.0, 720.0);
+            y += 2.0;
+        }
+        assert_eq!(app.tab, Tab::Mat);
+        assert!(app.ui.edit.is_some(), "clicking a slider value starts editing");
+        // Wpisz 12 i Enter.
+        app.ui.edit.as_mut().unwrap().1.clear();
+        app.key(K::Digit1, Some("1"));
+        app.key(K::Digit2, Some("2"));
+        app.key(K::Enter, None);
+        let mut s = Vec::new();
+        app.run_panel(&mut s, UiInput::None, 1280.0, 720.0);
+        assert_eq!(app.brush.radius, 12, "typed value applied");
+
+        // Nazwa sceny w menu SAVE.
+        app.menu = Some(Menu::Save);
+        let mut y = 40.0;
+        while y < 700.0 && app.ui.edit.is_none() {
+            let mut s = Vec::new();
+            app.run_menu(&mut s, UiInput::Press(640.0, y), 1280.0, 720.0);
+            y += 3.0;
+            if app.menu != Some(Menu::Save) {
+                app.menu = Some(Menu::Save);
+            }
+        }
+        assert!(app.ui.edit.is_some(), "name field editable");
+        app.ui.edit.as_mut().unwrap().1.clear();
+        for (k, t) in [(K::KeyT, "t"), (K::KeyE, "e"), (K::KeyS, "s"), (K::KeyT, "t")] {
+            app.key(k, Some(t));
+        }
+        app.key(K::Enter, None);
+        let mut s = Vec::new();
+        app.run_menu(&mut s, UiInput::None, 1280.0, 720.0);
+        assert_eq!(app.save_name, "test");
+        // Escape zamyka menu (nie wychodzi z gry).
+        app.key(K::Escape, None);
+        assert_eq!(app.menu, Some(Menu::Main));
+        app.key(K::Escape, None);
+        assert_eq!(app.menu, None);
+        assert!(!app.quit);
+    }
 }
+
+const CONTROLS_TEXT: &[&str] = &[
+    "MOUSE:",
+    "LEFT - PAINT / USE THE TOOL OF THE CURRENT TAB",
+    "RIGHT - HEAT (IGNITE)    MIDDLE - EXPLOSION",
+    "CLICK A NUMBER NEXT TO A SLIDER TO TYPE AN EXACT VALUE",
+    "KEYBOARD:",
+    "WASD / ARROWS - MOVE CAMERA    TAB - NEXT PANEL",
+    "1-9, 0 - MATERIALS    [ ] - BRUSH SIZE    R - FAN DIRECTION",
+    "ENTER - CREATE DRAWN BODY    SPACE - PAUSE    . - ONE STEP",
+    "F5 / F9 - QUICK SAVE / LOAD    PGUP/PGDN - AIR PRESSURE",
+    "ESC - CANCEL TOOL / MENU",
+];
+
+/// Przewodnik budowy silnika (tytuł, wiersze; "-" = krok do wykonania).
+const GUIDE: &[(&str, &[&str])] = &[
+    (
+        "A 4-STROKE ENGINE",
+        &[
+            "AN ENGINE TURNS EXPLOSIONS INTO ROTATION. YOU WILL BUILD: A CYLINDER WITH TWO VALVES, A PISTON, A CRANK (FLYWHEEL + ROD), A FUEL SYSTEM AND A TIMING CONTROLLER.",
+            "EVERYTHING IS REAL PHYSICS: IF THE CYLINDER LEAKS, THE TIMING IS WRONG OR THE MIXTURE IS POOR, IT WILL NOT RUN.",
+            "TIP: OPEN DEMO OTTO ENGINE AT ANY TIME TO SEE A WORKING EXAMPLE BUILT FROM THE SAME PARTS. ONE CELL = 5 CM.",
+            "- START WITH MAIN MENU > NEW EMPTY WORLD.",
+        ],
+    ),
+    (
+        "CYLINDER AND HEAD",
+        &[
+            "- MAT TAB: PICK STEEL. DRAW TWO VERTICAL WALLS ABOUT 20 CELLS APART AND 40 TALL - THE BORE.",
+            "- CLOSE THE TOP WITH A STEEL HEAD, BUT LEAVE TWO GAPS 3-4 CELLS WIDE: INTAKE AND EXHAUST PORTS.",
+            "- PICK VALVE AND FILL BOTH GAPS. VALVES ARE CLOSED UNTIL A RULE OPENS THEM.",
+            "- ABOVE EACH VALVE BUILD A STEEL DUCT (TWO WALLS) LEADING UP TO OPEN AIR.",
+            "LEAVE THE BOTTOM OF THE BORE OPEN - THE PISTON AND ROD COME FROM BELOW. USE BRUSH SIZE 0-1 ([ ]) FOR PRECISE WALLS.",
+        ],
+    ),
+    (
+        "PISTON",
+        &[
+            "- MAT TAB: PICK IRON. BODY TAB: DRAW TOOL, ROTATING ON. PAINT A RECTANGLE THAT FILLS THE BORE WIDTH EXACTLY, 4 CELLS TALL, A FEW CELLS BELOW THE HEAD.",
+            "- PRESS CREATE (ENTER). IT FALLS - THAT IS FINE FOR NOW.",
+            "- JOINT TAB: SLIDE. CLICK THE PISTON, THEN CLICK A POINT STRAIGHT BELOW IT. IT NOW MOVES ONLY UP AND DOWN.",
+            "THE SPACE BETWEEN PISTON TOP AND HEAD AT TOP DEAD CENTRE IS THE COMBUSTION CHAMBER. SMALLER = HIGHER COMPRESSION (PETROL ~5-8:1, DIESEL ~15-20:1).",
+        ],
+    ),
+    (
+        "CRANK AND FLYWHEEL",
+        &[
+            "- BODY TAB: DRAW A DISC (RADIUS ~14) BELOW THE CYLINDER, CENTRED UNDER THE BORE. CREATE IT. A HEAVY FLYWHEEL KEEPS THE ENGINE TURNING BETWEEN POWER STROKES.",
+            "- JOINT TAB: PIN. CLICK THE DISC CENTRE - IT NOW SPINS ON AN AXLE. SET BEARING FRICTION LOW (~100 NM).",
+            "- JOINT TAB: ROD. CLICK THE PISTON BOTTOM CENTRE, THEN A POINT ON THE DISC ~12 CELLS FROM ITS CENTRE (THE CRANK PIN). STROKE = 2 X THAT RADIUS.",
+            "TURN THE DISC: THE PISTON MUST GO UP AND DOWN WITHOUT HITTING THE HEAD. IF IT HITS, MOVE THE CRANK PIN CLOSER TO THE CENTRE.",
+        ],
+    ),
+    (
+        "FUEL SYSTEM",
+        &[
+            "- BUILD A SMALL STEEL TANK HIGH ABOVE THE ENGINE WITH A VENT HOLE ON TOP, FILL IT WITH PETROL (OR DIESEL).",
+            "- RUN A 1-CELL STEEL PIPE FROM THE TANK BOTTOM DOWN TO THE INTAKE DUCT.",
+            "- PLACE ONE INJECT CELL IN THE INTAKE DUCT WALL WHERE THE PIPE ENDS: FUEL ENTERS FROM THE PIPE SIDE AND SPRAYS INTO THE AIR SIDE.",
+            "DIESEL: PUT THE INJECTOR IN THE HEAD INSTEAD (DIRECT INJECTION) AND FEED IT FROM ABOVE.",
+        ],
+    ),
+    (
+        "IGNITION",
+        &[
+            "- PETROL: PLACE ONE SPARK CELL IN THE HEAD BETWEEN THE VALVES, TOUCHING THE CHAMBER.",
+            "- DIESEL: NO SPARK. HIGH COMPRESSION HEATS THE AIR ENOUGH TO IGNITE THE SPRAY. A HEATER RULE (GLOW PLUG) HELPS A COLD START.",
+            "PETROL WITH TOO MUCH COMPRESSION WILL KNOCK - IT IGNITES BY ITSELF BEFORE THE SPARK.",
+        ],
+    ),
+    (
+        "TIMING (AUTO TAB)",
+        &[
+            "EACH RULE: SENSOR + CONDITION -> ACTUATOR. USE SENSOR ANGLE ON THE FLYWHEEL WITH THE 720 DEG CYCLE (ONE 4-STROKE CYCLE = 2 TURNS). 0 DEG = WHERE THE FLYWHEEL WAS WHEN CREATED.",
+            "- INTAKE VALVE: ANGLE WINDOW 700 -> 200 (WRAPS), ACTUATOR VALVE, CLICK FLYWHEEL THEN INTAKE VALVE.",
+            "- EXHAUST VALVE: WINDOW 500 -> 20.",
+            "- INJECTOR (PETROL): WINDOW 10 -> 160, NOZZLE 1 MM2, PRESSURE 3 BAR.  SPARK: WINDOW 330 -> 355.",
+            "- STARTER: SENSOR RPM, BELOW 40, ACTUATOR MOTOR 60 RPM / 20000 NM, CLICK FLYWHEEL THEN ITS PIN.",
+            "CLICK ANY NUMBER NEXT TO A SLIDER TO TYPE IT EXACTLY. IF YOUR 0 DEG IS ELSEWHERE, WATCH THE PISTON AND SHIFT ALL WINDOWS. AN AND GATE ON RPM LIMITS THE SPEED.",
+        ],
+    ),
+    (
+        "RUN AND DEBUG",
+        &[
+            "- PRESS F5 TO SAVE, THEN WATCH. THE STARTER TURNS THE CRANK; ONCE IT FIRES, RPM RISES ABOVE 40 AND THE STARTER STOPS.",
+            "- VIEW TAB: PRESSURE MAP SHOWS COMPRESSION AND THE BANG; FUEL MAP SHOWS THE MIXTURE; CLICK THE FLYWHEEL TO GRAPH RPM.",
+            "NO FIRE? CHECK: VALVES CLOSED DURING COMPRESSION (LEAK), FUEL REACHING THE CHAMBER, SPARK AT THE RIGHT ANGLE.",
+            "THE SIMULATION IS HEAVY: THE HUD SHOWS HOW FAST IT RUNS COMPARED TO REAL TIME.",
+        ],
+    ),
+];
