@@ -1331,9 +1331,13 @@ impl Grid {
         }
         let open = &self.open_gas_scratch;
 
-        for i in row0..row1 {
-            if self.process_mask[i] && !open[i] {
-                self.pressure[i] = 0.0;
+        for ((p, &active), &is_open) in self.pressure[row0..row1]
+            .iter_mut()
+            .zip(&self.process_mask[row0..row1])
+            .zip(&open[row0..row1])
+        {
+            if active && !is_open {
+                *p = 0.0;
             }
         }
 
