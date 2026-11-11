@@ -159,7 +159,6 @@ impl Grid {
     }
 
     /// Zmienia silnik przegubu obrotowego (np. rozrusznik: włącz/wyłącz).
-    #[allow(dead_code)]
     pub fn set_joint_motor(&mut self, joint: usize, motor: Option<Motor>) {
         if let Some(j) = self.joints.get_mut(joint) {
             if let JointKind::Revolute { motor: m, .. } = &mut j.kind {
@@ -175,11 +174,73 @@ impl Grid {
         }
     }
 
-    #[allow(dead_code)]
+    /// Usuwa więz; reguły automatyki sterujące jego silnikiem znikają, a
+    /// indeksy w pozostałych regułach są przenumerowane.
     pub fn remove_joint(&mut self, joint: usize) {
-        if joint < self.joints.len() {
-            self.joints.remove(joint);
+        if joint >= self.joints.len() {
+            return;
         }
+        let (a, b) = (self.joints[joint].body_a, self.joints[joint].body_b);
+        self.joints.remove(joint);
+        let mut k = 0;
+        while k < self.automation_rules.len() {
+            if let Actuator::JointMotor { joint: j, .. } = &mut self.automation_rules[k].actuator {
+                if *j == joint {
+                    self.remove_automation_rule(k);
+                    continue;
+                }
+                if *j > joint {
+                    *j -= 1;
+                }
+            }
+            k += 1;
+        }
+        self.wake_bodies(a, b);
+    }
+
+    pub fn joints(&self) -> &[Joint] {
+        &self.joints
+    }
+
+    /// Punkty zaczepienia więzu w świecie [komórki]: (kotwica A, kotwica B).
+    pub fn joint_world_points(&self, joint: usize) -> Option<((f32, f32), (f32, f32))> {
+        let j = self.joints.get(joint)?;
+        let cs = heat::CELL_SIZE_M;
+        let pa = match j.body_a {
+            Some(i) => self.rotating_bodies.get(i)?.local_to_world_cells(j.anchor_a.0, j.anchor_a.1, cs),
+            None => (j.anchor_a.0 / cs, j.anchor_a.1 / cs),
+        };
+        let pb = self.rotating_bodies.get(j.body_b)?.local_to_world_cells(j.anchor_b.0, j.anchor_b.1, cs);
+        Some((pa, pb))
+    }
+
+    /// Oś prowadnicy w świecie (znormalizowana), gdy więz jest prowadnicą.
+    pub fn joint_axis_world(&self, joint: usize) -> Option<(f32, f32)> {
+        let j = self.joints.get(joint)?;
+        if let JointKind::Prismatic { axis, .. } = j.kind {
+            Some(match j.body_a {
+                Some(i) => self.rotating_bodies.get(i)?.rotate(axis.0, axis.1),
+                None => axis,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Najbliższy więz (dowolna z kotwic) w promieniu `r` komórek.
+    pub fn joint_near(&self, wx: f32, wy: f32, r: f32) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for k in 0..self.joints.len() {
+            if let Some((pa, pb)) = self.joint_world_points(k) {
+                for p in [pa, pb] {
+                    let d = ((p.0 - wx).powi(2) + (p.1 - wy).powi(2)).sqrt();
+                    if d <= r && best.is_none_or(|(_, bd)| d < bd) {
+                        best = Some((k, d));
+                    }
+                }
+            }
+        }
+        best.map(|(k, _)| k)
     }
 
     #[allow(dead_code)]

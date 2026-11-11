@@ -28,6 +28,7 @@ mod joint_solver;
 mod pumps;
 mod automation_step;
 mod render;
+pub use render::ViewMode;
 mod scene_io;
 #[cfg(test)]
 mod tests;

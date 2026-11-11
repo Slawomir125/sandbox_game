@@ -6,7 +6,7 @@ use super::*;
 use crate::simulation::falling_body::FallingBody;
 
 const MAGIC: &[u8; 8] = b"SBXSCENE";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SceneData {
@@ -35,6 +35,17 @@ struct SceneData {
     falling_bodies: Vec<FallingBody>,
     rotating_bodies: Vec<RotatingBody>,
     joints: Vec<Joint>,
+    /// Objętość gazu z poprzedniego kroku gazu (bryły mogły się od tego
+    /// czasu przesunąć — źródło dywergencji następnego kroku).
+    phi_prev: Vec<f32>,
+    /// Rozgrzewka solvera ciśnienia (ostatnia korekta q) — bez niej
+    /// wczytana scena liczyłaby inne iteracje i rozjechała się z oryginałem.
+    pcg_q: Vec<f64>,
+    pcg_q_range: (u64, u64),
+    pcg_q_dt: f64,
+    /// Lepkość turbulentna z ostatniego kroku gazu (przewodzenie ciepła na
+    /// początku następnego ticku z niej korzysta).
+    nu_t: Vec<f32>,
     camera: (i64, i64),
 }
 
@@ -67,6 +78,11 @@ impl Grid {
             falling_bodies: self.falling_bodies.clone(),
             rotating_bodies: self.rotating_bodies.clone(),
             joints: self.joints.clone(),
+            phi_prev: self.phi_prev.clone(),
+            pcg_q: self.pressure_scratch.q.clone(),
+            pcg_q_range: (self.pressure_scratch.q_range.0 as u64, self.pressure_scratch.q_range.1 as u64),
+            pcg_q_dt: self.pressure_scratch.q_dt,
+            nu_t: self.pressure_scratch.nu_t.clone(),
             camera: (camera.0 as i64, camera.1 as i64),
         };
         let mut out = Vec::with_capacity(64 * self.width * self.height);
@@ -120,6 +136,17 @@ impl Grid {
         // Odcisk brył w siatce jest funkcją ich położenia — odtwarzamy go
         // bez reakcji gazu (zapisany gaz już mu odpowiada).
         g.rasterize_bodies_silent();
+        if d.phi_prev.len() == n {
+            g.phi_prev = d.phi_prev;
+        }
+        if d.pcg_q.len() == g.pressure_scratch.q.len() {
+            g.pressure_scratch.q = d.pcg_q;
+            g.pressure_scratch.q_range = (d.pcg_q_range.0 as usize, d.pcg_q_range.1 as usize);
+            g.pressure_scratch.q_dt = d.pcg_q_dt;
+        }
+        if d.nu_t.len() == n {
+            g.pressure_scratch.nu_t = d.nu_t;
+        }
         Ok((g, (d.camera.0 as isize, d.camera.1 as isize)))
     }
 

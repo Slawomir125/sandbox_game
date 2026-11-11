@@ -70,6 +70,9 @@ pub(crate) struct PressureScratch {
     /// Wejście do budowy hierarchii wielosiatkowej (lokalne dla wierszy
     /// [y0, y1), indeks = globalny − y0·width).
     mg_extra: Vec<f64>,
+    mg_unk: Vec<bool>,
+    mg_r: Vec<f64>,
+    mg_z: Vec<f64>,
     mg_kx: Vec<f64>,
     mg_ky: Vec<f64>,
     mg: crate::simulation::multigrid::Multigrid,
@@ -110,6 +113,9 @@ impl PressureScratch {
             ax: vec![0.0; n],
             ay: vec![0.0; n],
             mg_extra: vec![0.0; n],
+            mg_unk: Vec::new(),
+            mg_r: Vec::new(),
+            mg_z: Vec::new(),
             mg_kx: vec![0.0; n],
             mg_ky: vec![0.0; n],
             mg: Default::default(),
@@ -935,22 +941,52 @@ impl Grid {
             ps.last_iterations = 0;
             return;
         }
-        // Prekondycjoner wielosiatkowy (patrz simulation::multigrid):
+        // Prekondycjoner wielosiatkowy (patrz simulation::multigrid) na
+        // prostokącie obejmującym niewiadome (nie całych wierszach — przy
+        // kilku aktywnych chunkach to rząd wielkości mniej pracy):
         // człon własny = diagonala − Σ współczynników ścianek do niewiadomych.
-        let rows = y1 - y0;
+        let (mut bx0, mut bx1, mut by0, mut by1) = (w, 0usize, y1, y0);
         for y in y0..y1 {
             for x in 0..w {
+                if ps.unknown[y * w + x] {
+                    bx0 = bx0.min(x);
+                    bx1 = bx1.max(x + 1);
+                    by0 = by0.min(y);
+                    by1 = by1.max(y + 1);
+                }
+            }
+        }
+        if bx1 <= bx0 || by1 <= by0 {
+            ps.last_iterations = 0;
+            return;
+        }
+        let (wl, hl) = (bx1 - bx0, by1 - by0);
+        let nl = wl * hl;
+        if std::env::var_os("SBX_TRACE_TRANSPORT").is_some() {
+            let nu = ps.unknown[r0..r1].iter().filter(|&&u| u).count();
+            eprintln!("mg bbox x {bx0}..{bx1} y {by0}..{by1} ({nl} cells, {nu} unknowns)");
+        }
+        for v in [&mut ps.mg_extra, &mut ps.mg_kx, &mut ps.mg_ky, &mut ps.mg_r, &mut ps.mg_z] {
+            if v.len() < nl {
+                v.resize(nl, 0.0);
+            }
+        }
+        ps.mg_unk.clear();
+        ps.mg_unk.resize(nl, false);
+        for y in by0..by1 {
+            for x in bx0..bx1 {
                 let i = y * w + x;
-                let li = i - r0;
+                let li = (y - by0) * wl + (x - bx0);
+                ps.mg_unk[li] = ps.unknown[i];
                 if !ps.unknown[i] {
                     ps.mg_extra[li] = 0.0;
                     ps.mg_kx[li] = 0.0;
                     ps.mg_ky[li] = 0.0;
                     continue;
                 }
-                let kx = -ps.ax[i];
-                let ky = -ps.ay[i];
-                let mut incident = kx + ky;
+                let kx = if x + 1 < bx1 { -ps.ax[i] } else { 0.0 };
+                let ky = if y + 1 < by1 { -ps.ay[i] } else { 0.0 };
+                let mut incident = -ps.ax[i] + if y + 1 < y1 { -ps.ay[i] } else { 0.0 };
                 if x > 0 {
                     incident += -ps.ax[i - 1];
                 }
@@ -963,15 +999,23 @@ impl Grid {
             }
         }
         {
-            let n = rows * w;
-            let (unk, ex, kx, ky) = (&ps.unknown[r0..r1], &ps.mg_extra[..n], &ps.mg_kx[..n], &ps.mg_ky[..n]);
-            ps.mg.build(w, rows, unk, ex, kx, ky);
+            let PressureScratch { mg, mg_unk, mg_extra, mg_kx, mg_ky, .. } = &mut *ps;
+            mg.build(wl, hl, mg_unk, &mg_extra[..nl], &mg_kx[..nl], &mg_ky[..nl]);
+        }
+        for i in r0..r1 {
+            ps.z[i] = 0.0;
         }
         stage_add(7, &mut tt);
         let apply_precond = |ps: &mut PressureScratch| {
             let mut t = std::time::Instant::now();
-            let PressureScratch { r, z, mg, .. } = ps;
-            mg.apply(&r[r0..r1], &mut z[r0..r1]);
+            let PressureScratch { r, z, mg, mg_r, mg_z, .. } = ps;
+            for y in by0..by1 {
+                mg_r[(y - by0) * wl..(y - by0 + 1) * wl].copy_from_slice(&r[y * w + bx0..y * w + bx1]);
+            }
+            mg.apply(&mg_r[..nl], &mut mg_z[..nl]);
+            for y in by0..by1 {
+                z[y * w + bx0..y * w + bx1].copy_from_slice(&mg_z[(y - by0) * wl..(y - by0 + 1) * wl]);
+            }
             stage_add(9, &mut t);
         };
 
@@ -1243,7 +1287,7 @@ impl Grid {
         flux_v.resize(w * (h + 1), [0.0; NQ]);
         // Prostokąt (y0, y1, x0, x1) ścianek poziomu ≥ k, dla k ≥ 1.
         let mut rects = [(usize::MAX, 0usize, usize::MAX, 0usize); MAX_TRANSPORT_LEVEL as usize + 1];
-        let mut mark = |rects: &mut [(usize, usize, usize, usize)], lvl: u32, ylo: usize, yhi: usize, xlo: usize, xhi: usize| {
+        let mark = |rects: &mut [(usize, usize, usize, usize)], lvl: u32, ylo: usize, yhi: usize, xlo: usize, xhi: usize| {
             for r in rects.iter_mut().take(lvl as usize + 1).skip(1) {
                 r.0 = r.0.min(ylo);
                 r.1 = r.1.max(yhi);

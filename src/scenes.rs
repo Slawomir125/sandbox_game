@@ -28,6 +28,7 @@ pub const WORLD_W: usize = 240;
 pub const WORLD_H: usize = 270;
 
 /// Wynik budowy sceny silnika: siatka + indeksy kluczowych elementów.
+#[allow(dead_code)] // piston/crank_joint/starter_rule — używane przez testy akceptacyjne
 pub struct EngineScene {
     pub grid: Grid,
     pub flywheel: usize,
@@ -256,5 +257,40 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         }
     }
 
-    EngineScene { grid: g, flywheel, piston, crank_joint, starter_rule, camera: (0, 60) }
+    EngineScene { grid: g, flywheel, piston, crank_joint, starter_rule, camera: (0, 80) }
+}
+
+/// Rozmiar świata piaskownicy (bez sceny referencyjnej).
+pub const SANDBOX_W: usize = 480;
+pub const SANDBOX_H: usize = 270;
+
+/// Pusty świat z podłogą.
+pub fn empty_world(w: usize, h: usize) -> Grid {
+    let mut g = Grid::new(w, h);
+    for x in 0..w {
+        g.set_material(x, h - 1, Material::Wall);
+    }
+    g
+}
+
+/// Świat startowy: podłoga + mała zautomatyzowana destylarnia (zacier z
+/// grzałką sterowaną termostatem) jako przykład reguły automatyki.
+pub fn sandbox_world() -> Grid {
+    use crate::materials::composition::binary_mix;
+    use crate::materials::SubstanceId;
+    let (w, h) = (SANDBOX_W, SANDBOX_H);
+    let mut g = empty_world(w, h);
+    let (sx, sy) = (20usize, h - 4);
+    for dx in 0..6 {
+        g.set_material(sx + dx, sy, Material::Wall);
+    }
+    g.paint_liquid_mixture((sx + 3) as isize, (sy - 1) as isize, 2, binary_mix(SubstanceId::Water, 0.7, SubstanceId::Ethanol));
+    g.add_automation_rule(rule(
+        Sensor::Temperature { x: sx + 3, y: sy - 1 },
+        ThresholdMode::ActivateBelow,
+        368.0,
+        Actuator::Heater { x: sx + 3, y: sy - 1, radius: 2, power_watts: 6000.0 },
+        None,
+    ));
+    g
 }

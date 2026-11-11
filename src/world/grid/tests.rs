@@ -2091,7 +2091,7 @@ fn debug_engine_otto() {
     let mut sc = crate::scenes::engine_otto();
     let g = &mut sc.grid;
     let t0 = std::time::Instant::now();
-    for t in 0..900u32 {
+    for t in 0..330u32 {
         g.step(1.0 / 60.0);
         if t % 15 == 0 {
             let (_, py, ang, w) = g.body_kinematics(sc.flywheel).unwrap();
@@ -2579,3 +2579,58 @@ fn debug_float_velocities() {
         println!("map {row}");
     }
 }
+
+#[test]
+#[ignore]
+fn profile_sandbox_idle() {
+    use std::time::Instant;
+    let mut g = crate::scenes::sandbox_world();
+    for _ in 0..120 { g.step(1.0 / 60.0); }
+    let dt = 1.0 / 60.0;
+    let names = ["begin+heat", "pressure", "bodies", "auto", "rad", "phase", "destr", "falling", "liquid", "equalize", "solid", "pumps", "end"];
+    let mut acc = [0f64; 13];
+    let n = 60;
+    for _ in 0..n {
+        let mut t = Instant::now();
+        let mut lap = |k: usize, acc: &mut [f64; 13]| { acc[k] += t.elapsed().as_secs_f64() * 1000.0; t = Instant::now(); };
+        g.begin_tick(); g.step_heat_and_combustion(dt); lap(0, &mut acc);
+        g.step_pressure(dt); lap(1, &mut acc);
+        g.step_rotating_bodies(dt); lap(2, &mut acc);
+        g.step_automation(dt); lap(3, &mut acc);
+        g.step_radiation(dt); lap(4, &mut acc);
+        g.step_phase_transitions(dt); lap(5, &mut acc);
+        g.step_destruction(); lap(6, &mut acc);
+        g.step_falling_bodies(dt); lap(7, &mut acc);
+        for _ in 0..3 { g.step_gravity_liquid(); } lap(8, &mut acc);
+        g.step_liquid_pressure_equalize(); lap(9, &mut acc);
+        g.step_gravity_solid(); lap(10, &mut acc);
+        g.step_pumps(); lap(11, &mut acc);
+        g.end_tick(); lap(12, &mut acc);
+    }
+    println!("active {:?}", g.active_chunk_stats());
+    for k in 0..13 { println!("{:>12}: {:7.3} ms", names[k], acc[k] / n as f64); }
+    use std::sync::atomic::Ordering;
+    for s in super::fluid::STAGE_NS.iter() { s.store(0, Ordering::Relaxed); }
+    for _ in 0..n { g.begin_tick(); g.step_pressure(dt); g.end_tick(); }
+    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  mg apply"].iter().enumerate() {
+        println!("  gas {name:>10}: {:8.3} ms", super::fluid::STAGE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
+    }
+    println!("iters {} rows {:?}", g.last_pressure_iterations(), g.active_row_range());
+}
+
+/// Zapis → odczyt daje stan, z którego symulacja biegnie identycznie jak z
+/// oryginału (silnik w trakcie pracy: bryły, więzy z impulsami, reguły).
+#[test]
+fn scene_roundtrip_continues_bit_identically() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    for _ in 0..20 { g.step(1.0 / 60.0); }
+    let bytes = g.save_scene_bytes((0, 0));
+    let (mut copy, _) = Grid::load_scene_bytes(&bytes).expect("load");
+    for _ in 0..20 {
+        g.step(1.0 / 60.0);
+        copy.step(1.0 / 60.0);
+    }
+    assert_eq!(g.save_scene_bytes((0, 0)), copy.save_scene_bytes((0, 0)), "simulation diverged after reload");
+}
+

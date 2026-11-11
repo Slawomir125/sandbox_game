@@ -160,7 +160,6 @@ impl Grid {
     }
 
     /// Unieruchamia (przytwierdza do świata) albo uwalnia bryłę.
-    #[allow(dead_code)]
     pub fn set_body_fixed(&mut self, idx: usize, fixed: bool) {
         if let Some(b) = self.rotating_bodies.get_mut(idx) {
             b.fixed = fixed;
@@ -171,29 +170,131 @@ impl Grid {
         }
     }
 
-    /// Komórki wszystkich brył do narysowania: (x, y, materiał, temperatura).
-    pub fn rotating_body_render_cells(&self) -> Vec<(usize, usize, Material, f32)> {
+    /// Rysuje bryły do bufora widoku metodą odwrotną: każda komórka widoku
+    /// w obrysie bryły pyta, która komórka bryły ją pokrywa — bez dziur przy
+    /// obrocie. `tint` dostaje indeks bryły i kolor, zwraca kolor końcowy.
+    pub fn render_bodies_viewport(
+        &self,
+        out: &mut [u8],
+        cam: (isize, isize),
+        vp_w: usize,
+        vp_h: usize,
+        tint: impl Fn(usize, [u8; 4]) -> [u8; 4],
+    ) {
+        let cs = heat::CELL_SIZE_M;
+        for (bi, body) in self.rotating_bodies.iter().enumerate() {
+            let r = body.bounding_radius_cells.ceil() as isize + 1;
+            let (cx, cy) = (body.pos_x.round() as isize, body.pos_y.round() as isize);
+            for wy in (cy - r).max(cam.1)..=(cy + r).min(cam.1 + vp_h as isize - 1) {
+                for wx in (cx - r).max(cam.0)..=(cx + r).min(cam.0 + vp_w as isize - 1) {
+                    let (lx, ly) = body.world_cells_to_local(wx as f32, wy as f32, cs);
+                    let Some(ci) = body.cell_at_local(lx, ly, cs) else { continue };
+                    let c = &body.cells[ci];
+                    let color = tint(bi, crate::materials::color_for(c.material, c.temperature));
+                    let i = ((wy - cam.1) as usize * vp_w + (wx - cam.0) as usize) * 4;
+                    out[i..i + 4].copy_from_slice(&color);
+                }
+            }
+        }
+    }
+
+    /// Komórki wszystkich brył do narysowania: (x, y, materiał, temperatura, bryła).
+    #[allow(dead_code)]
+    pub fn rotating_body_render_cells_owned(&self) -> Vec<(usize, usize, Material, f32, usize)> {
         let mut out = Vec::new();
         let cs = heat::CELL_SIZE_M;
-        for body in &self.rotating_bodies {
+        for (bi, body) in self.rotating_bodies.iter().enumerate() {
             for c in &body.cells {
                 let (wx, wy) = body.local_to_world_cells(c.local_x_m, c.local_y_m, cs);
                 let (wx, wy) = (wx.round() as isize, wy.round() as isize);
                 if wx >= 0 && wy >= 0 && (wx as usize) < self.width && (wy as usize) < self.height {
-                    out.push((wx as usize, wy as usize, c.material, c.temperature));
+                    out.push((wx as usize, wy as usize, c.material, c.temperature, bi));
                 }
             }
         }
         out
     }
 
-    #[allow(dead_code)]
     pub fn rotating_body_count(&self) -> usize {
         self.rotating_bodies.len()
     }
 
+    /// Wszystkie bryły zawierające punkt świata [komórki] (narzędzia UI:
+    /// przegub w miejscu nałożenia dwóch brył łączy je ze sobą).
+    pub fn bodies_at_world(&self, wx: f32, wy: f32) -> Vec<usize> {
+        let cs = heat::CELL_SIZE_M;
+        (0..self.rotating_bodies.len())
+            .filter(|&i| {
+                let b = &self.rotating_bodies[i];
+                let (lx, ly) = b.world_cells_to_local(wx, wy, cs);
+                b.cell_at_local(lx, ly, cs).is_some()
+            })
+            .collect()
+    }
+
+    pub fn body_is_fixed(&self, idx: usize) -> bool {
+        self.rotating_bodies.get(idx).is_some_and(|b| b.fixed)
+    }
+
+    pub fn body_mass_kg(&self, idx: usize) -> f32 {
+        self.rotating_bodies.get(idx).map(|b| b.mass_kg).unwrap_or(0.0)
+    }
+
+    /// Usuwa bryłę razem z jej więzami i regułami, które jej dotyczą;
+    /// indeksy w pozostałych więzach i regułach są przenumerowane, a odcisk
+    /// bryły w gazie zwolniony (komórki wypełnia gaz od sąsiadów).
+    pub fn remove_rotating_body(&mut self, idx: usize) {
+        if idx >= self.rotating_bodies.len() {
+            return;
+        }
+        let mut j = self.joints.len();
+        while j > 0 {
+            j -= 1;
+            let jt = &self.joints[j];
+            if jt.body_b == idx || jt.body_a == Some(idx) {
+                self.remove_joint(j);
+            }
+        }
+        for jt in &mut self.joints {
+            if jt.body_b > idx {
+                jt.body_b -= 1;
+            }
+            if let Some(a) = &mut jt.body_a {
+                if *a > idx {
+                    *a -= 1;
+                }
+            }
+        }
+        let refers = |s: &Sensor| match *s {
+            Sensor::BodyAngle { body, .. } | Sensor::BodyRpm { body } | Sensor::BodyPositionX { body } | Sensor::BodyPositionY { body } => Some(body),
+            _ => None,
+        };
+        let mut k = 0;
+        while k < self.automation_rules.len() {
+            let r = &self.automation_rules[k];
+            let hit = refers(&r.sensor) == Some(idx) || r.gate.as_ref().and_then(|g| refers(&g.sensor)) == Some(idx);
+            if hit {
+                self.remove_automation_rule(k);
+                continue;
+            }
+            let r = &mut self.automation_rules[k];
+            for s in std::iter::once(&mut r.sensor).chain(r.gate.as_mut().map(|g| &mut g.sensor)) {
+                match s {
+                    Sensor::BodyAngle { body, .. } | Sensor::BodyRpm { body } | Sensor::BodyPositionX { body } | Sensor::BodyPositionY { body } => {
+                        if *body > idx {
+                            *body -= 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            k += 1;
+        }
+        self.rotating_bodies.remove(idx);
+        self.rasterize_bodies();
+    }
+
     /// Bryła zajmująca punkt świata [komórki] (do wybierania w UI).
-    #[allow(dead_code)]
     pub fn body_at_world(&self, wx: f32, wy: f32) -> Option<usize> {
         let cs = heat::CELL_SIZE_M;
         self.rotating_bodies.iter().position(|b| {
@@ -203,7 +304,6 @@ impl Grid {
     }
 
     /// Kąt bryły [rad] i prędkość kątowa [rad/s] (czujniki).
-    #[allow(dead_code)]
     pub fn body_kinematics(&self, idx: usize) -> Option<(f32, f32, f32, f32)> {
         self.rotating_bodies.get(idx).map(|b| (b.pos_x, b.pos_y, b.angle, b.angular_vel))
     }

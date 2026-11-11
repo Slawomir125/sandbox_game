@@ -13,12 +13,15 @@ impl Grid {
         self.automation_prev.push(false);
     }
 
-    #[allow(dead_code)]
     pub fn automation_rules(&self) -> &[AutomationRule] {
         &self.automation_rules
     }
 
-    #[allow(dead_code)]
+    /// Czy reguła była aktywna w ostatnim kroku (podgląd w UI).
+    pub fn automation_rule_active(&self, idx: usize) -> bool {
+        self.automation_prev.get(idx).copied().unwrap_or(false)
+    }
+
     pub fn remove_automation_rule(&mut self, idx: usize) {
         if idx < self.automation_rules.len() {
             self.automation_rules.remove(idx);

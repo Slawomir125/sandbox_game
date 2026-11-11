@@ -1,0 +1,1440 @@
+//! Stan gry: świat, kamera, narzędzia gracza i panel z zakładkami.
+//!
+//! Wszystko, z czego zbudowane są silniki referencyjne (bryły, przeguby,
+//! prowadnice, korbowody, zawory, świece, wtryskiwacze, reguły automatyki
+//! z oknami kątowymi i warunkiem dodatkowym), gracz może zbudować i
+//! edytować tymi narzędziami — sceny referencyjne to tylko przykłady.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
+
+use crate::materials::{self, composition, Material, SubstanceId};
+use crate::scenes;
+use crate::simulation::automation::{Actuator, AutomationRule, Gate, Sensor, ThresholdMode};
+use crate::simulation::joints::{JointKind, Motor};
+use crate::tools::*;
+use crate::ui::*;
+use crate::world::grid::{Grid, ViewMode};
+
+/// Rozmiar widoku [komórki] — tekstura świata na ekranie.
+pub(crate) const VIEWPORT_W: usize = 240;
+pub(crate) const VIEWPORT_H: usize = 135;
+
+pub(crate) const SIM_DT: f64 = 1.0 / 60.0;
+/// Maks. ticków fizyki na klatkę — przy wolnej fizyce gra zwalnia zamiast
+/// zamarzać.
+const MAX_TICKS_PER_FRAME: u32 = 4;
+/// Budżet czasu fizyki na klatkę [s] — powyżej przestajemy liczyć kolejne
+/// ticki w tej klatce (płynność okna ważniejsza niż nadrabianie).
+const PHYSICS_BUDGET_S: f64 = 0.05;
+const SPARK_TEMPERATURE: f32 = 1400.0;
+const BLAST_RADIUS_CELLS: isize = 6;
+const BLAST_ENERGY_J: f32 = 1.0e6;
+const PROBE_HISTORY: usize = 240;
+const SCENE_DIR: &str = "scenes";
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Tab {
+    Mat,
+    Body,
+    Joint,
+    Auto,
+    Scene,
+    View,
+}
+
+const TABS: [(Tab, &str); 6] =
+    [(Tab::Mat, "MAT"), (Tab::Body, "BODY"), (Tab::Joint, "JOINT"), (Tab::Auto, "AUTO"), (Tab::Scene, "SCENE"), (Tab::View, "VIEW")];
+
+#[derive(Clone, Copy, PartialEq)]
+enum BodyTool {
+    Draw,
+    Select,
+    Fix,
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum JointTool {
+    Pin,
+    Slide,
+    Rod,
+    Weld,
+    Delete,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SensorKind {
+    Temp,
+    Pres,
+    Level,
+    Angle,
+    Rpm,
+    PosX,
+    PosY,
+}
+
+const SENSOR_KINDS: [(SensorKind, &str); 7] = [
+    (SensorKind::Temp, "TEMP"),
+    (SensorKind::Pres, "PRES"),
+    (SensorKind::Level, "LEVEL"),
+    (SensorKind::Angle, "ANGLE"),
+    (SensorKind::Rpm, "RPM"),
+    (SensorKind::PosX, "POS X"),
+    (SensorKind::PosY, "POS Y"),
+];
+
+impl SensorKind {
+    fn on_body(self) -> bool {
+        matches!(self, SensorKind::Angle | SensorKind::Rpm | SensorKind::PosX | SensorKind::PosY)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ActKind {
+    Valve,
+    Heater,
+    Fan,
+    Spark,
+    Injector,
+    Motor,
+}
+
+const ACT_KINDS: [(ActKind, &str); 6] = [
+    (ActKind::Valve, "VALVE"),
+    (ActKind::Spark, "SPARK"),
+    (ActKind::Injector, "INJECT"),
+    (ActKind::Heater, "HEATER"),
+    (ActKind::Fan, "FAN"),
+    (ActKind::Motor, "MOTOR"),
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum ModeKind {
+    Above,
+    Below,
+    Window,
+}
+
+#[derive(Clone, Copy)]
+enum AutoStage {
+    Sensor,
+    Actuator(Sensor),
+    Gate(Sensor, Actuator),
+}
+
+struct JointState {
+    tool: JointTool,
+    /// Tarcie: moment [N·m] dla przegubu, siła [N] dla prowadnicy.
+    friction: f32,
+    motor: bool,
+    motor_rpm: f32,
+    motor_torque: f32,
+    /// Pierwszy klik dwuklikowych narzędzi: punkt świata i bryła pod nim.
+    pending: Option<((f32, f32), Option<usize>)>,
+}
+
+struct AutoState {
+    sensor: SensorKind,
+    mode: ModeKind,
+    threshold: f32,
+    from: f32,
+    to: f32,
+    period720: bool,
+    act: ActKind,
+    heater_kw: f32,
+    fan_speed: f32,
+    nozzle_mm2: f32,
+    rail_bar: f32,
+    motor_rpm: f32,
+    motor_torque: f32,
+    gate: bool,
+    gate_sensor: SensorKind,
+    gate_below: bool,
+    gate_threshold: f32,
+    stage: AutoStage,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Probe {
+    None,
+    Cell(usize, usize),
+    Body(usize),
+}
+
+pub(crate) struct App {
+    pub(crate) grid: Grid,
+    pub(crate) cam: (isize, isize),
+    pub(crate) brush: Brush,
+    pub(crate) tab: Tab,
+    body_tool: BodyTool,
+    body_buffer: HashMap<(i32, i32), (Material, f32, f32)>,
+    body_spin: bool,
+    body_fixed: bool,
+    joint: JointState,
+    auto: AutoState,
+    view: ViewMode,
+    show_joints: bool,
+    pub(crate) sim_speed: f32,
+    pub(crate) paused: bool,
+    status: String,
+    status_warn: bool,
+    probe: Probe,
+    probe_hist: VecDeque<f32>,
+    selected_body: Option<usize>,
+    slot: usize,
+    sim_accumulator: f64,
+    tick_ms: f32,
+    rt_factor: f32,
+    /// Kursor nad światem [komórki, środek komórki = liczba całkowita].
+    pub(crate) cursor_world: Option<(f32, f32)>,
+}
+
+fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f32) {
+    match kind {
+        SensorKind::Temp => (373.0, 300.0, 400.0),
+        SensorKind::Pres => (2.0, 1.5, 3.0),
+        SensorKind::Level => (0.5, 0.2, 0.8),
+        SensorKind::Angle => (period / 2.0, 0.0, period / 4.0),
+        SensorKind::Rpm => (100.0, 50.0, 150.0),
+        SensorKind::PosX => (grid.width as f32 / 2.0, 0.0, grid.width as f32),
+        SensorKind::PosY => (grid.height as f32 / 2.0, 0.0, grid.height as f32),
+    }
+}
+
+impl App {
+    pub(crate) fn new() -> Self {
+        let grid = scenes::sandbox_world();
+        let (t, f, to) = default_threshold(SensorKind::Angle, 720.0, &grid);
+        Self {
+            grid,
+            cam: (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize),
+            brush: Brush { paint: PaintKind::Material(Material::Sand), radius: 3, pump_dir: 0 },
+            tab: Tab::Mat,
+            body_tool: BodyTool::Draw,
+            body_buffer: HashMap::new(),
+            body_spin: true,
+            body_fixed: false,
+            joint: JointState { tool: JointTool::Pin, friction: 10.0, motor: false, motor_rpm: 60.0, motor_torque: 5000.0, pending: None },
+            auto: AutoState {
+                sensor: SensorKind::Angle,
+                mode: ModeKind::Window,
+                threshold: t,
+                from: f,
+                to,
+                period720: true,
+                act: ActKind::Valve,
+                heater_kw: 3.0,
+                fan_speed: 5.0,
+                nozzle_mm2: 1.0,
+                rail_bar: 3.0,
+                motor_rpm: 60.0,
+                motor_torque: 20000.0,
+                gate: false,
+                gate_sensor: SensorKind::Rpm,
+                gate_below: true,
+                gate_threshold: 150.0,
+                stage: AutoStage::Sensor,
+            },
+            view: ViewMode::Normal,
+            show_joints: true,
+            sim_speed: 1.0,
+            paused: false,
+            status: "WELCOME. TAB SWITCHES PANELS, F5/F9 SAVE/LOAD".into(),
+            status_warn: false,
+            probe: Probe::None,
+            probe_hist: VecDeque::new(),
+            selected_body: None,
+            slot: 0,
+            sim_accumulator: 0.0,
+            tick_ms: 0.0,
+            rt_factor: 1.0,
+            cursor_world: None,
+        }
+    }
+
+    fn say(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_warn = false;
+    }
+
+    fn warn(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.status_warn = true;
+    }
+
+    // ── Scena ────────────────────────────────────────────────────────────
+
+    fn set_world(&mut self, grid: Grid, cam: (isize, isize)) {
+        self.grid = grid;
+        self.cam = cam;
+        self.clamp_camera();
+        self.body_buffer.clear();
+        self.joint.pending = None;
+        self.auto.stage = AutoStage::Sensor;
+        self.probe = Probe::None;
+        self.probe_hist.clear();
+        self.selected_body = None;
+        self.sim_accumulator = 0.0;
+    }
+
+    pub(crate) fn clamp_camera(&mut self) {
+        let max_x = self.grid.width.saturating_sub(VIEWPORT_W) as isize;
+        let max_y = self.grid.height.saturating_sub(VIEWPORT_H) as isize;
+        self.cam.0 = self.cam.0.clamp(0, max_x);
+        self.cam.1 = self.cam.1.clamp(0, max_y);
+    }
+
+    fn slot_path(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(SCENE_DIR).join(format!("{name}.sbx"))
+    }
+
+    pub(crate) fn save_to(&mut self, name: &str) {
+        let path = Self::slot_path(name);
+        let res = std::fs::create_dir_all(SCENE_DIR).and_then(|_| self.grid.save_scene_file(&path, self.cam));
+        match res {
+            Ok(()) => self.say(format!("SAVED {}", path.display())),
+            Err(e) => self.warn(format!("SAVE FAILED: {e}")),
+        }
+    }
+
+    pub(crate) fn load_from(&mut self, name: &str) {
+        let path = Self::slot_path(name);
+        match Grid::load_scene_file(&path) {
+            Ok((g, cam)) => {
+                self.set_world(g, cam);
+                self.say(format!("LOADED {}", path.display()));
+            }
+            Err(e) => self.warn(format!("LOAD FAILED: {e}")),
+        }
+    }
+
+    /// Start z argumentu wiersza poleceń: "otto", "diesel" albo ścieżka .sbx.
+    pub(crate) fn load_arg(&mut self, arg: &str) {
+        match arg {
+            "otto" => self.load_engine(false),
+            "diesel" => self.load_engine(true),
+            path => match Grid::load_scene_file(std::path::Path::new(path)) {
+                Ok((g, cam)) => {
+                    self.set_world(g, cam);
+                    self.say(format!("LOADED {path}"));
+                }
+                Err(e) => self.warn(format!("LOAD FAILED: {e}")),
+            },
+        }
+    }
+
+    pub(crate) fn set_tab_view(&mut self, tab: Tab, view: ViewMode) {
+        self.tab = tab;
+        self.view = view;
+    }
+
+    fn load_engine(&mut self, diesel: bool) {
+        let sc = if diesel { scenes::engine_diesel() } else { scenes::engine_otto() };
+        let fly = sc.flywheel;
+        self.set_world(sc.grid, sc.camera);
+        self.selected_body = Some(fly);
+        self.probe = Probe::Body(fly);
+        self.say(if diesel {
+            "DIESEL DEMO: STARTER RULE SPINS THE CRANK, COMPRESSION IGNITES"
+        } else {
+            "OTTO DEMO: STARTER RULE SPINS THE CRANK, SPARK IGNITES"
+        });
+    }
+
+    // ── Fizyka ───────────────────────────────────────────────────────────
+
+    /// Ticki fizyki dla klatki trwającej `frame_dt` [s].
+    pub(crate) fn step_frame(&mut self, frame_dt: f64) {
+        if self.paused {
+            self.sim_accumulator = 0.0;
+            self.rt_factor = 0.0;
+            return;
+        }
+        self.sim_accumulator += (frame_dt * self.sim_speed as f64).min(0.5);
+        let start = Instant::now();
+        let mut ticks = 0u32;
+        while self.sim_accumulator >= SIM_DT && ticks < MAX_TICKS_PER_FRAME {
+            let t0 = Instant::now();
+            self.grid.step(SIM_DT as f32);
+            let ms = t0.elapsed().as_secs_f32() * 1000.0;
+            self.tick_ms = if self.tick_ms == 0.0 { ms } else { self.tick_ms * 0.9 + ms * 0.1 };
+            self.sim_accumulator -= SIM_DT;
+            ticks += 1;
+            self.sample_probe();
+            if start.elapsed().as_secs_f64() > PHYSICS_BUDGET_S {
+                break;
+            }
+        }
+        if self.sim_accumulator > SIM_DT {
+            // Nie nadrabiamy zaległości — gra zwalnia.
+            self.sim_accumulator = SIM_DT;
+        }
+        let rt = if frame_dt > 0.0 { (ticks as f64 * SIM_DT / frame_dt) as f32 } else { 0.0 };
+        self.rt_factor = self.rt_factor * 0.95 + rt * 0.05;
+    }
+
+    fn probe_value(&self) -> Option<f32> {
+        match self.probe {
+            Probe::None => None,
+            Probe::Cell(x, y) => Some(self.grid.absolute_pressure_at(x, y) / 1e5),
+            Probe::Body(b) => self.grid.body_kinematics(b).map(|(_, _, _, w)| w * 60.0 / std::f32::consts::TAU),
+        }
+    }
+
+    fn sample_probe(&mut self) {
+        if let Some(v) = self.probe_value() {
+            self.probe_hist.push_back(v);
+            while self.probe_hist.len() > PROBE_HISTORY {
+                self.probe_hist.pop_front();
+            }
+        }
+    }
+
+    // ── Wejście ──────────────────────────────────────────────────────────
+
+    pub(crate) fn key(&mut self, code: winit::keyboard::KeyCode) -> bool {
+        use winit::keyboard::KeyCode as K;
+        match code {
+            K::Tab => {
+                let i = TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0);
+                self.tab = TABS[(i + 1) % TABS.len()].0;
+            }
+            K::F5 => self.save_to("quick"),
+            K::F9 => self.load_from("quick"),
+            K::Space => {
+                self.paused = !self.paused;
+                self.say(if self.paused { "PAUSED (SPACE)" } else { "RUNNING" });
+            }
+            K::Period if self.paused => {
+                self.grid.step(SIM_DT as f32);
+                self.sample_probe();
+            }
+            K::Enter if self.tab == Tab::Body => {
+                let msg = commit_body_buffer(&mut self.grid, &mut self.body_buffer, self.body_spin, self.body_fixed);
+                self.say(msg);
+            }
+            K::BracketLeft => self.brush.radius = (self.brush.radius - 1).max(0),
+            K::BracketRight => self.brush.radius = (self.brush.radius + 1).min(30),
+            K::KeyR => {
+                self.brush.pump_dir = (self.brush.pump_dir + 1) % 4;
+                let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
+                self.say(format!("FAN DIRECTION: {d}"));
+            }
+            K::KeyW | K::ArrowUp => self.cam.1 -= 8,
+            K::KeyS | K::ArrowDown => self.cam.1 += 8,
+            K::KeyA | K::ArrowLeft => self.cam.0 -= 8,
+            K::KeyD | K::ArrowRight => self.cam.0 += 8,
+            K::PageDown => self.grid.set_ambient_pressure(self.grid.ambient_pressure_pa - 2000.0),
+            K::PageUp => self.grid.set_ambient_pressure(self.grid.ambient_pressure_pa + 2000.0),
+            K::Escape => {
+                let busy = self.joint.pending.is_some() || !matches!(self.auto.stage, AutoStage::Sensor) || !self.body_buffer.is_empty();
+                if !busy {
+                    return false;
+                }
+                self.joint.pending = None;
+                self.auto.stage = AutoStage::Sensor;
+                self.body_buffer.clear();
+                self.say("CANCELLED");
+            }
+            K::Digit1 | K::Digit2 | K::Digit3 | K::Digit4 | K::Digit5 | K::Digit6 | K::Digit7 | K::Digit8 | K::Digit9 => {
+                let n = match code {
+                    K::Digit1 => 0,
+                    K::Digit2 => 1,
+                    K::Digit3 => 2,
+                    K::Digit4 => 3,
+                    K::Digit5 => 4,
+                    K::Digit6 => 5,
+                    K::Digit7 => 6,
+                    K::Digit8 => 7,
+                    _ => 8,
+                };
+                self.brush.paint = PAINT_OPTIONS[n];
+            }
+            K::Digit0 => self.brush.paint = PaintKind::Material(Material::Empty),
+            _ => {}
+        }
+        self.clamp_camera();
+        true
+    }
+
+    /// Malowanie ciągłe (przytrzymany przycisk) — co klatkę.
+    pub(crate) fn world_hold(&mut self, left: bool, right: bool) {
+        let Some((fx, fy)) = self.cursor_world else { return };
+        let (gx, gy) = (fx.round() as isize, fy.round() as isize);
+        if right {
+            self.grid.heat_circle(gx, gy, self.brush.radius, SPARK_TEMPERATURE);
+        }
+        if !left {
+            return;
+        }
+        match self.tab {
+            Tab::Mat => self.paint(gx, gy),
+            Tab::Body if self.body_tool == BodyTool::Draw => {
+                let PaintKind::Material(m) = self.brush.paint else {
+                    self.warn("PICK A SOLID MATERIAL IN MAT TAB");
+                    return;
+                };
+                if m == Material::Empty {
+                    // Gumka: usuwa z bufora.
+                    let r = self.brush.radius as i32;
+                    self.body_buffer.retain(|&(x, y), _| (x - gx as i32).pow(2) + (y - gy as i32).pow(2) > r * r);
+                    return;
+                }
+                let temperature = match m {
+                    Material::Ice => 273.0,
+                    Material::LiquidNitrogen => 77.0,
+                    _ => materials::AMBIENT_TEMPERATURE,
+                };
+                let fuel = if materials::properties(m).flammable { 1.0 } else { 0.0 };
+                let r = self.brush.radius;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx * dx + dy * dy > r * r {
+                            continue;
+                        }
+                        let (x, y) = (gx + dx, gy + dy);
+                        if x >= 0 && y >= 0 && (x as usize) < self.grid.width && (y as usize) < self.grid.height {
+                            self.body_buffer.insert((x as i32, y as i32), (m, temperature, fuel));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn paint(&mut self, gx: isize, gy: isize) {
+        let r = self.brush.radius;
+        match self.brush.paint {
+            PaintKind::Material(m) => self.grid.paint_circle(gx, gy, r, m),
+            PaintKind::Mash => {
+                self.grid.paint_liquid_mixture(gx, gy, r, composition::binary_mix(SubstanceId::Water, 0.7, SubstanceId::Ethanol))
+            }
+            PaintKind::PureEthanol => self.grid.paint_liquid_mixture(gx, gy, r, composition::pure(SubstanceId::Ethanol)),
+            PaintKind::PressureAdd => self.grid.inject_pressure_delta(gx, gy, r, true),
+            PaintKind::PressureRemove => self.grid.inject_pressure_delta(gx, gy, r, false),
+            PaintKind::PumpPlace => {
+                self.grid.paint_circle(gx, gy, r, Material::Pump);
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let (px, py) = (gx + dx, gy + dy);
+                        if dx * dx + dy * dy <= r * r
+                            && px >= 0
+                            && py >= 0
+                            && (px as usize) < self.grid.width
+                            && (py as usize) < self.grid.height
+                        {
+                            self.grid.set_pump_direction(px as usize, py as usize, self.brush.pump_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn world_middle_press(&mut self) {
+        if let Some((fx, fy)) = self.cursor_world {
+            self.grid.inject_blast(fx.round() as isize, fy.round() as isize, BLAST_RADIUS_CELLS, BLAST_ENERGY_J);
+        }
+    }
+
+    /// Pojedynczy klik LPM w świecie (narzędzia zakładek).
+    pub(crate) fn world_press(&mut self) {
+        let Some((fx, fy)) = self.cursor_world else { return };
+        let (cx, cy) = (fx.round().max(0.0) as usize, fy.round().max(0.0) as usize);
+        let (cx, cy) = (cx.min(self.grid.width - 1), cy.min(self.grid.height - 1));
+        match self.tab {
+            Tab::Body => self.body_press(fx, fy),
+            Tab::Joint => self.joint_press(fx, fy),
+            Tab::Auto => self.auto_press(fx, fy, cx, cy),
+            Tab::View => {
+                self.probe = match self.grid.body_at_world(fx, fy) {
+                    Some(b) => Probe::Body(b),
+                    None => Probe::Cell(cx, cy),
+                };
+                self.probe_hist.clear();
+                self.say("PROBE SET");
+            }
+            _ => {}
+        }
+    }
+
+    fn body_press(&mut self, fx: f32, fy: f32) {
+        let hit = self.grid.body_at_world(fx, fy);
+        match self.body_tool {
+            BodyTool::Draw => {}
+            BodyTool::Select => {
+                self.selected_body = hit;
+                if let Some(b) = hit {
+                    self.probe = Probe::Body(b);
+                    self.probe_hist.clear();
+                }
+            }
+            BodyTool::Fix => match hit {
+                Some(b) => {
+                    let f = !self.grid.body_is_fixed(b);
+                    self.grid.set_body_fixed(b, f);
+                    self.say(format!("BODY {b} {}", if f { "FIXED" } else { "FREE" }));
+                }
+                None => self.warn("NO BODY HERE"),
+            },
+            BodyTool::Delete => match hit {
+                Some(b) => {
+                    self.grid.remove_rotating_body(b);
+                    self.selected_body = None;
+                    self.probe = Probe::None;
+                    self.say(format!("BODY {b} DELETED (WITH ITS JOINTS AND RULES)"));
+                }
+                None => self.warn("NO BODY HERE"),
+            },
+        }
+    }
+
+    fn joint_press(&mut self, fx: f32, fy: f32) {
+        let bodies = self.grid.bodies_at_world(fx, fy);
+        let top = bodies.last().copied();
+        let friction = self.joint.friction;
+        match self.joint.tool {
+            JointTool::Pin => {
+                // Przegub w punkcie: dwie nałożone bryły → między nimi; jedna
+                // → do świata.
+                let Some(b) = top else {
+                    self.warn("CLICK ON A BODY (OR WHERE TWO BODIES OVERLAP)");
+                    return;
+                };
+                let a = if bodies.len() >= 2 { Some(bodies[bodies.len() - 2]) } else { None };
+                let motor = self.joint.motor.then_some(Motor {
+                    speed_rad_s: self.joint.motor_rpm * std::f32::consts::TAU / 60.0,
+                    max_torque: self.joint.motor_torque,
+                });
+                match self.grid.add_revolute_joint(a, b, (fx, fy), motor, friction) {
+                    Some(j) => self.say(format!("PIN J{j}: BODY {b} TO {}", a.map_or("WORLD".to_string(), |a| format!("BODY {a}")))),
+                    None => self.warn("PIN FAILED"),
+                }
+            }
+            JointTool::Weld | JointTool::Rod | JointTool::Slide => {
+                if let Some(((px, py), first)) = self.joint.pending {
+                    self.joint.pending = None;
+                    let Some(b) = first else { return };
+                    let res = match self.joint.tool {
+                        JointTool::Weld => {
+                            let a = top.filter(|&t| t != b);
+                            self.grid.add_weld_joint(a, b).map(|j| format!("WELD J{j}"))
+                        }
+                        JointTool::Rod => {
+                            let a = bodies.iter().rev().copied().find(|&t| t != b);
+                            self.grid.add_distance_joint(a, (fx, fy), b, (px, py)).map(|j| format!("ROD J{j}"))
+                        }
+                        _ => {
+                            // Prowadnica: oś = kierunek od pierwszego do drugiego
+                            // kliku; względem innej bryły pod pierwszym klikiem
+                            // albo świata.
+                            let others = self.grid.bodies_at_world(px, py);
+                            let a = others.iter().rev().copied().find(|&t| t != b);
+                            self.grid
+                                .add_prismatic_joint(a, b, (px, py), (fx - px, fy - py), None, friction)
+                                .map(|j| format!("SLIDER J{j}"))
+                        }
+                    };
+                    match res {
+                        Some(m) => self.say(m),
+                        None => self.warn("JOINT FAILED (SAME BODY OR ZERO AXIS?)"),
+                    }
+                } else {
+                    let Some(b) = top else {
+                        self.warn("FIRST CLICK MUST BE ON A BODY");
+                        return;
+                    };
+                    self.joint.pending = Some(((fx, fy), Some(b)));
+                    self.say(match self.joint.tool {
+                        JointTool::Weld => "NOW CLICK THE OTHER BODY (EMPTY = WORLD)",
+                        JointTool::Rod => "NOW CLICK THE OTHER END (BODY OR WORLD)",
+                        _ => "NOW CLICK ALONG THE SLIDE DIRECTION",
+                    });
+                }
+            }
+            JointTool::Delete => match self.grid.joint_near(fx, fy, 3.0) {
+                Some(j) => {
+                    self.grid.remove_joint(j);
+                    self.say(format!("JOINT J{j} DELETED"));
+                }
+                None => self.warn("NO JOINT NEAR"),
+            },
+        }
+    }
+
+    fn make_sensor(&mut self, kind: SensorKind, fx: f32, fy: f32, cx: usize, cy: usize) -> Option<Sensor> {
+        if kind.on_body() {
+            let Some(body) = self.grid.body_at_world(fx, fy) else {
+                self.warn("CLICK ON A BODY FOR THIS SENSOR");
+                return None;
+            };
+            let period_deg = if self.auto.period720 { 720.0 } else { 360.0 };
+            return Some(match kind {
+                SensorKind::Angle => Sensor::BodyAngle { body, period_deg },
+                SensorKind::Rpm => Sensor::BodyRpm { body },
+                SensorKind::PosX => Sensor::BodyPositionX { body },
+                _ => Sensor::BodyPositionY { body },
+            });
+        }
+        Some(match kind {
+            SensorKind::Temp => Sensor::Temperature { x: cx, y: cy },
+            SensorKind::Pres => Sensor::Pressure { x: cx, y: cy },
+            _ => {
+                // Kolumna od kliku w dół do pierwszej przeszkody.
+                let mut yb = cy;
+                while yb + 1 < self.grid.height {
+                    let m = self.grid.material_at(cx, yb + 1);
+                    if !materials::properties(m).is_gas && !materials::is_liquid(m) {
+                        break;
+                    }
+                    yb += 1;
+                }
+                Sensor::LiquidLevel { x: cx, y_top: cy, y_bottom: yb }
+            }
+        })
+    }
+
+    /// Próg w jednostkach reguły (ciśnienie: bar → Pa).
+    fn rule_units(kind: SensorKind, v: f32) -> f32 {
+        if kind == SensorKind::Pres { v * 1e5 } else { v }
+    }
+
+    fn auto_press(&mut self, fx: f32, fy: f32, cx: usize, cy: usize) {
+        match self.auto.stage {
+            AutoStage::Sensor => {
+                if let Some(s) = self.make_sensor(self.auto.sensor, fx, fy, cx, cy) {
+                    self.auto.stage = AutoStage::Actuator(s);
+                    self.say(format!("SENSOR {}. NOW CLICK THE ACTUATOR", sensor_desc(&s)));
+                }
+            }
+            AutoStage::Actuator(sensor) => {
+                let m = self.grid.material_at(cx, cy);
+                let a = &self.auto;
+                let act = match a.act {
+                    ActKind::Valve => {
+                        if !matches!(m, Material::Valve | Material::ValveOpen) {
+                            self.warn("CLICK A VALVE CELL");
+                            return;
+                        }
+                        Actuator::Valve { x: cx, y: cy }
+                    }
+                    ActKind::Spark => {
+                        if m != Material::SparkPlug {
+                            self.warn("CLICK A SPARK PLUG CELL");
+                            return;
+                        }
+                        Actuator::Spark { x: cx, y: cy }
+                    }
+                    ActKind::Injector => {
+                        if m != Material::Injector {
+                            self.warn("CLICK AN INJECTOR CELL");
+                            return;
+                        }
+                        Actuator::Injector { x: cx, y: cy, nozzle_area_mm2: a.nozzle_mm2, rail_pressure_bar: a.rail_bar }
+                    }
+                    ActKind::Heater => Actuator::Heater { x: cx, y: cy, radius: self.brush.radius.max(0), power_watts: a.heater_kw * 1000.0 },
+                    ActKind::Fan => {
+                        let (vx, vy) = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)][self.brush.pump_dir as usize];
+                        Actuator::Pump { x: cx, y: cy, radius: self.brush.radius.max(0), vx: vx * a.fan_speed, vy: vy * a.fan_speed }
+                    }
+                    ActKind::Motor => {
+                        let joint = self.grid.joint_near(fx, fy, 3.0).filter(|&j| matches!(self.grid.joints()[j].kind, JointKind::Revolute { .. }));
+                        let Some(joint) = joint else {
+                            self.warn("CLICK NEAR A PIN JOINT");
+                            return;
+                        };
+                        Actuator::JointMotor {
+                            joint,
+                            speed_rad_s: a.motor_rpm * std::f32::consts::TAU / 60.0,
+                            max_torque: a.motor_torque,
+                        }
+                    }
+                };
+                if self.auto.gate {
+                    self.auto.stage = AutoStage::Gate(sensor, act);
+                    self.say("NOW CLICK THE GATE SENSOR TARGET");
+                } else {
+                    self.finish_rule(sensor, act, None);
+                }
+            }
+            AutoStage::Gate(sensor, act) => {
+                if let Some(gs) = self.make_sensor(self.auto.gate_sensor, fx, fy, cx, cy) {
+                    let g = Gate {
+                        sensor: gs,
+                        threshold: Self::rule_units(self.auto.gate_sensor, self.auto.gate_threshold),
+                        mode: if self.auto.gate_below { ThresholdMode::ActivateBelow } else { ThresholdMode::ActivateAbove },
+                    };
+                    self.finish_rule(sensor, act, Some(g));
+                }
+            }
+        }
+    }
+
+    fn finish_rule(&mut self, sensor: Sensor, actuator: Actuator, gate: Option<Gate>) {
+        let a = &self.auto;
+        let k = a.sensor;
+        let mode = match a.mode {
+            ModeKind::Above => ThresholdMode::ActivateAbove,
+            ModeKind::Below => ThresholdMode::ActivateBelow,
+            ModeKind::Window => ThresholdMode::Window { from: Self::rule_units(k, a.from), to: Self::rule_units(k, a.to) },
+        };
+        let rule = AutomationRule { sensor, threshold: Self::rule_units(k, a.threshold), mode, actuator, gate };
+        self.grid.add_automation_rule(rule);
+        self.auto.stage = AutoStage::Sensor;
+        let n = self.grid.automation_rules().len();
+        self.say(format!("RULE {} ADDED", n - 1));
+    }
+
+    // ── Panel ────────────────────────────────────────────────────────────
+
+    pub(crate) fn panel(&mut self, ui: &mut ImUi) {
+        let labels: Vec<&str> = TABS.iter().map(|(_, l)| *l).collect();
+        let sel = TABS.iter().position(|(t, _)| *t == self.tab);
+        if let Some(i) = ui.choice(&labels, sel, 3) {
+            self.tab = TABS[i].0;
+        }
+        ui.space(4.0);
+        match self.tab {
+            Tab::Mat => self.panel_mat(ui),
+            Tab::Body => self.panel_body(ui),
+            Tab::Joint => self.panel_joint(ui),
+            Tab::Auto => self.panel_auto(ui),
+            Tab::Scene => self.panel_scene(ui),
+            Tab::View => self.panel_view(ui),
+        }
+        // Pasek stanu na dole panelu.
+        let col = if self.status_warn { COL_WARN } else { COL_OK };
+        ui.y = ui.y.max(ui.wh - 34.0);
+        let status = self.status.clone();
+        ui.text(&status, col);
+    }
+
+    fn panel_mat(&mut self, ui: &mut ImUi) {
+        ui.heading("MATERIALS");
+        let items: Vec<([u8; 4], &str)> = PAINT_OPTIONS[..PAINT_OPTION_COUNT].iter().map(|p| (p.swatch_color(), p.label())).collect();
+        let sel = PAINT_OPTIONS[..PAINT_OPTION_COUNT].iter().position(|p| *p == self.brush.paint);
+        if let Some(i) = ui.swatches(&items, sel) {
+            self.brush.paint = PAINT_OPTIONS[i];
+        }
+        let mut r = self.brush.radius as f32;
+        if ui.slider("BRUSH RADIUS", &mut r, 0.0, 30.0, false, &format!("{}", self.brush.radius)) {
+            self.brush.radius = r.round() as isize;
+        }
+        if self.brush.paint == PaintKind::PumpPlace {
+            let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
+            ui.text(&format!("FAN BLOWS {d} (R ROTATES)"), COL_TEXT);
+        }
+        ui.text("LMB PAINT  RMB HEAT  MMB BLAST", COL_DIM);
+        ui.text("VALVE: OPENED/CLOSED BY RULES. SPARK/INJECT: FIRED BY RULES (AUTO TAB)", COL_DIM);
+    }
+
+    fn panel_body(&mut self, ui: &mut ImUi) {
+        ui.heading("RIGID BODIES");
+        let tools = [(BodyTool::Draw, "DRAW"), (BodyTool::Select, "SELECT"), (BodyTool::Fix, "FIX"), (BodyTool::Delete, "DELETE")];
+        let sel = tools.iter().position(|(t, _)| *t == self.body_tool);
+        if let Some(i) = ui.choice(&tools.iter().map(|t| t.1).collect::<Vec<_>>(), sel, 4) {
+            self.body_tool = tools[i].0;
+        }
+        match self.body_tool {
+            BodyTool::Draw => {
+                ui.text(&format!("MATERIAL: {} (MAT TAB)", self.brush.paint.label()), COL_TEXT);
+                ui.text("PAINT THE SHAPE, THEN CREATE. ERASE REMOVES FROM SHAPE.", COL_DIM);
+                ui.checkbox("ROTATING", &mut self.body_spin);
+                ui.checkbox("FIXED IN PLACE", &mut self.body_fixed);
+                let n = self.body_buffer.len();
+                if ui.button(&format!("CREATE ({n} CELLS) ENTER"), n > 0) {
+                    let msg = commit_body_buffer(&mut self.grid, &mut self.body_buffer, self.body_spin, self.body_fixed);
+                    self.say(msg);
+                }
+                if ui.button("CLEAR SHAPE", false) {
+                    self.body_buffer.clear();
+                }
+            }
+            BodyTool::Select => {
+                ui.text("CLICK A BODY", COL_DIM);
+            }
+            BodyTool::Fix => ui.text("CLICK A BODY TO PIN IT TO THE WORLD / FREE IT", COL_DIM),
+            BodyTool::Delete => ui.text("CLICK A BODY TO DELETE IT", COL_DIM),
+        }
+        if let Some(b) = self.selected_body.filter(|&b| b < self.grid.rotating_body_count()) {
+            ui.heading(&format!("BODY {b}"));
+            if let Some((x, y, ang, w)) = self.grid.body_kinematics(b) {
+                ui.text(&format!("MASS {:.1} KG", self.grid.body_mass_kg(b)), COL_TEXT);
+                ui.text(&format!("POS {x:.1},{y:.1}  ANG {:.0}", ang.to_degrees().rem_euclid(360.0)), COL_TEXT);
+                ui.text(&format!("RPM {:.1}", w * 60.0 / std::f32::consts::TAU), COL_TEXT);
+            }
+            let fixed = self.grid.body_is_fixed(b);
+            if ui.button(if fixed { "UNFIX" } else { "FIX" }, fixed) {
+                self.grid.set_body_fixed(b, !fixed);
+            }
+            if ui.button("DELETE BODY", false) {
+                self.grid.remove_rotating_body(b);
+                self.selected_body = None;
+                self.probe = Probe::None;
+            }
+        }
+        ui.text(&format!("{} BODIES", self.grid.rotating_body_count()), COL_DIM);
+    }
+
+    fn panel_joint(&mut self, ui: &mut ImUi) {
+        ui.heading("JOINTS");
+        let tools = [
+            (JointTool::Pin, "PIN"),
+            (JointTool::Slide, "SLIDE"),
+            (JointTool::Rod, "ROD"),
+            (JointTool::Weld, "WELD"),
+            (JointTool::Delete, "DEL"),
+        ];
+        let sel = tools.iter().position(|(t, _)| *t == self.joint.tool);
+        if let Some(i) = ui.choice(&tools.iter().map(|t| t.1).collect::<Vec<_>>(), sel, 5) {
+            self.joint.tool = tools[i].0;
+            self.joint.pending = None;
+        }
+        let help = match self.joint.tool {
+            JointTool::Pin => "CLICK A POINT: PINS THE BODY TO THE WORLD, OR TWO OVERLAPPING BODIES TOGETHER (AXLE, CRANK PIN).",
+            JointTool::Slide => "CLICK THE BODY, THEN A POINT ALONG THE AXIS (PISTON IN A CYLINDER). NO ROTATION.",
+            JointTool::Rod => "CLICK A POINT ON BODY 1, THEN ON BODY 2 OR WORLD: RIGID ROD (CONNECTING ROD).",
+            JointTool::Weld => "CLICK BODY 1, THEN BODY 2 (EMPTY = WORLD): GLUES THEM.",
+            JointTool::Delete => "CLICK NEAR A JOINT MARKER.",
+        };
+        ui.text(help, COL_DIM);
+        match self.joint.tool {
+            JointTool::Pin => {
+                let f = self.joint.friction;
+                ui.slider("BEARING FRICTION", &mut self.joint.friction, 0.1, 5000.0, true, &format!("{f:.0} NM"));
+                ui.checkbox("MOTOR", &mut self.joint.motor);
+                if self.joint.motor {
+                    let r = self.joint.motor_rpm;
+                    ui.slider("MOTOR SPEED", &mut self.joint.motor_rpm, -600.0, 600.0, false, &format!("{r:.0} RPM"));
+                    let t = self.joint.motor_torque;
+                    ui.slider("MOTOR MAX TORQUE", &mut self.joint.motor_torque, 1.0, 100000.0, true, &format!("{t:.0} NM"));
+                }
+            }
+            JointTool::Slide => {
+                let f = self.joint.friction;
+                ui.slider("SLIDE FRICTION", &mut self.joint.friction, 0.1, 5000.0, true, &format!("{f:.0} N"));
+            }
+            _ => {}
+        }
+        if self.joint.pending.is_some() && ui.button("CANCEL (ESC)", false) {
+            self.joint.pending = None;
+        }
+        ui.heading(&format!("{} JOINTS", self.grid.joints().len()));
+        let mut del = None;
+        for (k, j) in self.grid.joints().iter().enumerate().take(12) {
+            let a = j.body_a.map_or("W".to_string(), |a| a.to_string());
+            let kind = match j.kind {
+                JointKind::Revolute { motor: Some(_), .. } => "PIN+M",
+                JointKind::Revolute { .. } => "PIN",
+                JointKind::Prismatic { .. } => "SLIDE",
+                JointKind::Distance { .. } => "ROD",
+                JointKind::Weld { .. } => "WELD",
+            };
+            if ui.list_row(&format!("J{k} {kind} {a}-{}", j.body_b), None, COL_TEXT) {
+                del = Some(k);
+            }
+        }
+        if let Some(k) = del {
+            self.grid.remove_joint(k);
+            self.say(format!("JOINT J{k} DELETED"));
+        }
+    }
+
+    fn threshold_range(&self, kind: SensorKind) -> (f32, f32, bool, &'static str) {
+        let period = if self.auto.period720 { 720.0 } else { 360.0 };
+        match kind {
+            SensorKind::Temp => (0.0, 3000.0, false, "K"),
+            SensorKind::Pres => (0.01, 200.0, true, "BAR"),
+            SensorKind::Level => (0.0, 1.0, false, ""),
+            SensorKind::Angle => (0.0, period, false, "DEG"),
+            SensorKind::Rpm => (0.0, 3000.0, false, "RPM"),
+            SensorKind::PosX => (0.0, self.grid.width as f32, false, ""),
+            SensorKind::PosY => (0.0, self.grid.height as f32, false, ""),
+        }
+    }
+
+    fn panel_auto(&mut self, ui: &mut ImUi) {
+        ui.heading("AUTOMATION RULE");
+        ui.text("SENSOR", COL_DIM);
+        let sel = SENSOR_KINDS.iter().position(|(k, _)| *k == self.auto.sensor);
+        if let Some(i) = ui.choice(&SENSOR_KINDS.iter().map(|k| k.1).collect::<Vec<_>>(), sel, 4) {
+            self.auto.sensor = SENSOR_KINDS[i].0;
+            let period = if self.auto.period720 { 720.0 } else { 360.0 };
+            let (t, f, to) = default_threshold(self.auto.sensor, period, &self.grid);
+            (self.auto.threshold, self.auto.from, self.auto.to) = (t, f, to);
+            self.auto.stage = AutoStage::Sensor;
+        }
+        if self.auto.sensor == SensorKind::Angle {
+            let mut p = self.auto.period720;
+            if ui.checkbox("720 DEG CYCLE (4-STROKE CAM)", &mut p) {
+                self.auto.period720 = p;
+            }
+        }
+        let modes = [(ModeKind::Above, "ABOVE"), (ModeKind::Below, "BELOW"), (ModeKind::Window, "WINDOW")];
+        let sel = modes.iter().position(|(m, _)| *m == self.auto.mode);
+        if let Some(i) = ui.choice(&modes.iter().map(|m| m.1).collect::<Vec<_>>(), sel, 3) {
+            self.auto.mode = modes[i].0;
+        }
+        let (lo, hi, log, unit) = self.threshold_range(self.auto.sensor);
+        let lo_eff = if log { lo } else { lo };
+        if self.auto.mode == ModeKind::Window {
+            let (f, t) = (self.auto.from, self.auto.to);
+            ui.slider("FROM", &mut self.auto.from, lo_eff, hi, log, &format!("{f:.1} {unit}"));
+            ui.slider("TO (FROM>TO WRAPS)", &mut self.auto.to, lo_eff, hi, log, &format!("{t:.1} {unit}"));
+        } else {
+            let t = self.auto.threshold;
+            ui.slider("THRESHOLD", &mut self.auto.threshold, lo_eff, hi, log, &format!("{t:.1} {unit}"));
+        }
+        ui.text("ACTUATOR (ON WHILE CONDITION HOLDS)", COL_DIM);
+        let sel = ACT_KINDS.iter().position(|(k, _)| *k == self.auto.act);
+        if let Some(i) = ui.choice(&ACT_KINDS.iter().map(|k| k.1).collect::<Vec<_>>(), sel, 3) {
+            self.auto.act = ACT_KINDS[i].0;
+        }
+        match self.auto.act {
+            ActKind::Injector => {
+                let n = self.auto.nozzle_mm2;
+                ui.slider("NOZZLE AREA", &mut self.auto.nozzle_mm2, 0.01, 20.0, true, &format!("{n:.2} MM2"));
+                let r = self.auto.rail_bar;
+                ui.slider("FUEL PRESSURE", &mut self.auto.rail_bar, 0.2, 2000.0, true, &format!("{r:.1} BAR"));
+            }
+            ActKind::Heater => {
+                let k = self.auto.heater_kw;
+                ui.slider("POWER (RADIUS = BRUSH)", &mut self.auto.heater_kw, 0.01, 100.0, true, &format!("{k:.2} KW"));
+            }
+            ActKind::Fan => {
+                let s = self.auto.fan_speed;
+                ui.slider("AIR SPEED (DIR: R KEY)", &mut self.auto.fan_speed, 0.1, 50.0, true, &format!("{s:.1} M/S"));
+            }
+            ActKind::Motor => {
+                let r = self.auto.motor_rpm;
+                ui.slider("MOTOR SPEED", &mut self.auto.motor_rpm, -600.0, 600.0, false, &format!("{r:.0} RPM"));
+                let t = self.auto.motor_torque;
+                ui.slider("MAX TORQUE", &mut self.auto.motor_torque, 1.0, 100000.0, true, &format!("{t:.0} NM"));
+            }
+            ActKind::Spark => ui.text("FIRES ONCE WHEN THE CONDITION BECOMES TRUE", COL_DIM),
+            ActKind::Valve => ui.text("OPEN WHILE ACTIVE (WHOLE CONNECTED VALVE)", COL_DIM),
+        }
+        ui.checkbox("AND GATE (2ND CONDITION)", &mut self.auto.gate);
+        if self.auto.gate {
+            let sel = SENSOR_KINDS.iter().position(|(k, _)| *k == self.auto.gate_sensor);
+            if let Some(i) = ui.choice(&SENSOR_KINDS.iter().map(|k| k.1).collect::<Vec<_>>(), sel, 4) {
+                self.auto.gate_sensor = SENSOR_KINDS[i].0;
+                let period = if self.auto.period720 { 720.0 } else { 360.0 };
+                self.auto.gate_threshold = default_threshold(self.auto.gate_sensor, period, &self.grid).0;
+            }
+            if let Some(i) = ui.choice(&["ABOVE", "BELOW"], Some(self.auto.gate_below as usize), 2) {
+                self.auto.gate_below = i == 1;
+            }
+            let (lo, hi, log, unit) = self.threshold_range(self.auto.gate_sensor);
+            let t = self.auto.gate_threshold;
+            ui.slider("GATE THRESHOLD", &mut self.auto.gate_threshold, lo, hi, log, &format!("{t:.1} {unit}"));
+        }
+        let step = match self.auto.stage {
+            AutoStage::Sensor => {
+                if self.auto.sensor.on_body() { ">> CLICK THE SENSOR BODY" } else { ">> CLICK THE SENSOR CELL" }
+            }
+            AutoStage::Actuator(_) => ">> CLICK THE ACTUATOR",
+            AutoStage::Gate(..) => ">> CLICK THE GATE SENSOR",
+        };
+        ui.text(step, COL_HEAD);
+        if !matches!(self.auto.stage, AutoStage::Sensor) && ui.button("CANCEL (ESC)", false) {
+            self.auto.stage = AutoStage::Sensor;
+        }
+        ui.heading(&format!("{} RULES", self.grid.automation_rules().len()));
+        let mut del = None;
+        let n = self.grid.automation_rules().len();
+        let budget = ((ui.wh - 50.0 - ui.y) / 13.0).max(0.0) as usize;
+        let start = n.saturating_sub(budget);
+        for k in start..n {
+            let r = self.grid.automation_rules()[k];
+            let active = self.grid.automation_rule_active(k);
+            let dot = if active { [0.3, 1.0, 0.4, 1.0] } else { [0.3, 0.3, 0.32, 1.0] };
+            if ui.list_row(&format!("{k} {}", rule_desc(&r)), Some(dot), COL_TEXT) {
+                del = Some(k);
+            }
+        }
+        if let Some(k) = del {
+            self.grid.remove_automation_rule(k);
+            self.say(format!("RULE {k} DELETED"));
+        }
+    }
+
+    fn panel_scene(&mut self, ui: &mut ImUi) {
+        ui.heading("SCENE");
+        if ui.button("QUICK SAVE (F5)", false) {
+            self.save_to("quick");
+        }
+        if ui.button("QUICK LOAD (F9)", false) {
+            self.load_from("quick");
+        }
+        ui.text("SLOT", COL_DIM);
+        if let Some(i) = ui.choice(&["1", "2", "3", "4"], Some(self.slot), 4) {
+            self.slot = i;
+        }
+        match ui.choice(&["SAVE", "LOAD"], None, 2) {
+            Some(0) => self.save_to(&format!("slot{}", self.slot + 1)),
+            Some(1) => self.load_from(&format!("slot{}", self.slot + 1)),
+            _ => {}
+        }
+        ui.heading("NEW");
+        if ui.button("SANDBOX", false) {
+            self.set_world(scenes::sandbox_world(), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
+            self.say("NEW SANDBOX");
+        }
+        if ui.button("EMPTY WORLD", false) {
+            self.set_world(scenes::empty_world(scenes::SANDBOX_W, scenes::SANDBOX_H), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
+            self.say("NEW EMPTY WORLD");
+        }
+        ui.heading("DEMO ENGINES");
+        if ui.button("OTTO (PETROL + SPARK)", false) {
+            self.load_engine(false);
+        }
+        if ui.button("DIESEL (COMPRESSION)", false) {
+            self.load_engine(true);
+        }
+        ui.text("DEMOS ARE BUILT ONLY FROM PLAYER PARTS - INSPECT THEIR JOINTS AND RULES, CHANGE THEM, OR BUILD YOUR OWN.", COL_DIM);
+        ui.space(4.0);
+        ui.text(
+            &format!(
+                "WORLD {}X{}  BODIES {}  JOINTS {}  RULES {}",
+                self.grid.width,
+                self.grid.height,
+                self.grid.rotating_body_count(),
+                self.grid.joints().len(),
+                self.grid.automation_rules().len()
+            ),
+            COL_TEXT,
+        );
+    }
+
+    fn panel_view(&mut self, ui: &mut ImUi) {
+        ui.heading("VIEW");
+        let modes = [
+            (ViewMode::Normal, "NORMAL"),
+            (ViewMode::Pressure, "PRESS"),
+            (ViewMode::Temperature, "TEMP"),
+            (ViewMode::Fuel, "FUEL"),
+            (ViewMode::Oxygen, "O2"),
+            (ViewMode::Products, "EXHST"),
+            (ViewMode::Velocity, "SPEED"),
+        ];
+        let sel = modes.iter().position(|(m, _)| *m == self.view);
+        if let Some(i) = ui.choice(&modes.iter().map(|m| m.1).collect::<Vec<_>>(), sel, 4) {
+            self.view = modes[i].0;
+        }
+        ui.checkbox("SHOW JOINTS", &mut self.show_joints);
+        ui.text("CLICK THE WORLD TO PROBE A CELL (PRESSURE) OR A BODY (RPM).", COL_DIM);
+        ui.heading("SIMULATION");
+        let mut paused = self.paused;
+        if ui.checkbox("PAUSE (SPACE, . = STEP)", &mut paused) {
+            self.paused = paused;
+        }
+        let s = self.sim_speed;
+        ui.slider("SPEED", &mut self.sim_speed, 0.0, 3.0, false, &format!("{s:.2}X"));
+        let mut g = self.grid.gravity_m_s2;
+        let gt = format!("{g:.2}");
+        if ui.slider("GRAVITY", &mut g, 0.0, 20.0, false, &gt) {
+            self.grid.set_gravity(g);
+        }
+        let mut p = self.grid.ambient_pressure_pa / 1e5;
+        let pt = format!("{p:.2} BAR");
+        if ui.slider("AMBIENT PRESSURE", &mut p, 0.05, 3.0, true, &pt) {
+            self.grid.set_ambient_pressure(p * 1e5);
+        }
+    }
+
+    // ── Rysowanie świata i nakładek ──────────────────────────────────────
+
+    pub(crate) fn render_world(&self, rgba: &mut [u8]) {
+        self.grid.render_rgba_viewport_mode(rgba, self.cam.0 as usize, self.cam.1 as usize, VIEWPORT_W, VIEWPORT_H, self.view);
+        overlay_rotating_bodies(rgba, &self.grid, self.cam.0, self.cam.1, self.selected_body);
+        if !self.body_buffer.is_empty() {
+            overlay_body_buffer_preview(rgba, &self.body_buffer, self.cam.0, self.cam.1);
+        }
+    }
+
+    fn world_to_screen(&self, p: (f32, f32), ww: f32, wh: f32) -> (f32, f32) {
+        let sx = PANEL_WIDTH_PX + (p.0 - self.cam.0 as f32 + 0.5) * (ww - PANEL_WIDTH_PX) / VIEWPORT_W as f32;
+        let sy = (p.1 - self.cam.1 as f32 + 0.5) * wh / VIEWPORT_H as f32;
+        (sx, sy)
+    }
+
+    /// Nakładki w przestrzeni okna: więzy, oczekujące kliknięcia, HUD.
+    pub(crate) fn overlay(&self, v: &mut Vec<UiVertex>, ww: f32, wh: f32) {
+        let cell_px = (ww - PANEL_WIDTH_PX) / VIEWPORT_W as f32;
+        let th = (cell_px * 0.5).max(2.0);
+        if self.show_joints || self.tab == Tab::Joint {
+            for k in 0..self.grid.joints().len() {
+                let Some((pa, pb)) = self.grid.joint_world_points(k) else { continue };
+                let (ax, ay) = self.world_to_screen(pa, ww, wh);
+                let (bx, by) = self.world_to_screen(pb, ww, wh);
+                match self.grid.joints()[k].kind {
+                    JointKind::Revolute { motor, .. } => {
+                        let c = if motor.is_some() { [0.3, 1.0, 0.4, 0.9] } else { [1.0, 0.85, 0.2, 0.9] };
+                        let s = th * 2.2;
+                        push_rect(v, bx - s / 2.0, by - s / 2.0, s, s, c, ww, wh);
+                        push_rect(v, bx - s / 4.0, by - s / 4.0, s / 2.0, s / 2.0, [0.1, 0.1, 0.1, 1.0], ww, wh);
+                    }
+                    JointKind::Prismatic { .. } => {
+                        if let Some((dx, dy)) = self.grid.joint_axis_world(k) {
+                            let l = 6.0 * cell_px;
+                            push_line(v, ax - dx * l, ay - dy * l, ax + dx * l, ay + dy * l, th * 0.6, [0.3, 0.85, 1.0, 0.8], ww, wh);
+                        }
+                    }
+                    JointKind::Distance { .. } => {
+                        push_line(v, ax, ay, bx, by, th, [1.0, 0.55, 0.15, 0.9], ww, wh);
+                    }
+                    JointKind::Weld { .. } => {
+                        let s = th * 1.8;
+                        push_line(v, bx - s, by - s, bx + s, by + s, th * 0.6, [1.0, 0.3, 0.3, 0.9], ww, wh);
+                        push_line(v, bx - s, by + s, bx + s, by - s, th * 0.6, [1.0, 0.3, 0.3, 0.9], ww, wh);
+                    }
+                }
+            }
+        }
+        // Pierwszy klik narzędzia więzów → linia do kursora.
+        if let (Some(((px, py), _)), Some(cur)) = (self.joint.pending, self.cursor_world) {
+            if self.tab == Tab::Joint {
+                let (ax, ay) = self.world_to_screen((px, py), ww, wh);
+                let (bx, by) = self.world_to_screen(cur, ww, wh);
+                push_line(v, ax, ay, bx, by, th * 0.6, [1.0, 1.0, 1.0, 0.7], ww, wh);
+            }
+        }
+        // Znacznik sondy.
+        if let Probe::Cell(x, y) = self.probe {
+            let (sx, sy) = self.world_to_screen((x as f32, y as f32), ww, wh);
+            let s = cell_px.max(4.0);
+            push_rect(v, sx - s, sy - 1.0, 2.0 * s, 2.0, [1.0, 1.0, 1.0, 0.9], ww, wh);
+            push_rect(v, sx - 1.0, sy - s, 2.0, 2.0 * s, [1.0, 1.0, 1.0, 0.9], ww, wh);
+        }
+        self.hud(v, ww, wh);
+    }
+
+    fn hud(&self, v: &mut Vec<UiVertex>, ww: f32, wh: f32) {
+        let x0 = PANEL_WIDTH_PX + 6.0;
+        let mut y = 6.0;
+        let mut lines: Vec<(String, [f32; 4])> = Vec::new();
+        let speed_col = if self.rt_factor < 0.5 * self.sim_speed { COL_WARN } else { COL_TEXT };
+        lines.push((
+            format!(
+                "{}SIM {:.2}X REALTIME  TICK {:.0} MS  CHUNKS {}/{}",
+                if self.paused { "PAUSED  " } else { "" },
+                self.rt_factor,
+                self.tick_ms,
+                self.grid.active_chunk_stats().0,
+                self.grid.active_chunk_stats().1
+            ),
+            speed_col,
+        ));
+        if let Some((fx, fy)) = self.cursor_world {
+            let (x, y) = (fx.round().max(0.0) as usize, fy.round().max(0.0) as usize);
+            if x < self.grid.width && y < self.grid.height {
+                let m = self.grid.material_at(x, y);
+                let body = self.grid.body_at_world(fx, fy).map(|b| format!(" BODY {b}")).unwrap_or_default();
+                lines.push((
+                    format!(
+                        "{x},{y} {:?}{body}  {:.3} BAR  {:.0} K",
+                        m,
+                        self.grid.absolute_pressure_at(x, y) / 1e5,
+                        self.grid.temperature_at(x, y)
+                    ),
+                    COL_TEXT,
+                ));
+            }
+        }
+        let probe_label = match self.probe {
+            Probe::None => None,
+            Probe::Cell(x, y) => Some(format!("PROBE {x},{y}: {:.3} BAR", self.probe_value().unwrap_or(0.0))),
+            Probe::Body(b) => self.grid.body_kinematics(b).map(|(_, _, ang, w)| {
+                format!("BODY {b}: {:.0} RPM  ANGLE {:.0}", w * 60.0 / std::f32::consts::TAU, ang.to_degrees().rem_euclid(720.0))
+            }),
+        };
+        if let Some(l) = &probe_label {
+            lines.push((l.clone(), COL_HEAD));
+        }
+        let wmax = lines.iter().map(|(l, _)| text_width(l, 1.4)).fold(0.0, f32::max).max(220.0);
+        let graph_h = if probe_label.is_some() { 60.0 } else { 0.0 };
+        push_rect(v, x0 - 4.0, y - 4.0, wmax + 8.0, lines.len() as f32 * 11.0 + graph_h + 6.0, [0.0, 0.0, 0.0, 0.55], ww, wh);
+        for (l, c) in &lines {
+            draw_text(v, l, x0, y, 1.4, *c, ww, wh);
+            y += 11.0;
+        }
+        if probe_label.is_some() && self.probe_hist.len() > 1 {
+            let (gx, gy, gw, gh) = (x0, y + 2.0, wmax, graph_h - 8.0);
+            push_rect(v, gx, gy, gw, gh, [0.1, 0.1, 0.12, 0.8], ww, wh);
+            let lo = self.probe_hist.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
+            let hi = self.probe_hist.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(lo + 1e-3);
+            let n = PROBE_HISTORY as f32;
+            let mut prev: Option<(f32, f32)> = None;
+            for (k, &val) in self.probe_hist.iter().enumerate() {
+                let px = gx + k as f32 / n * gw;
+                let py = gy + gh - (val - lo) / (hi - lo) * gh;
+                if let Some((qx, qy)) = prev {
+                    push_line(v, qx, qy, px, py, 1.5, [1.0, 0.8, 0.3, 1.0], ww, wh);
+                }
+                prev = Some((px, py));
+            }
+            draw_text(v, &format!("{hi:.2}"), gx + gw - 40.0, gy + 2.0, 1.1, COL_DIM, ww, wh);
+            draw_text(v, &format!("{lo:.2}"), gx + gw - 40.0, gy + gh - 8.0, 1.1, COL_DIM, ww, wh);
+        }
+        let _ = wh;
+    }
+}
+
+fn sensor_desc(s: &Sensor) -> String {
+    match *s {
+        Sensor::Temperature { x, y } => format!("T@{x},{y}"),
+        Sensor::Pressure { x, y } => format!("P@{x},{y}"),
+        Sensor::LiquidLevel { x, y_top, .. } => format!("LVL@{x},{y_top}"),
+        Sensor::BodyAngle { body, period_deg } => format!("ANG{}#{body}", period_deg as i32),
+        Sensor::BodyRpm { body } => format!("RPM#{body}"),
+        Sensor::BodyPositionX { body } => format!("X#{body}"),
+        Sensor::BodyPositionY { body } => format!("Y#{body}"),
+    }
+}
+
+fn value_desc(s: &Sensor, v: f32) -> String {
+    match s {
+        Sensor::Pressure { .. } => format!("{:.1}", v / 1e5),
+        Sensor::LiquidLevel { .. } => format!("{:.2}", v),
+        _ => format!("{v:.0}"),
+    }
+}
+
+fn cond_desc(s: &Sensor, mode: ThresholdMode, threshold: f32) -> String {
+    match mode {
+        ThresholdMode::ActivateAbove => format!(">{}", value_desc(s, threshold)),
+        ThresholdMode::ActivateBelow => format!("<{}", value_desc(s, threshold)),
+        ThresholdMode::Window { from, to } => format!(" {}-{}", value_desc(s, from), value_desc(s, to)),
+    }
+}
+
+fn rule_desc(r: &AutomationRule) -> String {
+    let act = match r.actuator {
+        Actuator::Valve { .. } => "VALVE".to_string(),
+        Actuator::Heater { power_watts, .. } => format!("HEAT{:.1}K", power_watts / 1000.0),
+        Actuator::Pump { .. } => "FAN".to_string(),
+        Actuator::Spark { .. } => "SPARK".to_string(),
+        Actuator::Injector { .. } => "INJECT".to_string(),
+        Actuator::JointMotor { joint, .. } => format!("MOT J{joint}"),
+    };
+    let gate = r.gate.map(|g| format!("&{}{}", sensor_desc(&g.sensor), cond_desc(&g.sensor, g.mode, g.threshold))).unwrap_or_default();
+    format!("{}{}{}:{act}", sensor_desc(&r.sensor), cond_desc(&r.sensor, r.mode, r.threshold), gate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn click(app: &mut App, x: f32, y: f32) {
+        app.cursor_world = Some((x, y));
+        app.world_press();
+    }
+
+    fn paint_body(app: &mut App, m: Material, cells: &[(i32, i32)]) {
+        for &(x, y) in cells {
+            app.body_buffer.insert((x, y), (m, materials::AMBIENT_TEMPERATURE, 0.0));
+        }
+        app.body_spin = true;
+        app.body_fixed = false;
+        let msg = commit_body_buffer(&mut app.grid, &mut app.body_buffer, true, false);
+        assert!(msg.starts_with("BODY"), "{msg}");
+    }
+
+    #[test]
+    fn every_tab_builds_and_accepts_clicks() {
+        let mut app = App::new();
+        app.load_engine(false);
+        for (tab, _) in TABS {
+            app.tab = tab;
+            let mut v = Vec::new();
+            {
+                let mut ui = ImUi::new(&mut v, UiInput::None, 1280.0, 720.0);
+                app.panel(&mut ui);
+            }
+            app.overlay(&mut v, 1280.0, 720.0);
+            assert!(v.len() > 100, "tab rendered almost nothing");
+            // Klik w każdy wiersz panelu nie może spanikować.
+            let mut y = 2.0;
+            while y < 700.0 {
+                let mut scratch = Vec::new();
+                let mut ui = ImUi::new(&mut scratch, UiInput::Press(40.0, y), 1280.0, 720.0);
+                app.panel(&mut ui);
+                y += 7.0;
+                app.tab = tab;
+            }
+        }
+    }
+
+    /// Gracz buduje korbę narzędziami: tarcza na przegubie ze światem,
+    /// pręt na drugim przegubie, rozrusznik jako reguła automatyki.
+    #[test]
+    fn player_builds_motorised_crank_with_tools() {
+        let mut app = App::new();
+        app.set_world(scenes::empty_world(120, 80), (0, 0));
+        // Tarcza R=6 wokół (40, 40).
+        let disc: Vec<(i32, i32)> = (-6..=6).flat_map(|dy| (-6..=6).map(move |dx| (dx, dy))).filter(|(dx, dy)| dx * dx + dy * dy <= 36).map(|(dx, dy)| (40 + dx, 40 + dy)).collect();
+        paint_body(&mut app, Material::Iron, &disc);
+        // Belka 3×14 z końcem nachodzącym na tarczę przy (44, 40).
+        let bar: Vec<(i32, i32)> = (0..14).flat_map(|dx| (-1..=1).map(move |dy| (44 + dx, 40 + dy))).collect();
+        paint_body(&mut app, Material::Aluminium, &bar);
+        assert_eq!(app.grid.rotating_body_count(), 2);
+
+        app.tab = Tab::Joint;
+        app.joint.tool = JointTool::Pin;
+        app.joint.motor = false;
+        click(&mut app, 40.0, 40.0); // oś tarczy do świata
+        click(&mut app, 45.0, 40.0); // czop: belka + tarcza nałożone
+        assert_eq!(app.grid.joints().len(), 2, "{}", app.status);
+        assert!(app.grid.joints()[1].body_a.is_some(), "crank pin must join the two bodies");
+
+        app.tab = Tab::Auto;
+        app.auto.sensor = SensorKind::Rpm;
+        app.auto.mode = ModeKind::Below;
+        app.auto.threshold = 1000.0;
+        app.auto.act = ActKind::Motor;
+        app.auto.motor_rpm = 60.0;
+        app.auto.motor_torque = 5000.0;
+        app.auto.gate = false;
+        click(&mut app, 38.0, 40.0); // czujnik: tarcza
+        click(&mut app, 40.0, 40.0); // siłownik: przegub osi
+        assert_eq!(app.grid.automation_rules().len(), 1, "{}", app.status);
+
+        for _ in 0..90 {
+            app.grid.step(SIM_DT as f32);
+        }
+        let (_, _, _, w) = app.grid.body_kinematics(0).unwrap();
+        let rpm = w * 60.0 / std::f32::consts::TAU;
+        assert!(rpm > 30.0, "motor rule should spin the crank, rpm = {rpm}");
+
+        // Usunięcie tarczy zabiera jej więzy i regułę.
+        app.tab = Tab::Body;
+        app.body_tool = BodyTool::Delete;
+        click(&mut app, 38.0, 40.0);
+        assert_eq!(app.grid.rotating_body_count(), 1);
+        assert!(app.grid.joints().is_empty());
+        assert!(app.grid.automation_rules().is_empty());
+    }
+
+    #[test]
+    fn scene_save_load_roundtrip_through_app() {
+        let mut app = App::new();
+        app.load_engine(true);
+        for _ in 0..5 {
+            app.grid.step(SIM_DT as f32);
+        }
+        let name = "unit_test_roundtrip";
+        app.save_to(name);
+        assert!(!app.status_warn, "{}", app.status);
+        let rules = app.grid.automation_rules().len();
+        let joints = app.grid.joints().len();
+        app.set_world(scenes::empty_world(50, 50), (0, 0));
+        app.load_from(name);
+        assert!(!app.status_warn, "{}", app.status);
+        assert_eq!(app.grid.automation_rules().len(), rules);
+        assert_eq!(app.grid.joints().len(), joints);
+        let _ = std::fs::remove_file(App::slot_path(name));
+    }
+}
