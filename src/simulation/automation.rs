@@ -26,6 +26,9 @@ pub enum Sensor {
     /// Położenie środka masy bryły [komórki].
     BodyPositionX { body: usize },
     BodyPositionY { body: usize },
+    /// Czas symulacji od startu sceny [s] (sekwencje, np. rozrusznik tylko
+    /// przez pierwsze sekundy).
+    Time,
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -92,4 +95,22 @@ pub struct AutomationRule {
     /// Opcjonalny drugi warunek (oba muszą być spełnione).
     #[serde(default)]
     pub gate: Option<Gate>,
+    /// Reguła włączona (gracz może ją wyłączyć — np. ręczny rozrusznik).
+    pub enabled: bool,
+}
+
+/// Reguła w formacie sceny v2 (bez `enabled`) — wczytywanie starych zapisów.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AutomationRuleV2 {
+    pub sensor: Sensor,
+    pub threshold: f32,
+    pub mode: ThresholdMode,
+    pub actuator: Actuator,
+    pub gate: Option<Gate>,
+}
+
+impl From<AutomationRuleV2> for AutomationRule {
+    fn from(r: AutomationRuleV2) -> Self {
+        AutomationRule { sensor: r.sensor, threshold: r.threshold, mode: r.mode, actuator: r.actuator, gate: r.gate, enabled: true }
+    }
 }

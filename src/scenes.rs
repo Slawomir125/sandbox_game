@@ -69,7 +69,7 @@ fn rect(g: &mut Grid, x0: usize, y0: usize, x1: usize, y1: usize, m: Material) {
 }
 
 fn rule(sensor: Sensor, mode: ThresholdMode, threshold: f32, actuator: Actuator, gate: Option<Gate>) -> AutomationRule {
-    AutomationRule { sensor, threshold, mode, actuator, gate }
+    AutomationRule { sensor, threshold, mode, actuator, gate, enabled: true }
 }
 
 pub fn engine_otto() -> EngineScene {
@@ -208,7 +208,9 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         ThresholdMode::ActivateBelow,
         40.0,
         Actuator::JointMotor { joint: crank_joint, speed_rad_s: 6.0, max_torque: 20_000.0 },
-        None,
+        // Rozrusznik tylko przez pierwsze 8 s (jak przytrzymany kluczyk) —
+        // potem zdławiony albo bez paliwa silnik naprawdę staje.
+        Some(Gate { sensor: Sensor::Time, threshold: 8.0, mode: ThresholdMode::ActivateBelow }),
     ));
     g.add_automation_rule(rule(
         angle,

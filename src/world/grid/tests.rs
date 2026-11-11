@@ -1053,6 +1053,7 @@ fn thermostat_keeps_water_temperature_stable_near_target() {
         mode: ThresholdMode::ActivateBelow,
         actuator: Actuator::Heater { x: 2, y: 2, radius: 0, power_watts: 2000.0 },
         gate: None,
+        enabled: true,
     });
 
     let mut max_temp = 0.0f32;
@@ -1949,6 +1950,7 @@ fn valve_actuator_opens_and_closes_a_whole_valve_group() {
         mode: ThresholdMode::ActivateAbove,
         actuator: Actuator::Valve { x: 4, y: 5 },
         gate: None,
+        enabled: true,
     });
     g.step_automation(1.0 / 60.0);
     assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "poniżej progu zawór zamknięty");
@@ -2054,6 +2056,7 @@ fn spark_plug_ignites_a_stoichiometric_gasoline_charge() {
         mode: ThresholdMode::ActivateAbove,
         actuator: Actuator::Spark { x: 8, y: 14 },
         gate: None,
+        enabled: true,
     });
     for _ in 0..240 {
         g.step_automation(1.0 / 60.0);
@@ -2076,6 +2079,7 @@ fn spark_needs_a_rising_edge_not_a_steady_signal() {
         mode: ThresholdMode::ActivateAbove,
         actuator: Actuator::Spark { x: 4, y: 6 },
         gate: None,
+        enabled: true,
     });
     g.step_automation(1.0 / 60.0);
     let t1 = g.temperature_at(4, 5);
@@ -2807,4 +2811,41 @@ fn combustion_is_visible_in_render() {
     }
     println!("max bright cylinder pixels = {best}");
     assert!(best > 40, "combustion should light up the cylinder, got {best} bright pixels");
+}
+
+
+
+/// Silnik da się zatrzymać jak prawdziwy: zatkanie dolotu albo wydechu stalą
+/// albo odcięcie paliwa (reguła wtrysku wyłączona) — po kilku sekundach wał
+/// stoi (rozrusznik działa tylko przez pierwsze 8 s). Wolny, --ignored.
+#[test]
+#[ignore]
+fn accept_otto_stops_when_choked_or_starved() {
+    use crate::simulation::automation::Actuator;
+    for which in ["intake", "exhaust", "fuel"] {
+        let mut sc = crate::scenes::engine_otto();
+        sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+        let g = &mut sc.grid;
+        let mut rpm_at_block = 0.0;
+        for t in 0..1300 {
+            if t == 300 {
+                rpm_at_block = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+                match which {
+                    "fuel" => {
+                        let k = g.automation_rules().iter().position(|r| matches!(r.actuator, Actuator::Injector { .. })).unwrap();
+                        g.automation_rule_mut(k).unwrap().enabled = false;
+                    }
+                    _ => {
+                        let xs = if which == "intake" { 112..=117 } else { 124..=129 };
+                        for x in xs { for y in 105..=107 { g.set_material(x, y, Material::SteelPipe); } }
+                    }
+                }
+            }
+            g.step(1.0 / 60.0);
+        }
+        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        println!("{which}: rpm before {rpm_at_block:.0}, after 16 s {rpm:.1}");
+        assert!(rpm_at_block > 150.0, "{which}: engine should be running before");
+        assert!(rpm.abs() < 5.0, "{which}: engine should have stopped, rpm {rpm}");
+    }
 }

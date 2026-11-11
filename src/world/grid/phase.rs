@@ -601,6 +601,28 @@ impl Grid {
     /// Próg zniszczeń: ciało stałe ze skończonym `destruction_threshold_pa`
     /// pęka w gruz, gdy nadciśnienie gazu przy nim (szczyt z ostatniego
     /// kroku, patrz `pressure_peak`) przekroczy próg materiału.
+    /// Liczba stałych (niesypkich, nie-płynnych) komórek w otoczeniu 5×5.
+    fn solid_backing(&self, x: isize, y: isize) -> usize {
+        let mut n = 0;
+        for dy in -2..=2isize {
+            for dx in -2..=2isize {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                    continue;
+                }
+                let m = self.material[ny as usize * self.width + nx as usize];
+                let p = properties(m);
+                if !p.is_gas && !is_liquid(m) && !p.movable {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     pub fn step_destruction(&mut self) {
         for y in 0..self.height {
             for x in 0..self.width {
@@ -624,7 +646,12 @@ impl Grid {
                         }
                     }
                 }
-                if max_neighbor_pressure > threshold {
+                // Podparcie: komórka otoczona innymi ciałami stałymi (gruba
+                // zatyczka, mur) przenosi obciążenie na sąsiadów — próg rośnie
+                // z liczbą stałych komórek w otoczeniu 5×5. Pojedyncza cegła w
+                // fali uderzeniowej zostaje tak samo krucha jak dotąd, ale
+                // 15-centymetrowa zatyczka kanału nie pęka od ~1 bar.
+                if max_neighbor_pressure > threshold && max_neighbor_pressure > threshold * (1.0 + self.solid_backing(xi, yi) as f32) {
                     self.set_material(x, y, Material::Rubble);
                 }
             }

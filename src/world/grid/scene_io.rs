@@ -6,10 +6,10 @@ use super::*;
 use crate::simulation::falling_body::FallingBody;
 
 const MAGIC: &[u8; 8] = b"SBXSCENE";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SceneData {
+struct SceneData<R> {
     width: usize,
     height: usize,
     material: Vec<Material>,
@@ -25,7 +25,51 @@ struct SceneData {
     pressure: Vec<f32>,
     pressure_peak: Vec<f32>,
     pressure_solved: Vec<f32>,
-    automation_rules: Vec<AutomationRule>,
+    automation_rules: Vec<R>,
+    automation_prev: Vec<bool>,
+    ambient_pressure_pa: f32,
+    gravity_m_s2: f32,
+    flame_target_k: f32,
+    tick: u64,
+    chunk_active: Vec<bool>,
+    falling_bodies: Vec<FallingBody>,
+    rotating_bodies: Vec<RotatingBody>,
+    joints: Vec<Joint>,
+    /// Objętość gazu z poprzedniego kroku gazu (bryły mogły się od tego
+    /// czasu przesunąć — źródło dywergencji następnego kroku).
+    phi_prev: Vec<f32>,
+    /// Rozgrzewka solvera ciśnienia (ostatnia korekta q) — bez niej
+    /// wczytana scena liczyłaby inne iteracje i rozjechała się z oryginałem.
+    pcg_q: Vec<f64>,
+    pcg_q_range: (u64, u64),
+    pcg_q_dt: f64,
+    /// Lepkość turbulentna z ostatniego kroku gazu (przewodzenie ciepła na
+    /// początku następnego ticku z niej korzysta).
+    nu_t: Vec<f32>,
+    camera: (i64, i64),
+    /// v3: czas symulacji.
+    sim_time_s: f64,
+}
+
+/// Format v2 (bez `enabled` w regułach i bez czasu symulacji).
+#[derive(serde::Deserialize)]
+struct SceneDataV2 {
+    width: usize,
+    height: usize,
+    material: Vec<Material>,
+    temperature: Vec<f32>,
+    fuel_fraction: Vec<f32>,
+    latent_energy_buffer: Vec<f32>,
+    composition: Vec<Composition>,
+    ignition_progress: Vec<f32>,
+    heat_release: Vec<f32>,
+    gas: Vec<GasState>,
+    face_u: Vec<f32>,
+    face_v: Vec<f32>,
+    pressure: Vec<f32>,
+    pressure_peak: Vec<f32>,
+    pressure_solved: Vec<f32>,
+    automation_rules: Vec<crate::simulation::automation::AutomationRuleV2>,
     automation_prev: Vec<bool>,
     ambient_pressure_pa: f32,
     gravity_m_s2: f32,
@@ -49,10 +93,49 @@ struct SceneData {
     camera: (i64, i64),
 }
 
+impl SceneDataV2 {
+    fn upgrade(self) -> SceneData<AutomationRule> {
+        SceneData {
+            width: self.width,
+            height: self.height,
+            material: self.material,
+            temperature: self.temperature,
+            fuel_fraction: self.fuel_fraction,
+            latent_energy_buffer: self.latent_energy_buffer,
+            composition: self.composition,
+            ignition_progress: self.ignition_progress,
+            heat_release: self.heat_release,
+            gas: self.gas,
+            face_u: self.face_u,
+            face_v: self.face_v,
+            pressure: self.pressure,
+            pressure_peak: self.pressure_peak,
+            pressure_solved: self.pressure_solved,
+            automation_rules: self.automation_rules.into_iter().map(Into::into).collect(),
+            automation_prev: self.automation_prev,
+            ambient_pressure_pa: self.ambient_pressure_pa,
+            gravity_m_s2: self.gravity_m_s2,
+            flame_target_k: self.flame_target_k,
+            tick: self.tick,
+            chunk_active: self.chunk_active,
+            falling_bodies: self.falling_bodies,
+            rotating_bodies: self.rotating_bodies,
+            joints: self.joints,
+            phi_prev: self.phi_prev,
+            pcg_q: self.pcg_q,
+            pcg_q_range: self.pcg_q_range,
+            pcg_q_dt: self.pcg_q_dt,
+            nu_t: self.nu_t,
+            camera: self.camera,
+            sim_time_s: 0.0,
+        }
+    }
+}
+
 impl Grid {
     /// Serializuje scenę (z położeniem kamery) do bajtów.
     pub fn save_scene_bytes(&self, camera: (isize, isize)) -> Vec<u8> {
-        let data = SceneData {
+        let data: SceneData<AutomationRule> = SceneData {
             width: self.width,
             height: self.height,
             material: self.material.clone(),
@@ -84,6 +167,7 @@ impl Grid {
             pcg_q_dt: self.pressure_scratch.q_dt,
             nu_t: self.pressure_scratch.nu_t.clone(),
             camera: (camera.0 as i64, camera.1 as i64),
+            sim_time_s: self.sim_time_s,
         };
         let mut out = Vec::with_capacity(64 * self.width * self.height);
         out.extend_from_slice(MAGIC);
@@ -98,10 +182,15 @@ impl Grid {
             return Err("to nie jest plik sceny (brak nagłówka SBXSCENE)".into());
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-        if version != VERSION {
-            return Err(format!("nieobsługiwana wersja sceny: {version} (oczekiwano {VERSION})"));
-        }
-        let d: SceneData = bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
+        let d: SceneData<AutomationRule> = match version {
+            VERSION => bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?,
+            2 => {
+                // v2: reguły bez `enabled`, brak czasu symulacji na końcu.
+                let old: SceneDataV2 = bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
+                old.upgrade()
+            }
+            _ => return Err(format!("nieobsługiwana wersja sceny: {version} (oczekiwano {VERSION})")),
+        };
         let n = d.width * d.height;
         if d.material.len() != n || d.gas.len() != n || d.face_u.len() != (d.width + 1) * d.height {
             return Err("niespójne rozmiary danych sceny".into());
@@ -126,6 +215,7 @@ impl Grid {
         g.gravity_m_s2 = d.gravity_m_s2;
         g.flame_target_k = d.flame_target_k;
         g.tick = d.tick;
+        g.sim_time_s = d.sim_time_s;
         if d.chunk_active.len() == g.chunk_active.len() {
             g.chunk_active = d.chunk_active;
         }

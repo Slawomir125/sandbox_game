@@ -52,7 +52,7 @@ impl Grid {
             let gate_ok = rule
                 .gate
                 .is_none_or(|g| g.mode.is_active(self.read_sensor(&g.sensor), g.threshold));
-            let active = gate_ok && rule.mode.is_active(value, rule.threshold);
+            let active = rule.enabled && gate_ok && rule.mode.is_active(value, rule.threshold);
             let rising = active && !self.automation_prev[k];
             self.automation_prev[k] = active;
             self.apply_actuator_edge(&rule.actuator, active, rising, dt);
@@ -81,6 +81,7 @@ impl Grid {
                 .unwrap_or(0.0),
             Sensor::BodyPositionX { body } => self.rotating_bodies.get(body).map(|b| b.pos_x).unwrap_or(0.0),
             Sensor::BodyPositionY { body } => self.rotating_bodies.get(body).map(|b| b.pos_y).unwrap_or(0.0),
+            Sensor::Time => self.sim_time_s as f32,
         }
     }
 

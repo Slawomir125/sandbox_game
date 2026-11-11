@@ -101,6 +101,8 @@ pub struct Grid {
     /// Default 1200K (drewno/węgiel), może być zwiększona do 3000K dla intensywniejszego ognia.
     pub flame_target_k: f32,
     tick: u64,
+    /// Czas symulacji od startu sceny [s] (czujnik TIME).
+    pub(crate) sim_time_s: f64,
 
     // ── Krok 9: dirty-chunk tracking ────────────────────────────────────────
     chunks_x: usize,
@@ -207,6 +209,7 @@ impl Grid {
             gravity_m_s2: pressure::DEFAULT_GRAVITY_M_S2,
             flame_target_k: heat::DEFAULT_FLAME_TARGET_TEMP_K,
             tick: 0,
+            sim_time_s: 0.0,
             falling_bodies: Vec::new(),
             falling_body_mask: vec![false; width * height],
             rotating_bodies: Vec::new(),
@@ -469,6 +472,7 @@ impl Grid {
         let n = self.body_substeps_needed(dt);
         let h = dt / n as f32;
         self.begin_tick();
+        self.sim_time_s += dt as f64;
         for _ in 0..n {
             self.step_heat_and_combustion(h);
             self.step_pressure(h);

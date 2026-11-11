@@ -84,9 +84,10 @@ enum SensorKind {
     Rpm,
     PosX,
     PosY,
+    Time,
 }
 
-const SENSOR_KINDS: [(SensorKind, &str); 7] = [
+const SENSOR_KINDS: [(SensorKind, &str); 8] = [
     (SensorKind::Temp, "TEMP"),
     (SensorKind::Pres, "PRES"),
     (SensorKind::Level, "LEVEL"),
@@ -94,6 +95,7 @@ const SENSOR_KINDS: [(SensorKind, &str); 7] = [
     (SensorKind::Rpm, "RPM"),
     (SensorKind::PosX, "POS X"),
     (SensorKind::PosY, "POS Y"),
+    (SensorKind::Time, "TIME"),
 ];
 
 impl SensorKind {
@@ -235,6 +237,7 @@ fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f
         SensorKind::Rpm => (100.0, 50.0, 150.0),
         SensorKind::PosX => (grid.width as f32 / 2.0, 0.0, grid.width as f32),
         SensorKind::PosY => (grid.height as f32 / 2.0, 0.0, grid.height as f32),
+        SensorKind::Time => (8.0, 0.0, 10.0),
     }
 }
 
@@ -816,6 +819,7 @@ impl App {
             });
         }
         Some(match kind {
+            SensorKind::Time => Sensor::Time,
             SensorKind::Temp => Sensor::Temperature { x: cx, y: cy },
             SensorKind::Pres => Sensor::Pressure { x: cx, y: cy },
             _ => {
@@ -917,7 +921,7 @@ impl App {
             ModeKind::Below => ThresholdMode::ActivateBelow,
             ModeKind::Window => ThresholdMode::Window { from: Self::rule_units(k, a.from), to: Self::rule_units(k, a.to) },
         };
-        let rule = AutomationRule { sensor, threshold: Self::rule_units(k, a.threshold), mode, actuator, gate };
+        let rule = AutomationRule { sensor, threshold: Self::rule_units(k, a.threshold), mode, actuator, gate, enabled: true };
         self.grid.add_automation_rule(rule);
         self.auto.stage = AutoStage::Sensor;
         let n = self.grid.automation_rules().len();
@@ -1329,6 +1333,7 @@ impl App {
             SensorKind::Rpm => (0.0, 3000.0, false, "RPM"),
             SensorKind::PosX => (0.0, self.grid.width as f32, false, ""),
             SensorKind::PosY => (0.0, self.grid.height as f32, false, ""),
+            SensorKind::Time => (0.0, 600.0, false, "S"),
         }
     }
 
@@ -1419,7 +1424,13 @@ impl App {
         }
         let step = match self.auto.stage {
             AutoStage::Sensor => {
-                if self.auto.sensor.on_body() { ">> CLICK THE SENSOR BODY" } else { ">> CLICK THE SENSOR CELL" }
+                if self.auto.sensor.on_body() {
+                    ">> CLICK THE SENSOR BODY"
+                } else if self.auto.sensor == SensorKind::Time {
+                    ">> CLICK ANYWHERE IN THE WORLD"
+                } else {
+                    ">> CLICK THE SENSOR CELL"
+                }
             }
             AutoStage::Actuator(_) => ">> CLICK THE ACTUATOR",
             AutoStage::Gate(..) => ">> CLICK THE GATE SENSOR",
@@ -1441,8 +1452,9 @@ impl App {
         for k in start..n {
             let r = self.grid.automation_rules()[k];
             let active = self.grid.automation_rule_active(k);
-            let dot = if active { [0.3, 1.0, 0.4, 1.0] } else { [0.3, 0.3, 0.32, 1.0] };
-            match ui.list_row(&format!("{k} {}", rule_desc(&r)), Some(dot), COL_TEXT, self.selected_rule == Some(k)) {
+            let dot = if !r.enabled { [0.6, 0.15, 0.15, 1.0] } else if active { [0.3, 1.0, 0.4, 1.0] } else { [0.3, 0.3, 0.32, 1.0] };
+            let txt = if r.enabled { format!("{k} {}", rule_desc(&r)) } else { format!("{k} OFF {}", rule_desc(&r)) };
+            match ui.list_row(&txt, Some(dot), if r.enabled { COL_TEXT } else { COL_DIM }, self.selected_rule == Some(k)) {
                 Some(RowHit::Delete) => del = Some(k),
                 Some(RowHit::Select) => sel = Some(k),
                 None => {}
@@ -1467,6 +1479,7 @@ impl App {
         let to_ui = |v: f32| if kind == SensorKind::Pres { v / 1e5 } else { v };
         let from_ui = |v: f32| if kind == SensorKind::Pres { v * 1e5 } else { v };
         ui.heading(&format!("EDIT RULE {k}"));
+        ui.checkbox("RULE ON (UNTICK = SWITCH OFF)", &mut r.enabled);
         let live = self.grid.sensor_value(&r.sensor);
         ui.text(&format!("SENSOR {}  NOW {} {unit}", sensor_desc(&r.sensor), value_desc(&r.sensor, live)), COL_TEXT);
         let active = self.grid.automation_rule_active(k);
@@ -1745,6 +1758,7 @@ impl App {
                     Sensor::BodyAngle { body, .. } | Sensor::BodyRpm { body } | Sensor::BodyPositionX { body } | Sensor::BodyPositionY { body } => {
                         self.grid.body_kinematics(body).map(|(x, y, _, _)| ((x, y), 3.0))
                     }
+                    Sensor::Time => None,
                 }
             };
             if let Some((p, sz)) = sensor_pt(&r.sensor) {
@@ -1862,6 +1876,7 @@ fn sensor_desc(s: &Sensor) -> String {
         Sensor::BodyRpm { body } => format!("RPM#{body}"),
         Sensor::BodyPositionX { body } => format!("X#{body}"),
         Sensor::BodyPositionY { body } => format!("Y#{body}"),
+        Sensor::Time => "TIME".to_string(),
     }
 }
 
@@ -1869,6 +1884,7 @@ fn value_desc(s: &Sensor, v: f32) -> String {
     match s {
         Sensor::Pressure { .. } => format!("{:.1}", v / 1e5),
         Sensor::LiquidLevel { .. } => format!("{:.2}", v),
+        Sensor::Time => format!("{v:.1}"),
         _ => format!("{v:.0}"),
     }
 }
@@ -2242,7 +2258,7 @@ const GUIDE: &[(&str, &[&str])] = &[
             "- INTAKE VALVE: ANGLE WINDOW 700 -> 200 (WRAPS), ACTUATOR VALVE, CLICK FLYWHEEL THEN INTAKE VALVE.",
             "- EXHAUST VALVE: WINDOW 500 -> 20.",
             "- INJECTOR (PETROL): WINDOW 10 -> 160, NOZZLE 4 MM2, PRESSURE 3 BAR, AND GATE RPM BELOW 300.  SPARK: WINDOW 330 -> 355.",
-            "- STARTER: SENSOR RPM, BELOW 40, ACTUATOR MOTOR 60 RPM / 20000 NM, CLICK FLYWHEEL THEN ITS PIN.",
+            "- STARTER: SENSOR RPM, BELOW 40, ACTUATOR MOTOR 60 RPM / 20000 NM, AND GATE TIME BELOW 8 S. CLICK FLYWHEEL, ITS PIN, THEN ANYWHERE. (OR SWITCH THE RULE ON/OFF BY HAND.)",
             "CLICK ANY NUMBER NEXT TO A SLIDER TO TYPE IT EXACTLY. IF YOUR 0 DEG IS ELSEWHERE, WATCH THE PISTON AND SHIFT ALL WINDOWS. AN AND GATE ON RPM LIMITS THE SPEED.",
         ],
     ),
@@ -2251,6 +2267,7 @@ const GUIDE: &[(&str, &[&str])] = &[
         &[
             "- PRESS F5 TO SAVE, THEN WATCH. THE STARTER TURNS THE CRANK; ONCE IT FIRES, RPM RISES ABOVE 40 AND THE STARTER STOPS.",
             "- VIEW TAB: PRESSURE MAP SHOWS COMPRESSION AND THE BANG; FUEL MAP SHOWS THE MIXTURE; CLICK THE FLYWHEEL TO GRAPH RPM.",
+            "STOP IT LIKE A REAL ENGINE: PLUG THE INTAKE OR EXHAUST WITH STEEL (BOX/LINE SHAPE), CUT THE FUEL (SWITCH THE INJECTOR RULE OFF) OR THE SPARK.",
             "NO FIRE? CHECK: VALVES CLOSED DURING COMPRESSION (LEAK), FUEL REACHING THE CHAMBER (VIEW > FUEL: TOO LEAN WILL NOT LIGHT, TOO RICH FLOODS), SPARK AT THE RIGHT ANGLE.",
             "THE SIMULATION IS HEAVY: THE HUD SHOWS HOW FAST IT RUNS COMPARED TO REAL TIME.",
         ],
@@ -2266,5 +2283,6 @@ fn sensor_kind(s: &Sensor) -> SensorKind {
         Sensor::BodyRpm { .. } => SensorKind::Rpm,
         Sensor::BodyPositionX { .. } => SensorKind::PosX,
         Sensor::BodyPositionY { .. } => SensorKind::PosY,
+        Sensor::Time => SensorKind::Time,
     }
 }
