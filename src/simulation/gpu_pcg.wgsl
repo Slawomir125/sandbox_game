@@ -261,3 +261,75 @@ fn extract_q(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (i >= p.n) { return; }
     bs[i] = v[i].q;
 }
+
+// Wygładzanie blokowe: kafelek 16×16 w pamięci współdzielonej (z halo 1),
+// `p.sweeps` przebiegów red-black wewnątrz kafelka przy stałym halo; jedna
+// dyspozycja zamiast 2·sweeps. `p.color` = 0: kolejność R→B (przed
+// korektą), 1: B→R (po korekcie) — złożenie zostaje symetryczne.
+const T: u32 = 16u;
+var<workgroup> tx: array<f32, 324>;   // 18×18
+var<workgroup> tkx: array<f32, 324>;
+var<workgroup> tky: array<f32, 324>;
+
+@compute @workgroup_size(16, 16)
+fn mg_smooth_block(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    // Kafelki w szachownicę (p.slot = kolor kafelków w tej dyspozycji):
+    // kafelki jednego koloru nie dzielą krawędzi, więc halo czytane przez
+    // kafelek nie jest w tej samej chwili pisane przez sąsiada.
+    if (((wid.x + wid.y) & 1u) != p.slot) { return; }
+    let ox = i32(wid.x * T) - 1;
+    let oy = i32(wid.y * T) - 1;
+    let w = i32(p.w);
+    let h = i32(p.h);
+    let t = lid.y * T + lid.x;
+    // Wczytanie 18×18 (x, kx, ky) — 324 wartości na 256 wątków.
+    for (var k = t; k < 324u; k += 256u) {
+        let lx = i32(k % 18u);
+        let ly = i32(k / 18u);
+        let gx = ox + lx;
+        let gy = oy + ly;
+        if (gx >= 0 && gy >= 0 && gx < w && gy < h) {
+            let i = p.off + u32(gy) * p.w + u32(gx);
+            tx[k] = xs[i];
+            tkx[k] = coef[i].kx;
+            tky[k] = coef[i].ky;
+        } else {
+            tx[k] = 0.0;
+            tkx[k] = 0.0;
+            tky[k] = 0.0;
+        }
+    }
+    workgroupBarrier();
+    let gx = ox + 1 + i32(lid.x);
+    let gy = oy + 1 + i32(lid.y);
+    let inside = gx < w && gy < h;
+    var bi = 0.0;
+    var di = 1.0;
+    var unk = false;
+    if (inside) {
+        let i = p.off + u32(gy) * p.w + u32(gx);
+        let c = coef[i];
+        bi = bs[i];
+        di = c.diag;
+        unk = c.unk != 0.0;
+    }
+    let s = (lid.y + 1u) * 18u + lid.x + 1u;
+    let parity = u32(gx + gy) & 1u;
+    for (var it = 0u; it < p.sweeps; it++) {
+        for (var half = 0u; half < 2u; half++) {
+            let color = half ^ p.color;
+            if (unk && parity == color) {
+                var sum = 0.0;
+                if (gx + 1 < w) { sum += tkx[s] * tx[s + 1u]; }
+                if (gx > 0) { sum += tkx[s - 1u] * tx[s - 1u]; }
+                if (gy + 1 < h) { sum += tky[s] * tx[s + 18u]; }
+                if (gy > 0) { sum += tky[s - 18u] * tx[s - 18u]; }
+                tx[s] = (bi + sum) / di;
+            }
+            workgroupBarrier();
+        }
+    }
+    if (inside && unk) {
+        xs[p.off + u32(gy) * p.w + u32(gx)] = tx[s];
+    }
+}

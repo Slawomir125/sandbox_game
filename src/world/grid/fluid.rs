@@ -955,11 +955,6 @@ impl Grid {
         ps.q_dt = dtd;
         let tolerance = PRESSURE_ERROR_PA / (1.4 * crate::simulation::pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64 * dtd);
         let max_r = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
-        if std::env::var_os("SBX_TRACE_WARM").is_some() {
-            let qm = (r0..r1).map(|i| ps.q[i].abs()).fold(0.0, f64::max);
-            let im = (r0..r1).max_by(|&a, &b| ps.q[a].abs().total_cmp(&ps.q[b].abs())).unwrap();
-            eprintln!("warm: max_b={max_b:.3e} max_r={max_r:.3e} max|q|={qm:.3e} at ({},{}) p*={:.0} unk={}", im % w, im / w, ps.p_star[im], ps.unknown[im]);
-        }
         // Zawsze co najmniej 20× redukcji reszty (spokojne sceny zostają
         // dokładne), ale nie ponad fizyczną potrzebę w scenach gwałtownych.
         // W scenach z dużymi różnicami ciśnień (wydmuch spalin przy 10 bar)
@@ -991,10 +986,6 @@ impl Grid {
         }
         let (wl, hl) = (bx1 - bx0, by1 - by0);
         let nl = wl * hl;
-        if std::env::var_os("SBX_TRACE_TRANSPORT").is_some() {
-            let nu = ps.unknown[r0..r1].iter().filter(|&&u| u).count();
-            eprintln!("mg bbox x {bx0}..{bx1} y {by0}..{by1} ({nl} cells, {nu} unknowns)");
-        }
         for v in [&mut ps.mg_extra, &mut ps.mg_kx, &mut ps.mg_ky, &mut ps.mg_r, &mut ps.mg_z] {
             if v.len() < nl {
                 v.resize(nl, 0.0);
@@ -1039,7 +1030,7 @@ impl Grid {
         // (reszta liczona tu dokładnie) — ten sam wynik co CPU z dokładnością
         // tolerancji, a dla dużych obszarów wielokrotnie szybciej.
         if nl >= GPU_MIN_CELLS {
-            if let Some(gpu) = self.gpu_pcg.as_mut() {
+            if let Some(gpu) = self.gpu.as_mut().map(|g| &mut g.pcg) {
                 let mut iters = 0;
                 let mut rate = GPU_RATE;
                 let mut prev: Option<(f64, usize)> = None;
@@ -1060,13 +1051,6 @@ impl Grid {
                     let min_it = if round == 0 { 2.0 } else { 6.0 };
                     let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
                     prev = Some((max_r, inner));
-                    if std::env::var_os("SBX_TRACE_GPU").is_some() {
-                        let im = (r0..r1).max_by(|&a, &b| ps.r[a].abs().total_cmp(&ps.r[b].abs())).unwrap();
-                        eprintln!(
-                            "gpu outer: max_r={max_r:.3e} at ({},{}) phi={:.3} phi_old={:.3} diag={:.3e} q={:.3e} tol={tolerance:.3e} inner={inner}",
-                            im % w, im / w, ps.phi[im], ps.phi_old[im], ps.adiag[im], ps.q[im]
-                        );
-                    }
                     if round == 0 {
                         gpu.set_matrix(&ps.mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
                     }
@@ -1360,11 +1344,51 @@ impl Grid {
             }
         }
 
+        // Ścieżka GPU: wszystkie podkroki na karcie (ten sam schemat).
+        let gpu_done = if (ye - ys) * w >= GPU_MIN_CELLS {
+            if let Some(gpu) = self.gpu.as_mut() {
+                let ps = &mut self.pressure_scratch;
+                let cell: Vec<[f32; 4]> = (0..w * h)
+                    .map(|i| {
+                        [
+                            ps.phi_old[i],
+                            ps.phi[i],
+                            self.open_gas_scratch[i] as u8 as f32,
+                            self.process_mask[i] as u8 as f32,
+                        ]
+                    })
+                    .collect();
+                let amb_flat: Vec<f32> = amb.iter().flat_map(|q| q.iter().copied()).collect();
+                let present_mask = present.iter().enumerate().fold(0u32, |m, (k, &on)| if on { m | (1 << k) } else { m });
+                let inp = crate::simulation::gpu_transport::TransportInput {
+                    w,
+                    h,
+                    ys,
+                    ye,
+                    cell: &cell,
+                    fu: &self.face_u,
+                    fv: &self.face_v,
+                    amb: &amb_flat,
+                    n_sub,
+                    ratio,
+                    present: present_mask,
+                };
+                let state: &mut [f32] = bytemuck::cast_slice_mut(&mut ps.state[..]);
+                let mut t = std::time::Instant::now();
+                gpu.transport.run(&inp, state);
+                stage_add(9, &mut t);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let mut flux_u = std::mem::take(&mut self.pressure_scratch.flux_u);
         let mut flux_v = std::mem::take(&mut self.pressure_scratch.flux_v);
         flux_u.resize((w + 1) * h, [0.0; NQ]);
         flux_v.resize(w * (h + 1), [0.0; NQ]);
-        for sub in 0..n_sub {
+        for sub in 0..if gpu_done { 0 } else { n_sub } {
             let _ = sub;
             let (rs, re, xa, xb) = (ys, ye, 0, w);
             // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.

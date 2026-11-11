@@ -190,7 +190,7 @@ pub(crate) struct App {
     pub(crate) cursor_world: Option<(f32, f32)>,
     /// Solver GPU odłączony przyciskiem (trzymany tutaj, żeby nie tworzyć
     /// urządzenia od nowa).
-    parked_gpu: Option<Box<crate::simulation::gpu_pcg::GpuPcg>>,
+    parked_gpu: Option<Box<crate::simulation::gpu_fluid::GpuFluid>>,
 }
 
 fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f32) {
@@ -209,7 +209,7 @@ impl App {
     pub(crate) fn new() -> Self {
         let mut grid = scenes::sandbox_world();
         if std::env::var_os("SBX_CPU").is_none() {
-            grid.set_gpu_solver(crate::simulation::gpu_pcg::GpuPcg::new().map(Box::new));
+            grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
         }
         let (t, f, to) = default_threshold(SensorKind::Angle, 720.0, &grid);
         Self {
@@ -986,14 +986,13 @@ impl App {
             self.auto.mode = modes[i].0;
         }
         let (lo, hi, log, unit) = self.threshold_range(self.auto.sensor);
-        let lo_eff = if log { lo } else { lo };
         if self.auto.mode == ModeKind::Window {
             let (f, t) = (self.auto.from, self.auto.to);
-            ui.slider("FROM", &mut self.auto.from, lo_eff, hi, log, &format!("{f:.1} {unit}"));
-            ui.slider("TO (FROM>TO WRAPS)", &mut self.auto.to, lo_eff, hi, log, &format!("{t:.1} {unit}"));
+            ui.slider("FROM", &mut self.auto.from, lo, hi, log, &format!("{f:.1} {unit}"));
+            ui.slider("TO (FROM>TO WRAPS)", &mut self.auto.to, lo, hi, log, &format!("{t:.1} {unit}"));
         } else {
             let t = self.auto.threshold;
-            ui.slider("THRESHOLD", &mut self.auto.threshold, lo_eff, hi, log, &format!("{t:.1} {unit}"));
+            ui.slider("THRESHOLD", &mut self.auto.threshold, lo, hi, log, &format!("{t:.1} {unit}"));
         }
         ui.text("ACTUATOR (ON WHILE CONDITION HOLDS)", COL_DIM);
         let sel = ACT_KINDS.iter().position(|(k, _)| *k == self.auto.act);

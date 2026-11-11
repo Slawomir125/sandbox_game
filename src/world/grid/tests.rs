@@ -2220,7 +2220,7 @@ fn profile_engine() {
     let mut sc = crate::scenes::engine_otto();
     let g = &mut sc.grid;
     if std::env::var_os("SBX_GPU").is_some() {
-        g.set_gpu_solver(crate::simulation::gpu_pcg::GpuPcg::new().map(Box::new));
+        g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
         println!("GPU: {:?}", g.gpu_solver_name());
     }
     for _ in 0..60 { g.step(1.0 / 60.0); }
@@ -2252,7 +2252,7 @@ fn profile_engine() {
     let mut subs = 0;
     for _ in 0..n { subs += g.body_substeps_needed(dt); g.step(dt); }
     println!("full step: {:.2} ms/tick, avg substeps {:.2}", t.elapsed().as_secs_f64() * 1000.0 / n as f64, subs as f64 / n as f64);
-    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  mg apply"].iter().enumerate() {
+    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  gpu transport"].iter().enumerate() {
         println!("  gas {name:>10}: {:8.2} ms/tick", super::fluid::STAGE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
     }
     let (a, tot) = g.active_chunk_stats();
@@ -2509,83 +2509,6 @@ fn debug_corner_cell() {
 
 #[test]
 #[ignore]
-fn debug_body_speeds() {
-    let mut sc = crate::scenes::engine_otto();
-    let g = &mut sc.grid;
-    for t in 0..120 {
-        g.step(1.0 / 60.0);
-        if t % 10 == 0 {
-            let s: Vec<String> = g.rotating_bodies.iter().map(|b| format!("v=({:.2},{:.2}) w={:.2} pts={}", b.vel_x, b.vel_y, b.angular_vel, b.surface_points.len())).collect();
-            println!("t={t} subs={} {:?}", g.body_substeps_needed(1.0 / 60.0), s);
-        }
-    }
-}
-
-#[test]
-#[ignore]
-fn debug_velocity_spikes() {
-    let mut sc = crate::scenes::engine_otto();
-    let g = &mut sc.grid;
-    for t in 0..200 {
-        g.step(1.0 / 60.0);
-        let w = g.width;
-        let mut best = (0.0f32, 0usize, 0usize, 'u');
-        for y in 0..g.height { for x in 0..=w { let v = g.face_u[y * (w + 1) + x].abs(); if v > best.0 { best = (v, x, y, 'u'); } } }
-        for y in 0..=g.height { for x in 0..w { let v = g.face_v[y * w + x].abs(); if v > best.0 { best = (v, x, y, 'v'); } } }
-        if best.0 > 300.0 || t % 20 == 0 {
-            let (v, x, y, d) = best;
-            let cx = x.min(w - 1); let cy = y.min(g.height - 1);
-            let i = g.idx(cx, cy);
-            println!("t={t} |{d}|max={v:.0} at ({x},{y}) mat={:?} phi={:.2} T={:.0} p={:.0} body_frac={:.2}", g.material[i], g.cell_phi(i), g.temperature[i], g.pressure[i], g.body_fraction[i]);
-        }
-    }
-}
-
-#[test]
-#[ignore]
-fn debug_float_velocities() {
-    let mut g = closed_box(40, 40);
-    for y in 25..39 { for x in 1..39 { g.set_material(x, y, Material::Water); } }
-    let mut cells = Vec::new();
-    for dx in 0..6 { for dy in 0..4 {
-        cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 });
-    } }
-    let b = g.spawn_rotating_body(17.0, 32.0, cells).expect("klocek");
-    for t in 0..200 {
-        let subs = g.body_substeps_needed(1.0 / 60.0);
-        g.step(1.0 / 60.0);
-        if (36..=38).contains(&t) {
-            for y in 20..28 {
-                let row: Vec<String> = (15..25).map(|x| { let i = g.idx(x, y);
-                    let m = g.material[i]; let c = if crate::materials::is_liquid(m) { 'W' } else if g.gas_open(i) { 'g' } else { '#' };
-                    format!("{c}{:>4.0}/{:.1}", g.pressure_solved[i] / 1000.0, g.body_fraction[i]) }).collect();
-                println!("  y={y}: {}", row.join(" "));
-            }
-        }
-        if (28..=40).contains(&t) { for x in [18usize, 19] { let i = g.idx(x, 24); println!("  cell({x},24) f={:.2} phi_prev={:.2} T={:.0} p={:.0} gas={:?}", g.body_fraction[i], g.phi_prev[i], g.temperature[i], g.pressure[i], g.gas[i].iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>()); } }
-        { let mut worst = (0.0f32, 0usize); for i in 0..g.material.len() { if g.gas_open(i) { let d = (g.pressure[i] - 101325.0).abs(); if d > worst.0 { worst = (d, i); } } }
-          let wi = worst.1; println!("  worst dp={:.0} at ({},{}) f={:.2} phi_prev={:.2} mat={:?}", worst.0, wi % g.width, wi / g.width, g.body_fraction[wi], g.phi_prev[wi], g.material[wi]); }
-        { let m: f64 = (0..g.material.len()).filter(|&i| g.gas_open(i)).map(|i| species::total_density(&g.gas[i])).sum(); let mall: f64 = g.gas.iter().map(|q| species::total_density(q)).sum(); println!("  gasmass open={m:.3} all={mall:.3}"); }
-        { let rb = &g.rotating_bodies[b]; println!("tick {t} subs={subs} pos=({:.2},{:.2}) v=({:.2},{:.2}) w={:.2} F=({:.0},{:.0}) m={:.1}", rb.pos_x, rb.pos_y, rb.vel_x, rb.vel_y, rb.angular_vel, rb.force.0, rb.force.1, rb.mass_kg); }
-        let w = g.width;
-        let mut best = (0.0f32, 0usize, 0usize, 'u');
-        for y in 0..g.height { for x in 0..=w { let v = g.face_u[y * (w + 1) + x].abs(); if v > best.0 && x > 0 && x < w && g.gas_open(y*w+x-1) && g.gas_open(y*w+x) { best = (v, x, y, 'u'); } } }
-        for y in 1..g.height { for x in 0..w { let v = g.face_v[y * w + x].abs(); if v > best.0 && g.gas_open((y-1)*w+x) && g.gas_open(y*w+x) { best = (v, x, y, 'v'); } } }
-        if best.0 > 50.0 {
-            let (v, x, y, d) = best;
-            let i = g.idx(x.min(w-1), y.min(g.height-1));
-            let rb = &g.rotating_bodies[b];
-            println!("t={t} {d}={v:.0} at ({x},{y}) phi={:.2} p={:.0} T={:.0} body=({:.1},{:.1}) mats={:?}/{:?}", g.cell_phi(i), g.pressure[i], g.temperature[i], rb.pos_x, rb.pos_y, g.material[i], if d=='u' {g.material[i-1]} else {g.material[i-w]});
-        }
-    }
-    for y in 0..40 {
-        let row: String = (0..40).map(|x| { let i = g.idx(x, y); if g.rotating_body_mask[i] { 'B' } else if crate::materials::is_liquid(g.material[i]) { '~' } else if g.gas_open(i) { '.' } else { '#' } }).collect();
-        println!("map {row}");
-    }
-}
-
-#[test]
-#[ignore]
 fn profile_sandbox_idle() {
     use std::time::Instant;
     let mut g = crate::scenes::sandbox_world();
@@ -2616,7 +2539,7 @@ fn profile_sandbox_idle() {
     use std::sync::atomic::Ordering;
     for s in super::fluid::STAGE_NS.iter() { s.store(0, Ordering::Relaxed); }
     for _ in 0..n { g.begin_tick(); g.step_pressure(dt); g.end_tick(); }
-    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  mg apply"].iter().enumerate() {
+    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  gpu transport"].iter().enumerate() {
         println!("  gas {name:>10}: {:8.3} ms", super::fluid::STAGE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
     }
     println!("iters {} rows {:?}", g.last_pressure_iterations(), g.active_row_range());
@@ -2638,14 +2561,12 @@ fn scene_roundtrip_continues_bit_identically() {
     assert_eq!(g.save_scene_bytes((0, 0)), copy.save_scene_bytes((0, 0)), "simulation diverged after reload");
 }
 
-
-
 /// Solver GPU daje tę samą fizykę co CPU (z dokładnością tolerancji):
 /// krótki horyzont silnika z rozruchem, porównanie ciśnienia w komorze i
 /// prędkości wału.
 #[test]
 fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
-    let Some(gpu) = crate::simulation::gpu_pcg::GpuPcg::new() else {
+    let Some(gpu) = crate::simulation::gpu_fluid::GpuFluid::new() else {
         eprintln!("no GPU — skipped");
         return;
     };
@@ -2656,52 +2577,27 @@ fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
         a.grid.step(1.0 / 60.0);
         b.grid.step(1.0 / 60.0);
     }
-    let pa = a.grid.absolute_pressure_at(120, 147);
-    let pb = b.grid.absolute_pressure_at(120, 147);
+    let stats = |g: &Grid| {
+        let mut mass = 0.0f64;
+        let mut energy = 0.0f64;
+        let (mut psum, mut pn) = (0.0f64, 0usize);
+        for i in 0..g.material.len() {
+            if !g.gas_open(i) { continue; }
+            mass += species::total_density(&g.gas[i]);
+            energy += species::internal_energy(&g.gas[i], g.temperature[i] as f64);
+            let (x, y) = (i % g.width, i / g.width);
+            if (111..=130).contains(&x) && (130..178).contains(&y) { psum += g.pressure[i] as f64; pn += 1; }
+        }
+        (mass, energy, psum / pn.max(1) as f64)
+    };
+    let (ma, ea, pa) = stats(&a.grid);
+    let (mb, eb, pb) = stats(&b.grid);
     let wa = a.grid.body_kinematics(a.flywheel).unwrap().3;
     let wb = b.grid.body_kinematics(b.flywheel).unwrap().3;
-    println!("chamber p cpu={pa:.0} gpu={pb:.0}; omega cpu={wa:.3} gpu={wb:.3}");
-    assert!((pa - pb).abs() / pa < 0.02, "chamber pressure differs: {pa} vs {pb}");
+    println!("mass {ma:.4}/{mb:.4} energy {ea:.4e}/{eb:.4e} cylinder p {pa:.0}/{pb:.0} omega {wa:.3}/{wb:.3}");
+    assert!((ma - mb).abs() / ma < 1e-4, "gas mass differs: {ma} vs {mb}");
+    assert!((ea - eb).abs() / ea < 1e-3, "gas energy differs: {ea} vs {eb}");
+    assert!((pa - pb).abs() / pa < 0.01, "cylinder pressure differs: {pa} vs {pb}");
     assert!((wa - wb).abs() < 0.05 * wa.abs().max(1.0), "crank speed differs: {wa} vs {wb}");
 }
 
-#[test]
-#[ignore]
-fn debug_valve_first_ticks() {
-    let mut sc = crate::scenes::engine_otto();
-    let g = &mut sc.grid;
-    for t in 0..4 {
-        for y in 140..146 {
-            let row: Vec<String> = (122..131).map(|x| { let i = g.idx(x, y); format!("{}{:5.1}", match g.material[i] { Material::Valve => 'V', Material::ValveOpen => 'o', Material::SteelPipe => '#', m if properties(m).is_gas => '.', _ => '?' }, g.pressure[i] / 1e5) }).collect();
-            println!("t={t} y={y}: {}", row.join(" "));
-        }
-        g.step(1.0 / 60.0);
-    }
-}
-
-#[test]
-#[ignore]
-fn debug_far_field_pressure() {
-    let mut sc = crate::scenes::engine_otto();
-    let g = &mut sc.grid;
-    let t0 = std::time::Instant::now();
-    for t in 0..150 {
-        g.step(1.0 / 60.0);
-        if t == 149 { println!("time {:?}", t0.elapsed()); }
-        if t % 10 == 0 {
-            let (mut lo, mut hi, mut hi_at) = (f32::MAX, f32::MIN, (0, 0));
-            let (mut vmax, mut tmax) = (0.0f32, 0.0f32);
-            let mut mism = 0.0f32;
-            for y in 0..95 { for x in 0..g.width {
-                let i = g.idx(x, y);
-                if !g.gas_open(i) { continue; }
-                let p = g.pressure_solved[i];
-                lo = lo.min(p); if p > hi { hi = p; hi_at = (x, y); }
-                let (vx, vy) = g.velocity_at(x, y); vmax = vmax.max(vx.abs().max(vy.abs()));
-                tmax = tmax.max(g.temperature[i]);
-                mism = mism.max(((g.pressure[i] - p) / p).abs());
-            }}
-            println!("t={t} mismatch={:.1}% far field p_solved {:.3}..{:.3} bar (max at {:?}) vmax={vmax:.1} Tmax={tmax:.0} p_cell={:.3}", mism * 100.0, lo / 1e5, hi / 1e5, hi_at, g.pressure[g.idx(hi_at.0, hi_at.1)] / 1e5);
-        }
-    }
-}

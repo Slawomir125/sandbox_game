@@ -14,8 +14,8 @@ use crate::simulation::multigrid::LevelView;
 /// rozwiązywany przebiegami red-black w jednej grupie roboczej.
 const COARSEST_CELLS: usize = 256;
 const COARSE_SWEEPS: u32 = 60;
-const PRE_SWEEPS: usize = 2;
-const POST_SWEEPS: usize = 2;
+/// Przebiegi red-black w kafelku na jedno wygładzanie blokowe.
+const BLOCK_SWEEPS: u32 = 6;
 const WG: u32 = 256;
 
 #[repr(C)]
@@ -54,8 +54,13 @@ struct Vec5 {
     a: f32,
 }
 
+/// Dyspozycja: potok, blok parametrów, grupy (x, y).
+type Cmd<'a> = (&'a wgpu::ComputePipeline, usize, (u32, u32));
+
 struct Pipes {
+    #[allow(dead_code)] // zwykły półkrok red-black (zastąpiony blokowym)
     smooth: wgpu::ComputePipeline,
+    smooth_block: wgpu::ComputePipeline,
     restrict: wgpu::ComputePipeline,
     prolong: wgpu::ComputePipeline,
     coarse: wgpu::ComputePipeline,
@@ -76,6 +81,7 @@ struct Pipes {
 /// Układ aktualnie wczytanej macierzy (hierarchii).
 struct Matrix {
     sizes: Vec<usize>,
+    dims: Vec<(usize, usize)>,
     restrict_base: usize,
     coarse_idx: usize,
     pcg_base: usize,
@@ -99,43 +105,26 @@ struct Bufs {
 }
 
 pub struct GpuPcg {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: std::sync::Arc<wgpu::Device>,
+    queue: std::sync::Arc<wgpu::Queue>,
     layout: wgpu::BindGroupLayout,
     pipes: Pipes,
     bufs: Option<Bufs>,
     param_stride: u64,
     matrix: Option<Matrix>,
+    #[allow(dead_code)]
     pub adapter_name: String,
 }
 
 impl GpuPcg {
-    /// Własne urządzenie wgpu (karta o wysokiej wydajności). None, gdy brak
-    /// odpowiedniego GPU — wtedy zostaje solver CPU.
+    /// Własne urządzenie (testy). W grze urządzenie dzieli `GpuFluid`.
+    #[allow(dead_code)]
     pub fn new() -> Option<Self> {
-        pollster::block_on(Self::new_async())
+        let (device, queue, name) = crate::simulation::gpu_fluid::request_device()?;
+        Some(Self::with_device(device, queue, name))
     }
 
-    async fn new_async() -> Option<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                force_fallback_adapter: false,
-                compatible_surface: None,
-            })
-            .await?;
-        let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
-            return None;
-        }
-        let (device, queue) = adapter
-            .request_device(
-                &wgpu::DeviceDescriptor { label: Some("gpu_pcg"), required_features: wgpu::Features::empty(), required_limits: adapter.limits() },
-                None,
-            )
-            .await
-            .ok()?;
+    pub fn with_device(device: std::sync::Arc<wgpu::Device>, queue: std::sync::Arc<wgpu::Queue>, adapter_name: String) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("gpu_pcg.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("gpu_pcg.wgsl").into()),
@@ -177,6 +166,7 @@ impl GpuPcg {
         };
         let pipes = Pipes {
             smooth: mk("mg_smooth"),
+            smooth_block: mk("mg_smooth_block"),
             restrict: mk("mg_restrict"),
             prolong: mk("mg_prolong"),
             coarse: mk("mg_coarse"),
@@ -195,7 +185,7 @@ impl GpuPcg {
         };
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
         let param_stride = (std::mem::size_of::<Params>() as u64).div_ceil(align) * align;
-        Some(Self { device, queue, layout, pipes, bufs: None, param_stride, matrix: None, adapter_name: info.name })
+        Self { device, queue, layout, pipes, bufs: None, param_stride, matrix: None, adapter_name }
     }
 
     fn ensure_buffers(&mut self, cells: usize, n: usize, params: usize) {
@@ -243,23 +233,20 @@ impl GpuPcg {
         self.bufs = Some(Bufs { cap_cells: cells, cap_n: n, cap_params: params, params: params_buf, coef, xs, bs, v, partials, sc, staging, bind });
     }
 
-    fn push_vcycle<'a>(cmds: &mut Vec<(&'a wgpu::ComputePipeline, usize, u32)>, pipes: &'a Pipes, sizes: &[usize], restrict_base: usize, coarse_idx: usize) {
+    fn push_vcycle<'a>(cmds: &mut Vec<Cmd<'a>>, pipes: &'a Pipes, m: &Matrix) {
         let groups = |cells: usize| (cells as u32).div_ceil(WG);
-        let nl = sizes.len();
+        let tiles = |l: usize| ((m.dims[l].0 as u32).div_ceil(16), (m.dims[l].1 as u32).div_ceil(16));
+        let nl = m.sizes.len();
         for l in 0..nl - 1 {
-            for _ in 0..PRE_SWEEPS {
-                cmds.push((&pipes.smooth, 2 * l, groups(sizes[l])));
-                cmds.push((&pipes.smooth, 2 * l + 1, groups(sizes[l])));
-            }
-            cmds.push((&pipes.restrict, restrict_base + l, groups(sizes[l + 1])));
+            cmds.push((&pipes.smooth_block, 4 * l, tiles(l)));
+            cmds.push((&pipes.smooth_block, 4 * l + 1, tiles(l)));
+            cmds.push((&pipes.restrict, m.restrict_base + l, (groups(m.sizes[l + 1]), 1)));
         }
-        cmds.push((&pipes.coarse, coarse_idx, 1));
+        cmds.push((&pipes.coarse, m.coarse_idx, (1, 1)));
         for l in (0..nl - 1).rev() {
-            cmds.push((&pipes.prolong, restrict_base + l, groups(sizes[l])));
-            for _ in 0..POST_SWEEPS {
-                cmds.push((&pipes.smooth, 2 * l + 1, groups(sizes[l])));
-                cmds.push((&pipes.smooth, 2 * l, groups(sizes[l])));
-            }
+            cmds.push((&pipes.prolong, m.restrict_base + l, (groups(m.sizes[l]), 1)));
+            cmds.push((&pipes.smooth_block, 4 * l + 2, tiles(l)));
+            cmds.push((&pipes.smooth_block, 4 * l + 3, tiles(l)));
         }
     }
 
@@ -291,10 +278,12 @@ impl GpuPcg {
         }
         let lv = |k: usize| (offs[k] as u32, levels[k].w as u32, levels[k].h as u32);
         let mut params: Vec<Params> = Vec::new();
+        // Na poziom 4 bloki wygładzania: (kolejność, kolor kafelków) =
+        // przed korektą (0,0),(0,1); po korekcie (1,1),(1,0).
         for l in 0..nl {
-            for c in 0..2 {
+            for (order, tile) in [(0u32, 0u32), (0, 1), (1, 1), (1, 0)] {
                 let (off, w, h) = lv(l);
-                params.push(Params { off, w, h, color: c as u32, ..Default::default() });
+                params.push(Params { off, w, h, color: order, slot: tile, sweeps: BLOCK_SWEEPS, ..Default::default() });
             }
         }
         let restrict_base = params.len();
@@ -328,7 +317,14 @@ impl GpuPcg {
             }
         }
         self.queue.write_buffer(&b.coef, 0, bytemuck::cast_slice(&coef));
-        self.matrix = Some(Matrix { sizes: levels.iter().map(|l| l.w * l.h).collect(), restrict_base, coarse_idx, pcg_base, n });
+        self.matrix = Some(Matrix {
+            sizes: levels.iter().map(|l| l.w * l.h).collect(),
+            dims: levels.iter().map(|l| (l.w, l.h)).collect(),
+            restrict_base,
+            coarse_idx,
+            pcg_base,
+            n,
+        });
     }
 
     /// `iterations` iteracji MG-PCG dla prawej strony r (macierz z
@@ -343,36 +339,36 @@ impl GpuPcg {
         let groups = |cells: usize| (cells as u32).div_ceil(WG);
         let stride = self.param_stride as u32;
         let pipes = &self.pipes;
-        let mut cmds: Vec<(&wgpu::ComputePipeline, usize, u32)> = Vec::new();
-        let g = groups(n);
+        let mut cmds: Vec<Cmd> = Vec::new();
+        let g = (groups(n), 1);
         let (p_sigma, p_denom, p_snew) = (m.pcg_base, m.pcg_base + 1, m.pcg_base + 2);
         cmds.push((&pipes.load_r, p_sigma, g));
         cmds.push((&pipes.pre, p_sigma, g));
-        Self::push_vcycle(&mut cmds, pipes, &m.sizes, m.restrict_base, m.coarse_idx);
+        Self::push_vcycle(&mut cmds, pipes, m);
         cmds.push((&pipes.post_first, p_sigma, g));
         cmds.push((&pipes.dot_zr, p_sigma, g));
-        cmds.push((&pipes.dot_final, p_sigma, 1));
+        cmds.push((&pipes.dot_final, p_sigma, (1, 1)));
         for _ in 0..iterations {
             cmds.push((&pipes.matvec, p_denom, g));
             cmds.push((&pipes.dot_sa, p_denom, g));
-            cmds.push((&pipes.dot_final, p_denom, 1));
+            cmds.push((&pipes.dot_final, p_denom, (1, 1)));
             cmds.push((&pipes.update_qr, p_denom, g));
             cmds.push((&pipes.pre, p_sigma, g));
-            Self::push_vcycle(&mut cmds, pipes, &m.sizes, m.restrict_base, m.coarse_idx);
+            Self::push_vcycle(&mut cmds, pipes, m);
             cmds.push((&pipes.post, p_sigma, g));
             cmds.push((&pipes.dot_zr, p_snew, g));
-            cmds.push((&pipes.dot_final, p_snew, 1));
+            cmds.push((&pipes.dot_final, p_snew, (1, 1)));
             cmds.push((&pipes.update_s, p_snew, g));
-            cmds.push((&pipes.rotate, p_snew, 1));
+            cmds.push((&pipes.rotate, p_snew, (1, 1)));
         }
         cmds.push((&pipes.extract_q, p_sigma, g));
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_pcg") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pcg"), timestamp_writes: None });
-            for &(pipe, pidx, grp) in &cmds {
+            for &(pipe, pidx, (gx, gy)) in &cmds {
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &b.bind, &[pidx as u32 * stride]);
-                pass.dispatch_workgroups(grp.max(1), 1, 1);
+                pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
             }
         }
         let bytes = (n * 4) as u64;
