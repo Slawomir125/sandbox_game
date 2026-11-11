@@ -9,12 +9,10 @@ use crate::simulation::falling_body::{
     FallingBody, FallingBodyCellSpec, MAX_FALLING_BODIES, MAX_FALLING_BODY_CELLS,
     REST_SPEED_M_S, REST_TICKS, TERMINAL_VELOCITY_M_S,
 };
-use crate::simulation::joints::{PivotJoint, RodJoint, SliderJoint};
+use crate::simulation::joints::Joint;
 use crate::simulation::rotating_body::{
-    RotatingBody, RotatingBodyCell, RotatingBodyCellSpec, ANGULAR_DAMPING,
-    LINEAR_DAMPING, MAX_ANGULAR_VELOCITY_RAD_S, MAX_ROTATING_BODIES, MAX_ROTATING_BODY_CELLS,
-    ORIENTATION_BUCKETS, RESTITUTION, SLEEP_ANGULAR_SPEED_RAD_S, SLEEP_LINEAR_SPEED_M_S,
-    SLEEP_TICKS, TERMINAL_VELOCITY_M_S as ROTATING_TERMINAL_VELOCITY_M_S,
+    RotatingBody, RotatingBodyCell, RotatingBodyCellSpec, MAX_ROTATING_BODIES, MAX_ROTATING_BODY_CELLS,
+    RESTITUTION, SLEEP_ANGULAR_SPEED_RAD_S, SLEEP_LINEAR_SPEED_M_S, SLEEP_TICKS,
 };
 use crate::simulation::species::{self, GasState, Species};
 use crate::simulation::{combustion, heat, pressure};
@@ -80,6 +78,9 @@ pub struct Grid {
     /// (realny front przechodzi ~5 m w tym czasie), więc obciążenie ścianek
     /// liczymy ze szczytu w kroku, nie z jego stanu końcowego.
     pressure_peak: Vec<f32>,
+    /// Ciśnienie z rozwiązania implicit ostatniego kroku gazu [Pa] (bez
+    /// przejściowych przestrzeleń transportu) — do sił na bryły.
+    pressure_solved: Vec<f32>,
     /// Hydrostatyczne ciśnienie otoczenia per wiersz -1..=height (indeks y+1).
     p_amb_row: Vec<f64>,
     /// Bufory robocze solvera gazu.
@@ -144,10 +145,14 @@ pub struct Grid {
     /// zostawione jako known-limitation, nie przeoczenie.
     rotating_body_mask: Vec<bool>,
 
-    // ── Faza 3: jointy (pivot napędzany, slider, sztywny korbowód) ─────
-    pivot_joints: Vec<PivotJoint>,
-    slider_joints: Vec<SliderJoint>,
-    rod_joints: Vec<RodJoint>,
+    // ── Więzy między bryłami ───────────────────────────────────────────
+    joints: Vec<Joint>,
+    /// Ułamek zajęcia komórki przez bryły (0..1, rasteryzacja z nadpróbkowaniem).
+    body_fraction: Vec<f32>,
+    /// Bryła o największym udziale w komórce (−1 = brak).
+    body_owner: Vec<i16>,
+    /// Komórki zajęte w ostatniej rasteryzacji (do szybkiego czyszczenia).
+    body_cells_touched: Vec<usize>,
 }
 
 impl Grid {
@@ -181,6 +186,7 @@ impl Grid {
             face_v_scratch: vec![0.0; width * (height + 1)],
             pressure: vec![0.0; width * height],
             pressure_peak: vec![0.0; width * height],
+            pressure_solved: vec![0.0; width * height],
             p_amb_row: Vec::new(),
             pressure_scratch: fluid::PressureScratch::new(width * height),
             open_gas_scratch: vec![true; width * height],
@@ -192,9 +198,10 @@ impl Grid {
             falling_body_mask: vec![false; width * height],
             rotating_bodies: Vec::new(),
             rotating_body_mask: vec![false; width * height],
-            pivot_joints: Vec::new(),
-            slider_joints: Vec::new(),
-            rod_joints: Vec::new(),
+            joints: Vec::new(),
+            body_fraction: vec![0.0; width * height],
+            body_owner: vec![-1; width * height],
+            body_cells_touched: Vec::new(),
         };
         grid.rebuild_ambient_profile();
         for y in 0..height {
@@ -205,6 +212,7 @@ impl Grid {
                 grid.gas[i] = air;
                 grid.pressure[i] = p;
                 grid.pressure_peak[i] = p;
+                grid.pressure_solved[i] = p;
             }
         }
         grid
@@ -565,6 +573,7 @@ impl Grid {
         self.gas[i] = if properties(m).is_gas { species::air_state(p_amb, t) } else { species::NO_GAS };
         self.pressure[i] = if properties(m).is_gas { p_amb as f32 } else { 0.0 };
         self.pressure_peak[i] = self.pressure[i];
+        self.pressure_solved[i] = self.pressure[i];
         if !properties(m).is_gas {
             // Nowa przeszkoda: zerujemy prędkości ścianek komórki.
             self.set_cell_face_velocity(x, y, 0.0, 0.0);

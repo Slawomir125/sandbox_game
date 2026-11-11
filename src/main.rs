@@ -398,11 +398,6 @@ fn main() {
                             // w grid.rs (falling_body_mask musi być świeży dla tamtych kroków,
                             // a woda wyparta w tym ticku ma szansę zacząć się rozchodzić od razu).
                             grid.step_falling_bodies(SIM_DT as f32);
-                            // Faza 3 (TODO): jointy PRZED RotatingBody -- ciała
-                            // z jointem mają pozycję w 100% wyznaczoną
-                            // geometrycznie tutaj, step_rotating_bodies later
-                            // tylko je pomija (patrz simulation::joints).
-                            grid.step_joints(SIM_DT as f32);
                             // Faza 2 (TODO): RotatingBody. Kolejność względem
                             // step_falling_bodies nie jest krytyczna (nie ma
                             // jeszcze kolizji między nimi nawzajem), ale

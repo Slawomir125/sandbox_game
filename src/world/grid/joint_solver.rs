@@ -1,150 +1,445 @@
-//! Jointy: pivot napędzany, slider, sztywny korbowód.
+//! Więzy: tworzenie i rozwiązywanie (sekwencyjne impulsy, patrz
+//! `simulation::joints`).
 
 use super::*;
+use crate::simulation::joints::{Joint, JointKind, Motor};
+use crate::simulation::rotating_body::BAUMGARTE;
+
+#[inline]
+fn cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    ax * by - ay * bx
+}
+
+/// Stan bryły widziany przez więz (świat = nieskończona masa w spoczynku).
+#[derive(Clone, Copy)]
+struct Side {
+    im: f32,
+    ii: f32,
+    v: (f32, f32),
+    w: f32,
+    /// Ramię od środka masy do kotwicy [m, świat].
+    r: (f32, f32),
+    /// Punkt kotwicy [m, świat].
+    p: (f32, f32),
+    angle: f32,
+}
 
 impl Grid {
-    pub fn add_pivot_joint(&mut self, joint: PivotJoint) -> bool {
-        if joint.body >= self.rotating_bodies.len() {
-            return false;
+    fn side(bodies: &[RotatingBody], idx: Option<usize>, anchor: (f32, f32)) -> Side {
+        let cs = heat::CELL_SIZE_M;
+        match idx {
+            Some(i) => {
+                let b = &bodies[i];
+                let r = b.rotate(anchor.0, anchor.1);
+                Side {
+                    im: b.inv_mass(),
+                    ii: b.inv_inertia(),
+                    v: (b.vel_x, b.vel_y),
+                    w: b.angular_vel,
+                    r,
+                    p: (b.pos_x * cs + r.0, b.pos_y * cs + r.1),
+                    angle: b.angle,
+                }
+            }
+            None => Side { im: 0.0, ii: 0.0, v: (0.0, 0.0), w: 0.0, r: (0.0, 0.0), p: anchor, angle: 0.0 },
         }
-        self.pivot_joints.push(joint);
-        true
     }
 
-    pub fn add_slider_joint(&mut self, joint: SliderJoint) -> bool {
-        if joint.body >= self.rotating_bodies.len() {
-            return false;
+    fn apply_impulse(bodies: &mut [RotatingBody], idx: Option<usize>, r: (f32, f32), px: f32, py: f32, ang: f32) {
+        if let Some(i) = idx {
+            let b = &mut bodies[i];
+            let (im, ii) = (b.inv_mass(), b.inv_inertia());
+            b.vel_x += im * px;
+            b.vel_y += im * py;
+            b.angular_vel += ii * (cross(r.0, r.1, px, py) + ang);
         }
-        self.slider_joints.push(joint);
-        true
     }
 
-    /// Wymaga, żeby `body_a` miał już dodany `PivotJoint`, a `body_b`
-    /// `SliderJoint` (patrz ograniczenia zakresu w `simulation::joints`) —
-    /// inaczej odrzucone.
-    pub fn add_rod_joint(&mut self, joint: RodJoint) -> bool {
-        if joint.body_a >= self.rotating_bodies.len() || joint.body_b >= self.rotating_bodies.len() {
-            return false;
+    /// Kotwice z punktu świata [komórki]: lokalnie w bryle albo w świecie [m].
+    fn anchor_from_world(&self, body: Option<usize>, wx: f32, wy: f32) -> (f32, f32) {
+        let cs = heat::CELL_SIZE_M;
+        match body {
+            Some(i) => self.rotating_bodies[i].world_cells_to_local(wx, wy, cs),
+            None => (wx * cs, wy * cs),
         }
-        if !self.pivot_joints.iter().any(|j| j.body == joint.body_a) {
-            return false;
-        }
-        if !self.slider_joints.iter().any(|j| j.body == joint.body_b) {
-            return false;
-        }
-        self.rod_joints.push(joint);
-        true
     }
 
-    pub(super) fn rotating_body_pin_world_cells(&self, body_idx: usize, local_point_m: (f32, f32)) -> (f32, f32) {
-        let body = &self.rotating_bodies[body_idx];
-        let cell_size = heat::CELL_SIZE_M;
-        let (lx, ly) = local_point_m;
-        let (s, c) = body.angle.sin_cos();
-        let rx = lx * c - ly * s;
-        let ry = lx * s + ly * c;
-        (body.pos_x + rx / cell_size, body.pos_y + ry / cell_size)
+    fn valid_body(&self, b: Option<usize>) -> bool {
+        b.is_none_or(|i| i < self.rotating_bodies.len())
     }
 
-    /// Faza 3 (TODO): rozwiązuje wszystkie jointy geometrycznie (zamknięte
-    /// wzory, nie iteracyjny solver — patrz `simulation::joints` co do
-    /// zakresu i dlaczego). Wołać PRZED `step_rotating_bodies` (ciała z
-    /// jointem są w niej całkowicie wyłączone ze swobodnej fizyki, ale i
-    /// tak muszą mieć ustawioną pozycję na TEN tick, zanim maska zajętości
-    /// zostanie przeliczona).
-    pub fn step_joints(&mut self, dt: f32) {
-        let cell_size = heat::CELL_SIZE_M;
+    /// Przegub obrotowy w punkcie świata [komórki] między `a` (None = świat)
+    /// i `b`. Zwraca indeks więzu.
+    pub fn add_revolute_joint(
+        &mut self,
+        a: Option<usize>,
+        b: usize,
+        world_point: (f32, f32),
+        motor: Option<Motor>,
+        friction_torque: f32,
+    ) -> Option<usize> {
+        if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
+            return None;
+        }
+        let aa = self.anchor_from_world(a, world_point.0, world_point.1);
+        let ab = self.anchor_from_world(Some(b), world_point.0, world_point.1);
+        self.joints.push(Joint::new(a, b, aa, ab, JointKind::Revolute { motor, friction_torque }));
+        self.wake_bodies(a, b);
+        Some(self.joints.len() - 1)
+    }
 
-        // 1) Piwoty napędzane — kąt narasta kinematycznie, pozycja wynika
-        //    wprost z ograniczenia "punkt lokalny = kotwica".
-        for j in &self.pivot_joints {
-            let body = &mut self.rotating_bodies[j.body];
-            body.angle += j.angular_velocity_rad_s * dt;
-            let (lx, ly) = j.local_point_m;
-            let (s, c) = body.angle.sin_cos();
-            let rx = lx * c - ly * s;
-            let ry = lx * s + ly * c;
-            body.pos_x = j.anchor_cells.0 - rx / cell_size;
-            body.pos_y = j.anchor_cells.1 - ry / cell_size;
-            body.vel_x = 0.0;
-            body.vel_y = 0.0;
-            body.angular_vel = j.angular_velocity_rad_s;
-            body.sleeping = false;
-            body.sleep_ticks = 0;
+    /// Prowadnica: `b` porusza się względem `a` tylko wzdłuż osi (kierunek w
+    /// świecie w chwili tworzenia), bez obrotu. `limits` — zakres
+    /// przesunięcia [m] względem położenia początkowego.
+    pub fn add_prismatic_joint(
+        &mut self,
+        a: Option<usize>,
+        b: usize,
+        world_point: (f32, f32),
+        axis_world: (f32, f32),
+        limits: Option<(f32, f32)>,
+        friction_force: f32,
+    ) -> Option<usize> {
+        if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
+            return None;
+        }
+        let len = (axis_world.0 * axis_world.0 + axis_world.1 * axis_world.1).sqrt();
+        if len < 1e-6 {
+            return None;
+        }
+        let axis_w = (axis_world.0 / len, axis_world.1 / len);
+        // Oś zapisana w układzie A (obraca się z A); dla świata bez zmian.
+        let axis = match a {
+            Some(i) => {
+                let (s, c) = self.rotating_bodies[i].angle.sin_cos();
+                (axis_w.0 * c + axis_w.1 * s, -axis_w.0 * s + axis_w.1 * c)
+            }
+            None => axis_w,
+        };
+        let aa = self.anchor_from_world(a, world_point.0, world_point.1);
+        let ab = self.anchor_from_world(Some(b), world_point.0, world_point.1);
+        let reference_angle =
+            self.rotating_bodies[b].angle - a.map(|i| self.rotating_bodies[i].angle).unwrap_or(0.0);
+        self.joints.push(Joint::new(
+            a,
+            b,
+            aa,
+            ab,
+            JointKind::Prismatic { axis, limits, friction_force, reference_angle },
+        ));
+        self.wake_bodies(a, b);
+        Some(self.joints.len() - 1)
+    }
+
+    /// Sztywny pręt między punktem `pa` bryły `a` (albo świata) i `pb` bryły `b`.
+    pub fn add_distance_joint(&mut self, a: Option<usize>, pa: (f32, f32), b: usize, pb: (f32, f32)) -> Option<usize> {
+        if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
+            return None;
+        }
+        let cs = heat::CELL_SIZE_M;
+        let length_m = ((pb.0 - pa.0).powi(2) + (pb.1 - pa.1).powi(2)).sqrt() * cs;
+        let aa = self.anchor_from_world(a, pa.0, pa.1);
+        let ab = self.anchor_from_world(Some(b), pb.0, pb.1);
+        self.joints.push(Joint::new(a, b, aa, ab, JointKind::Distance { length_m }));
+        self.wake_bodies(a, b);
+        Some(self.joints.len() - 1)
+    }
+
+    /// Sztywne spojenie dwóch brył (albo bryły ze światem) w bieżącym położeniu.
+    pub fn add_weld_joint(&mut self, a: Option<usize>, b: usize) -> Option<usize> {
+        if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
+            return None;
+        }
+        let pb = (self.rotating_bodies[b].pos_x, self.rotating_bodies[b].pos_y);
+        let aa = self.anchor_from_world(a, pb.0, pb.1);
+        let reference_angle =
+            self.rotating_bodies[b].angle - a.map(|i| self.rotating_bodies[i].angle).unwrap_or(0.0);
+        self.joints.push(Joint::new(a, b, aa, (0.0, 0.0), JointKind::Weld { reference_angle }));
+        self.wake_bodies(a, b);
+        Some(self.joints.len() - 1)
+    }
+
+    /// Zmienia silnik przegubu obrotowego (np. rozrusznik: włącz/wyłącz).
+    #[allow(dead_code)]
+    pub fn set_joint_motor(&mut self, joint: usize, motor: Option<Motor>) {
+        if let Some(j) = self.joints.get_mut(joint) {
+            if let JointKind::Revolute { motor: m, .. } = &mut j.kind {
+                *m = motor;
+            }
+            let (a, b) = (j.body_a, j.body_b);
+            self.wake_bodies(a, b);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_joint(&mut self, joint: usize) {
+        if joint < self.joints.len() {
+            self.joints.remove(joint);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn joint_count(&self) -> usize {
+        self.joints.len()
+    }
+
+    fn wake_bodies(&mut self, a: Option<usize>, b: usize) {
+        for i in [a, Some(b)].into_iter().flatten() {
+            if let Some(body) = self.rotating_bodies.get_mut(i) {
+                body.sleeping = false;
+                body.sleep_ticks = 0;
+            }
+        }
+    }
+
+    /// Warm starting: impulsy zakumulowane w poprzednim podkroku są
+    /// aplikowane na starcie bieżącego (z aktualną geometrią) — bez tego
+    /// Gauss-Seidel nie zbiega przy dużych różnicach mas/bezwładności (np.
+    /// silnik napędzający korbę o środku masy daleko od osi).
+    pub(super) fn prepare_joints(joints: &mut [Joint], bodies: &mut [RotatingBody]) {
+        for j in joints.iter_mut() {
+            let a = Self::side(bodies, j.body_a, j.anchor_a);
+            let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+            let imp = j.impulse;
+            match j.kind {
+                JointKind::Revolute { .. } | JointKind::Weld { .. } => {
+                    let ang = imp[2] + imp[3] + imp[4];
+                    Self::apply_impulse(bodies, j.body_a, a.r, -imp[0], -imp[1], -ang);
+                    Self::apply_impulse(bodies, Some(j.body_b), b.r, imp[0], imp[1], ang);
+                }
+                JointKind::Distance { .. } => {
+                    let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+                    let len = (d.0 * d.0 + d.1 * d.1).sqrt();
+                    if len > 1e-9 {
+                        let u = (d.0 / len, d.1 / len);
+                        Self::apply_impulse(bodies, j.body_a, a.r, -imp[0] * u.0, -imp[0] * u.1, 0.0);
+                        Self::apply_impulse(bodies, Some(j.body_b), b.r, imp[0] * u.0, imp[0] * u.1, 0.0);
+                    }
+                }
+                JointKind::Prismatic { axis, .. } => {
+                    let axis = match j.body_a {
+                        Some(i) => bodies[i].rotate(axis.0, axis.1),
+                        None => axis,
+                    };
+                    let perp = (-axis.1, axis.0);
+                    let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+                    let along = imp[3] + imp[4];
+                    let px = imp[0] * perp.0 + along * axis.0;
+                    let py = imp[0] * perp.1 + along * axis.1;
+                    let s1 = cross(d.0 + a.r.0, d.1 + a.r.1, px, py);
+                    let s2 = cross(b.r.0, b.r.1, px, py);
+                    if let Some(i) = j.body_a {
+                        let bd = &mut bodies[i];
+                        let (im, ii) = (bd.inv_mass(), bd.inv_inertia());
+                        bd.vel_x -= im * px;
+                        bd.vel_y -= im * py;
+                        bd.angular_vel -= ii * (s1 + imp[2]);
+                    }
+                    let bd = &mut bodies[j.body_b];
+                    let (im, ii) = (bd.inv_mass(), bd.inv_inertia());
+                    bd.vel_x += im * px;
+                    bd.vel_y += im * py;
+                    bd.angular_vel += ii * (s2 + imp[2]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn solve_joints_velocity(joints: &mut [Joint], bodies: &mut [RotatingBody], h: f32) {
+        for j in joints.iter_mut() {
+            match j.kind {
+                JointKind::Revolute { motor, friction_torque } => {
+                    Self::solve_angular_drive(j, bodies, h, motor, friction_torque);
+                    Self::solve_point(j, bodies, h);
+                }
+                JointKind::Weld { reference_angle } => {
+                    Self::solve_angle_lock(j, bodies, h, reference_angle);
+                    Self::solve_point(j, bodies, h);
+                }
+                JointKind::Distance { length_m } => Self::solve_distance(j, bodies, h, length_m),
+                JointKind::Prismatic { axis, limits, friction_force, reference_angle } => {
+                    Self::solve_prismatic(j, bodies, h, axis, limits, friction_force, reference_angle)
+                }
+            }
+        }
+    }
+
+    /// Więz punktowy: kotwice A i B pokrywają się (2 stopnie swobody).
+    fn solve_point(j: &mut Joint, bodies: &mut [RotatingBody], h: f32) {
+        let a = Self::side(bodies, j.body_a, j.anchor_a);
+        let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+        let cdot = (
+            b.v.0 - b.w * b.r.1 - (a.v.0 - a.w * a.r.1),
+            b.v.1 + b.w * b.r.0 - (a.v.1 + a.w * a.r.0),
+        );
+        let c = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+        let k11 = a.im + b.im + a.ii * a.r.1 * a.r.1 + b.ii * b.r.1 * b.r.1;
+        let k12 = -a.ii * a.r.0 * a.r.1 - b.ii * b.r.0 * b.r.1;
+        let k22 = a.im + b.im + a.ii * a.r.0 * a.r.0 + b.ii * b.r.0 * b.r.0;
+        let det = k11 * k22 - k12 * k12;
+        if det.abs() < 1e-12 {
+            return;
+        }
+        let rhs = (-(cdot.0 + BAUMGARTE / h * c.0), -(cdot.1 + BAUMGARTE / h * c.1));
+        let px = (k22 * rhs.0 - k12 * rhs.1) / det;
+        let py = (-k12 * rhs.0 + k11 * rhs.1) / det;
+        j.impulse[0] += px;
+        j.impulse[1] += py;
+        Self::apply_impulse(bodies, j.body_a, a.r, -px, -py, 0.0);
+        Self::apply_impulse(bodies, Some(j.body_b), b.r, px, py, 0.0);
+    }
+
+    /// Silnik + tarcie łożyska przegubu obrotowego (oś kątowa).
+    fn solve_angular_drive(j: &mut Joint, bodies: &mut [RotatingBody], h: f32, motor: Option<Motor>, friction: f32) {
+        let a = Self::side(bodies, j.body_a, j.anchor_a);
+        let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+        let k = a.ii + b.ii;
+        if k <= 0.0 {
+            return;
+        }
+        let mass = 1.0 / k;
+        let (target, max_imp, slot) = match motor {
+            Some(m) => (m.speed_rad_s, m.max_torque * h, 3),
+            None => (0.0, friction * h, 4),
+        };
+        if max_imp <= 0.0 {
+            return;
+        }
+        let cdot = b.w - a.w - target;
+        let old = j.impulse[slot];
+        j.impulse[slot] = (old - mass * cdot).clamp(-max_imp, max_imp);
+        let d = j.impulse[slot] - old;
+        Self::apply_impulse(bodies, j.body_a, a.r, 0.0, 0.0, -d);
+        Self::apply_impulse(bodies, Some(j.body_b), b.r, 0.0, 0.0, d);
+    }
+
+    /// Blokada kąta B względem A.
+    fn solve_angle_lock(j: &mut Joint, bodies: &mut [RotatingBody], h: f32, reference: f32) {
+        let a = Self::side(bodies, j.body_a, j.anchor_a);
+        let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+        let k = a.ii + b.ii;
+        if k <= 0.0 {
+            return;
+        }
+        let c = b.angle - a.angle - reference;
+        let cdot = b.w - a.w;
+        let lambda = -(cdot + BAUMGARTE / h * c) / k;
+        j.impulse[2] += lambda;
+        Self::apply_impulse(bodies, j.body_a, a.r, 0.0, 0.0, -lambda);
+        Self::apply_impulse(bodies, Some(j.body_b), b.r, 0.0, 0.0, lambda);
+    }
+
+    /// Pręt: odległość kotwic = długość.
+    fn solve_distance(j: &mut Joint, bodies: &mut [RotatingBody], h: f32, length: f32) {
+        let a = Self::side(bodies, j.body_a, j.anchor_a);
+        let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+        let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+        let len = (d.0 * d.0 + d.1 * d.1).sqrt();
+        if len < 1e-9 {
+            return;
+        }
+        let u = (d.0 / len, d.1 / len);
+        let ra_u = cross(a.r.0, a.r.1, u.0, u.1);
+        let rb_u = cross(b.r.0, b.r.1, u.0, u.1);
+        let k = a.im + b.im + a.ii * ra_u * ra_u + b.ii * rb_u * rb_u;
+        if k <= 0.0 {
+            return;
+        }
+        let vb = (b.v.0 - b.w * b.r.1, b.v.1 + b.w * b.r.0);
+        let va = (a.v.0 - a.w * a.r.1, a.v.1 + a.w * a.r.0);
+        let cdot = (vb.0 - va.0) * u.0 + (vb.1 - va.1) * u.1;
+        let c = len - length;
+        let lambda = -(cdot + BAUMGARTE / h * c) / k;
+        j.impulse[0] += lambda;
+        Self::apply_impulse(bodies, j.body_a, a.r, -lambda * u.0, -lambda * u.1, 0.0);
+        Self::apply_impulse(bodies, Some(j.body_b), b.r, lambda * u.0, lambda * u.1, 0.0);
+    }
+
+    /// Prowadnica: zero ruchu w poprzek osi, zero obrotu względnego, limity
+    /// i tarcie wzdłuż osi.
+    #[allow(clippy::too_many_arguments)]
+    fn solve_prismatic(
+        j: &mut Joint,
+        bodies: &mut [RotatingBody],
+        h: f32,
+        axis_local: (f32, f32),
+        limits: Option<(f32, f32)>,
+        friction: f32,
+        reference_angle: f32,
+    ) {
+        Self::solve_angle_lock(j, bodies, h, reference_angle);
+
+        let a = Self::side(bodies, j.body_a, j.anchor_a);
+        let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+        let axis = match j.body_a {
+            Some(i) => bodies[i].rotate(axis_local.0, axis_local.1),
+            None => axis_local,
+        };
+        let perp = (-axis.1, axis.0);
+        let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+        // Jakobian 1D wzdłuż kierunku `dir`: [−dir, −(d+rA)×dir, dir, rB×dir].
+        let constraint_1d = |dir: (f32, f32)| -> (f32, f32, f32) {
+            let s1 = cross(d.0 + a.r.0, d.1 + a.r.1, dir.0, dir.1);
+            let s2 = cross(b.r.0, b.r.1, dir.0, dir.1);
+            let k = a.im + b.im + a.ii * s1 * s1 + b.ii * s2 * s2;
+            (s1, s2, k)
+        };
+        let rel_vel = |bodies: &[RotatingBody], dir: (f32, f32), s1: f32, s2: f32| -> f32 {
+            let a = Self::side(bodies, j.body_a, j.anchor_a);
+            let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+            (b.v.0 - a.v.0) * dir.0 + (b.v.1 - a.v.1) * dir.1 + b.w * s2 - a.w * s1
+        };
+        let apply = |bodies: &mut [RotatingBody], dir: (f32, f32), s1: f32, s2: f32, lambda: f32, ja: Option<usize>, jb: usize| {
+            if let Some(i) = ja {
+                let bd = &mut bodies[i];
+                let (im, ii) = (bd.inv_mass(), bd.inv_inertia());
+                bd.vel_x -= im * lambda * dir.0;
+                bd.vel_y -= im * lambda * dir.1;
+                bd.angular_vel -= ii * lambda * s1;
+            }
+            let bd = &mut bodies[jb];
+            let (im, ii) = (bd.inv_mass(), bd.inv_inertia());
+            bd.vel_x += im * lambda * dir.0;
+            bd.vel_y += im * lambda * dir.1;
+            bd.angular_vel += ii * lambda * s2;
+        };
+
+        // W poprzek osi.
+        let (s1, s2, k) = constraint_1d(perp);
+        if k > 0.0 {
+            let c = d.0 * perp.0 + d.1 * perp.1;
+            let cdot = rel_vel(bodies, perp, s1, s2);
+            let lambda = -(cdot + BAUMGARTE / h * c) / k;
+            j.impulse[0] += lambda;
+            apply(bodies, perp, s1, s2, lambda, j.body_a, j.body_b);
         }
 
-        // 2) Sztywne pręty: pin na body_a (już zaktualizowanym przez (1)
-        //    powyżej) jest TERAZ znany -> pozycja body_b wynika z
-        //    przecięcia okrąg (środek=pin_a, r=długość pręta) × prosta
-        //    (oś slidera body_b). Dwa możliwe rozwiązania -- wybieramy to
-        //    bliższe BIEŻĄCEJ pozycji body_b, żeby tłok nie "przeskakiwał"
-        //    na drugą stronę korby z ticku na tick.
-        for j in &self.rod_joints {
-            let pin_a = self.rotating_body_pin_world_cells(j.body_a, j.local_point_a_m);
-            let Some(slider) = self.slider_joints.iter().find(|s| s.body == j.body_b) else {
-                continue; // add_rod_joint to gwarantuje, ale bądźmy defensywni
-            };
-            let (ax, ay) = slider.axis_point_cells;
-            let (dx, dy) = slider.axis_dir;
-            let r_cells = j.length_m / cell_size;
-
-            let wx = ax - pin_a.0;
-            let wy = ay - pin_a.1;
-            let b = dx * wx + dy * wy; // W·D (D już znormalizowany)
-            let c_coef = wx * wx + wy * wy - r_cells * r_cells;
-            let discriminant = b * b - c_coef;
-
-            let body_b = &self.rotating_bodies[j.body_b];
-            let cur_t = (body_b.pos_x - ax) * dx + (body_b.pos_y - ay) * dy;
-
-            let t = if discriminant < 0.0 {
-                // Pręt geometrycznie nie sięga do osi slidera z tej pozycji
-                // korby (błąd konfiguracji mechanizmu) — najlepsze
-                // przybliżenie: punkt najbliższego podejścia, żeby nie
-                // produkować NaN; mechanizm będzie "naciągnięty", nie
-                // wybuchnie numerycznie.
-                -b
+        // Wzdłuż osi: limity (nierówności) i tarcie.
+        let (s1, s2, k) = constraint_1d(axis);
+        if k <= 0.0 {
+            return;
+        }
+        let t = d.0 * axis.0 + d.1 * axis.1;
+        if let Some((lo, hi)) = limits {
+            let cdot = rel_vel(bodies, axis, s1, s2);
+            let old = j.impulse[3];
+            if t < lo {
+                j.impulse[3] = (old - (cdot + BAUMGARTE / h * (t - lo)) / k).max(0.0);
+            } else if t > hi {
+                j.impulse[3] = (old - (cdot + BAUMGARTE / h * (t - hi)) / k).min(0.0);
             } else {
-                let sq = discriminant.sqrt();
-                let t1 = -b - sq;
-                let t2 = -b + sq;
-                if (t1 - cur_t).abs() <= (t2 - cur_t).abs() { t1 } else { t2 }
-            };
-
-            let new_pin_bx = ax + t * dx;
-            let new_pin_by = ay + t * dy;
-            let (lbx, lby) = j.local_point_b_m;
-            // body_b (tłok) ma kąt zablokowany na 0 przez slider (patrz
-            // niżej) -> rotate(local_point_b_m, 0) = local_point_b_m,
-            // bez potrzeby liczenia sinusa/kosinusa tutaj.
-            let body_b = &mut self.rotating_bodies[j.body_b];
-            let old_x = body_b.pos_x;
-            let old_y = body_b.pos_y;
-            body_b.pos_x = new_pin_bx - lbx / cell_size;
-            body_b.pos_y = new_pin_by - lby / cell_size;
-            body_b.angle = 0.0;
-            body_b.vel_x = (body_b.pos_x - old_x) / dt * cell_size;
-            body_b.vel_y = (body_b.pos_y - old_y) / dt * cell_size;
-            body_b.angular_vel = 0.0;
-            body_b.sleeping = false;
-            body_b.sleep_ticks = 0;
+                j.impulse[3] = 0.0;
+            }
+            let lambda = j.impulse[3] - old;
+            apply(bodies, axis, s1, s2, lambda, j.body_a, j.body_b);
         }
-
-        // 3) Slidery BEZ pręta (np. tłok w trybie testowym/manualnym) —
-        //    rzutujemy bieżącą pozycję na oś i blokujemy obrót. Ciała z
-        //    prętem już mają poprawną pozycję z (2) i tak wypadałyby na osi
-        //    z definicji (przecięcie było liczone WZGLĘDEM tej osi), ale
-        //    przechodzimy przez wszystkie slidery dla bezpieczeństwa
-        //    (np. drobny błąd numeryczny, albo slider bez pręta wcale).
-        for j in &self.slider_joints {
-            let body = &mut self.rotating_bodies[j.body];
-            let (ax, ay) = j.axis_point_cells;
-            let (dx, dy) = j.axis_dir;
-            let t = (body.pos_x - ax) * dx + (body.pos_y - ay) * dy;
-            body.pos_x = ax + t * dx;
-            body.pos_y = ay + t * dy;
-            body.angle = 0.0;
-            body.angular_vel = 0.0;
+        if friction > 0.0 {
+            let cdot = rel_vel(bodies, axis, s1, s2);
+            let max_imp = friction * h;
+            let old = j.impulse[4];
+            j.impulse[4] = (old - cdot / k).clamp(-max_imp, max_imp);
+            let lambda = j.impulse[4] - old;
+            apply(bodies, axis, s1, s2, lambda, j.body_a, j.body_b);
         }
     }
 }

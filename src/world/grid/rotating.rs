@@ -1,11 +1,53 @@
-//! RotatingBody — bryły ze swobodną rotacją.
+//! Bryły sztywne: tworzenie, krok fizyki (podkroki, kontakty, więzy),
+//! rasteryzacja do siatki.
 
 use super::*;
+use crate::simulation::rotating_body::{
+    BAUMGARTE, BODY_SUBSTEPS, CONTACT_FRICTION, PENETRATION_SLOP_M, RESTITUTION_THRESHOLD_M_S,
+    SOLVER_ITERATIONS,
+};
+
+/// Kontakt punktowy: bryła `a` wypychana wzdłuż `n` od przeszkody (teren
+/// albo bryła `b`).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Contact {
+    pub a: usize,
+    pub b: Option<usize>,
+    /// Ramiona od środków mas do punktu kontaktu [m, w świecie].
+    pub ra: (f32, f32),
+    pub rb: (f32, f32),
+    pub n: (f32, f32),
+    pub depth_m: f32,
+    pub normal_mass: f32,
+    pub tangent_mass: f32,
+    pub velocity_target: f32,
+    pub lambda_n: f32,
+    pub lambda_t: f32,
+}
+
+/// Rozmaitość kontaktu: do 2 punktów jednej pary (bryła, przeszkoda) o
+/// wspólnej normalnej — impulsy normalne liczone blokowo (2×2 LCP jak w
+/// Box2D), żeby symetryczne uderzenie dawało symetryczną reakcję.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Manifold {
+    pub a: usize,
+    pub b: Option<usize>,
+    pub n: (f32, f32),
+    pub pts: [Contact; 2],
+    pub count: usize,
+}
+
+/// Nadpróbkowanie rasteryzacji (na oś).
+const RASTER_SAMPLES: usize = 8;
+
+#[inline]
+fn cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    ax * by - ay * bx
+}
 
 impl Grid {
-    /// Zwraca indeks nowej bryły (do użycia w `add_pivot_joint`/
-    /// `add_slider_joint`/`add_rod_joint`), albo `None` gdy odrzucona
-    /// (limity, puste `cells`, albo zerowa masa całkowita).
+    /// Tworzy bryłę z komórek (kotwica = lewy-górny róg w świecie). Zwraca
+    /// indeks bryły albo None (limity, pusta lista, zerowa masa).
     pub fn spawn_rotating_body(
         &mut self,
         anchor_x: f32,
@@ -18,11 +60,9 @@ impl Grid {
         if self.rotating_bodies.len() >= MAX_ROTATING_BODIES {
             return None;
         }
-
         let cell_size = heat::CELL_SIZE_M;
         let cell_volume = combustion::CELL_VOLUME_M3;
 
-        // Masa całkowita i środek masy, w ORYGINALNYCH (dx,dy) współrzędnych.
         let mut total_mass = 0.0f32;
         let mut com_dx = 0.0f32;
         let mut com_dy = 0.0f32;
@@ -33,81 +73,70 @@ impl Grid {
             com_dy += m * c.dy as f32;
         }
         if total_mass <= 0.0 {
-            return None; // np. bryła złożona wyłącznie z materiału o zerowej gęstości
+            return None;
         }
         com_dx /= total_mass;
         com_dy /= total_mass;
 
-        // Komórki brzegowe: 4-sąsiedztwo w ORYGINALNEJ (nieobróconej) siatce
-        // lokalnej — tylko one biorą udział w teście kolizji (TODO: "3-5x
-        // mniej pracy niż cała bryła").
-        let member_set: std::collections::HashSet<(i32, i32)> =
-            cells.iter().map(|c| (c.dx, c.dy)).collect();
-        let mut boundary = Vec::new();
-        for (i, c) in cells.iter().enumerate() {
-            let is_boundary = [(1, 0), (-1, 0), (0, 1), (0, -1)]
-                .iter()
-                .any(|&(ddx, ddy)| !member_set.contains(&(c.dx + ddx, c.dy + ddy)));
-            if is_boundary {
-                boundary.push(i);
-            }
+        // Mapa bitowa kształtu.
+        let min_x = cells.iter().map(|c| c.dx).min().unwrap();
+        let max_x = cells.iter().map(|c| c.dx).max().unwrap();
+        let min_y = cells.iter().map(|c| c.dy).min().unwrap();
+        let max_y = cells.iter().map(|c| c.dy).max().unwrap();
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        let mut bmp = vec![-1i32; (bw * bh) as usize];
+        for (k, c) in cells.iter().enumerate() {
+            bmp[((c.dy - min_y) * bw + (c.dx - min_x)) as usize] = k as i32;
         }
+        let occupied = |x: i32, y: i32| -> bool {
+            let (ix, iy) = (x - min_x, y - min_y);
+            ix >= 0 && iy >= 0 && ix < bw && iy < bh && bmp[(iy * bw + ix) as usize] >= 0
+        };
 
-        // Komórki wewnętrzne (przesunięcie od środka masy w METRACH) + moment bezwładności.
         let mut body_cells = Vec::with_capacity(cells.len());
-        let mut moment_of_inertia = 0.0f32;
+        let mut inertia = 0.0f32;
         let mut max_r2 = 0.0f32;
+        let mut surface_points = Vec::new();
         for c in &cells {
             let lx = (c.dx as f32 - com_dx) * cell_size;
             let ly = (c.dy as f32 - com_dy) * cell_size;
             let m = properties(c.material).density * cell_volume;
-            let r2 = lx * lx + ly * ly;
-            moment_of_inertia += m * r2;
-            if r2 > max_r2 {
-                max_r2 = r2;
-            }
+            // Moment bezwładności kwadratu o boku s: m·(r² + s²/6).
+            inertia += m * (lx * lx + ly * ly + cell_size * cell_size / 6.0);
+            max_r2 = max_r2.max(lx * lx + ly * ly);
             body_cells.push(RotatingBodyCell {
                 local_x_m: lx,
                 local_y_m: ly,
                 material: c.material,
                 temperature: c.temperature,
-                fuel_fraction: c.fuel_fraction,
             });
-        }
-        // UWAGA: świadomie NIE ma tu sztucznego dolnego progu na
-        // moment_of_inertia — wcześniejsza wersja miała `total_mass *
-        // (cell_size*0.5)²`, co wydawało się bezpieczne, ale w
-        // rzeczywistości ZAWYŻAŁO wynik dla całkiem zwykłych,
-        // niezdegenerowanych brył: bryła z dominującą masą blisko środka
-        // masy (np. ciężki Iron + lekki Wood, środek masy wypada tuż przy
-        // Iron) ma NISKI prawdziwy moment bezwładności, bo większość masy
-        // ma mały promień — a próg skalowany przez `total_mass` i tak go
-        // przebijał, dając fizycznie błędny wynik (złapane testem
-        // `rotating_body_mass_and_com_correct_for_two_different_materials`).
-        // Prawdziwy przypadek zdegenerowany (I≈0, np. pojedyncza komórka
-        // dokładnie w środku masy) jest zabezpieczony NIŻEJ, w miejscu
-        // dzielenia przy impulsie kolizyjnym — nie tutaj.
-        let bounding_radius_cells = (max_r2.sqrt() / cell_size) + 1.0;
-
-        // Cache zdyskretyzowanych orientacji — policzone RAZ tutaj (TODO:
-        // "co 2-4°, policzone raz przy tworzeniu").
-        let mut orientations = Vec::with_capacity(ORIENTATION_BUCKETS);
-        for k in 0..ORIENTATION_BUCKETS {
-            let theta = k as f32 * (std::f32::consts::TAU / ORIENTATION_BUCKETS as f32);
-            let (s, c) = theta.sin_cos();
-            let mut rotated = Vec::with_capacity(body_cells.len());
-            for bc in &body_cells {
-                let rx = bc.local_x_m * c - bc.local_y_m * s;
-                let ry = bc.local_x_m * s + bc.local_y_m * c;
-                rotated.push(((rx / cell_size).round() as i32, (ry / cell_size).round() as i32));
+            for (ddx, ddy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                if !occupied(c.dx + ddx, c.dy + ddy) {
+                    let h = 0.5 * cell_size;
+                    // Środek ścianki i dwa punkty przy jej końcach (krawędzie
+                    // i narożniki też stykają się z terenem).
+                    for t in [-0.4f32, 0.0, 0.4] {
+                        let (px, py) = if ddx != 0 {
+                            (lx + ddx as f32 * h, ly + t * cell_size)
+                        } else {
+                            (lx + t * cell_size, ly + ddy as f32 * h)
+                        };
+                        surface_points.push((px, py, ddx as f32, ddy as f32));
+                    }
+                }
             }
-            orientations.push(rotated);
         }
+        let bounding_radius_cells = max_r2.sqrt() / cell_size + 1.0;
 
         self.rotating_bodies.push(RotatingBody {
             cells: body_cells,
-            boundary,
-            orientations,
+            bmp_min: (min_x, min_y),
+            bmp_w: bw,
+            bmp_h: bh,
+            bmp,
+            com_local: (com_dx, com_dy),
+            surface_points,
             bounding_radius_cells,
             pos_x: anchor_x + com_dx,
             pos_y: anchor_y + com_dy,
@@ -116,29 +145,42 @@ impl Grid {
             vel_y: 0.0,
             angular_vel: 0.0,
             mass_kg: total_mass,
-            moment_of_inertia,
+            moment_of_inertia: inertia,
+            force: (0.0, 0.0),
+            torque: 0.0,
+            drag_k: 0.0,
+            drag_k_ang: 0.0,
+            fixed: false,
             sleep_ticks: 0,
             sleeping: false,
         });
-        Some(self.rotating_bodies.len() - 1)
+        let idx = self.rotating_bodies.len() - 1;
+        self.rasterize_bodies_impl(true);
+        Some(idx)
     }
 
-    /// Wszystkie komórki wszystkich aktywnych `RotatingBody`, gotowe do
-    /// narysowania: (x, y, materiał, temperatura). TANIE — iteruje
-    /// bezpośrednio po ciałach i ich już-scache'owanej orientacji, NIE
-    /// skanuje siatki (w przeciwieństwie do `rotating_body_material_at`,
-    /// które jest do pojedynczych zapytań, nie do rysowania całej klatki).
+    /// Unieruchamia (przytwierdza do świata) albo uwalnia bryłę.
+    #[allow(dead_code)]
+    pub fn set_body_fixed(&mut self, idx: usize, fixed: bool) {
+        if let Some(b) = self.rotating_bodies.get_mut(idx) {
+            b.fixed = fixed;
+            b.vel_x = 0.0;
+            b.vel_y = 0.0;
+            b.angular_vel = 0.0;
+            b.sleeping = false;
+        }
+    }
+
+    /// Komórki wszystkich brył do narysowania: (x, y, materiał, temperatura).
     pub fn rotating_body_render_cells(&self) -> Vec<(usize, usize, Material, f32)> {
         let mut out = Vec::new();
+        let cs = heat::CELL_SIZE_M;
         for body in &self.rotating_bodies {
-            let ax = body.pos_x.round() as isize;
-            let ay = body.pos_y.round() as isize;
-            let bucket = Self::rotating_angle_bucket(body.angle);
-            for (ci, &(ox, oy)) in body.orientations[bucket].iter().enumerate() {
-                let wx = ax + ox as isize;
-                let wy = ay + oy as isize;
+            for c in &body.cells {
+                let (wx, wy) = body.local_to_world_cells(c.local_x_m, c.local_y_m, cs);
+                let (wx, wy) = (wx.round() as isize, wy.round() as isize);
                 if wx >= 0 && wy >= 0 && (wx as usize) < self.width && (wy as usize) < self.height {
-                    out.push((wx as usize, wy as usize, body.cells[ci].material, body.cells[ci].temperature));
+                    out.push((wx as usize, wy as usize, c.material, c.temperature));
                 }
             }
         }
@@ -150,433 +192,817 @@ impl Grid {
         self.rotating_bodies.len()
     }
 
-    /// Materiał w komórce świata, JEŚLI jest aktualnie zajęta przez jakąś
-    /// `RotatingBody` — `None` inaczej. TODO: renderowanie (i docelowo
-    /// gaz/ciepło, patrz known-limitation w simulation::rotating_body) musi
-    /// to sprawdzać OSOBNO od `material_at`, bo te bryły nigdy nie trafiają
-    /// do `grid.material`. Nie na gorącej ścieżce co-tick — liniowe po
-    /// bryłach, do użytku z UI/renderera, nie z solverów.
-    pub fn rotating_body_material_at(&self, x: usize, y: usize) -> Option<Material> {
-        let i = self.idx(x, y);
-        if !self.rotating_body_mask[i] {
-            return None;
-        }
-        for body in &self.rotating_bodies {
-            let ax = body.pos_x.round() as isize;
-            let ay = body.pos_y.round() as isize;
-            let bucket = Self::rotating_angle_bucket(body.angle);
-            for (ci, &(ox, oy)) in body.orientations[bucket].iter().enumerate() {
-                if ax + ox as isize == x as isize && ay + oy as isize == y as isize {
-                    return Some(body.cells[ci].material);
-                }
-            }
-        }
-        None
+    /// Bryła zajmująca punkt świata [komórki] (do wybierania w UI).
+    #[allow(dead_code)]
+    pub fn body_at_world(&self, wx: f32, wy: f32) -> Option<usize> {
+        let cs = heat::CELL_SIZE_M;
+        self.rotating_bodies.iter().position(|b| {
+            let (lx, ly) = b.world_cells_to_local(wx, wy, cs);
+            b.cell_at_local(lx, ly, cs).is_some()
+        })
     }
 
-    pub(super) fn rotating_angle_bucket(angle: f32) -> usize {
-        let two_pi = std::f32::consts::TAU;
-        let a = angle.rem_euclid(two_pi);
-        ((a / (two_pi / ORIENTATION_BUCKETS as f32)).round() as usize) % ORIENTATION_BUCKETS
+    /// Kąt bryły [rad] i prędkość kątowa [rad/s] (czujniki).
+    #[allow(dead_code)]
+    pub fn body_kinematics(&self, idx: usize) -> Option<(f32, f32, f32, f32)> {
+        self.rotating_bodies.get(idx).map(|b| (b.pos_x, b.pos_y, b.angle, b.angular_vel))
     }
 
-    /// Broad-phase: czy prostokąt [x0..=x1]×[y0..=y1] (współrzędne KOMÓRKOWE,
-    /// mogą wychodzić poza siatkę) zawiera COKOLWIEK poza Empty/cieczą? Poza
-    /// siatką liczy się jak "tak" (odpowiednik Wall na granicy).
-    pub(super) fn aabb_has_solid_or_oob(&self, x0: isize, y0: isize, x1: isize, y1: isize) -> bool {
-        if x0 < 0 || y0 < 0 || x1 as usize >= self.width || y1 as usize >= self.height {
+    /// Czy komórka terenu jest dla brył przeszkodą (ciało stałe; gaz i
+    /// ciecz nie — ciecz działa wyporem).
+    fn terrain_solid(&self, x: isize, y: isize) -> bool {
+        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
             return true;
         }
-        for y in y0..=y1 {
-            for x in x0..=x1 {
-                let m = self.material_at(x as usize, y as usize);
-                if m != Material::Empty
-                    && !crate::materials::is_liquid(m)
-                {
-                    return true;
+        let m = self.material[y as usize * self.width + x as usize];
+        !properties(m).is_gas && !is_liquid(m)
+    }
+
+    /// Kontakt punktu w komórce przeszkody: wybór odsłoniętej ścianki z
+    /// najkrótszą drogą wyjścia (dokładna normala i głębokość); gdy żadna
+    /// ścianka nie jest odsłonięta (wnętrze) — gradient otoczenia i
+    /// szukanie krokowe. `fx, fy` — położenie punktu w komórce (−0.5..0.5),
+    /// `solid(dx, dy)` — czy sąsiad przeszkody też jest przeszkodą.
+    fn cell_exit(fx: f32, fy: f32, solid: impl Fn(i32, i32) -> bool) -> Option<((f32, f32), f32)> {
+        let mut best: Option<((f32, f32), f32)> = None;
+        for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            if solid(dx, dy) {
+                continue;
+            }
+            let dist = 0.5 - (fx * dx as f32 + fy * dy as f32);
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some(((dx as f32, dy as f32), dist.max(0.0)));
+            }
+        }
+        best
+    }
+
+    /// Kontakt punktu `p` [komórki] z terenem: normala (na zewnątrz
+    /// przeszkody) i głębokość [m], jeśli punkt jest w ciele stałym.
+    fn terrain_contact(&self, px: f32, py: f32) -> Option<((f32, f32), f32)> {
+        let (cx, cy) = (px.round() as isize, py.round() as isize);
+        if !self.terrain_solid(cx, cy) {
+            return None;
+        }
+        let (fx, fy) = (px - cx as f32, py - cy as f32);
+        if let Some((n, d)) = Self::cell_exit(fx, fy, |dx, dy| self.terrain_solid(cx + dx as isize, cy + dy as isize)) {
+            return Some((n, d * heat::CELL_SIZE_M));
+        }
+        let mut nx = 0.0f32;
+        let mut ny = 0.0f32;
+        for (ddx, ddy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            if !self.terrain_solid(cx + ddx, cy + ddy) {
+                nx += ddx as f32;
+                ny += ddy as f32;
+            }
+        }
+        let len = (nx * nx + ny * ny).sqrt();
+        let (nx, ny) = if len > 1e-6 { (nx / len, ny / len) } else { (0.0, -1.0) };
+        let mut d = 0.0f32;
+        while d < 3.0 {
+            d += 0.05;
+            let (qx, qy) = (px + nx * d, py + ny * d);
+            if !self.terrain_solid(qx.round() as isize, qy.round() as isize) {
+                break;
+            }
+        }
+        Some(((nx, ny), d * heat::CELL_SIZE_M))
+    }
+
+    /// Kontakt punktu świata z bryłą `b`: normala na zewnątrz `b` i głębokość.
+    fn body_contact(body: &RotatingBody, px: f32, py: f32) -> Option<((f32, f32), f32)> {
+        let cs = heat::CELL_SIZE_M;
+        let (lx, ly) = body.world_cells_to_local(px, py, cs);
+        body.cell_at_local(lx, ly, cs)?;
+        let gxf = body.com_local.0 + lx / cs;
+        let gyf = body.com_local.1 + ly / cs;
+        let (gx, gy) = (gxf.round() as i32, gyf.round() as i32);
+        let occ = |x: i32, y: i32| -> bool {
+            let (ix, iy) = (x - body.bmp_min.0, y - body.bmp_min.1);
+            ix >= 0 && iy >= 0 && ix < body.bmp_w && iy < body.bmp_h && body.bmp[(iy * body.bmp_w + ix) as usize] >= 0
+        };
+        let (lnx, lny, depth_cells) =
+            if let Some(((nx, ny), d)) = Self::cell_exit(gxf - gx as f32, gyf - gy as f32, |dx, dy| occ(gx + dx, gy + dy)) {
+                (nx, ny, d)
+            } else {
+                let mut nx = 0.0f32;
+                let mut ny = 0.0f32;
+                for (ddx, ddy) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                    if !occ(gx + ddx, gy + ddy) {
+                        nx += ddx as f32;
+                        ny += ddy as f32;
+                    }
+                }
+                let len = (nx * nx + ny * ny).sqrt();
+                let (nx, ny) = if len > 1e-6 {
+                    (nx / len, ny / len)
+                } else {
+                    let l = (lx * lx + ly * ly).sqrt().max(1e-6);
+                    (lx / l, ly / l)
+                };
+                let mut d = 0.0f32;
+                while d < 3.0 {
+                    d += 0.05;
+                    if body.cell_at_local(lx + nx * d * cs, ly + ny * d * cs, cs).is_none() {
+                        break;
+                    }
+                }
+                (nx, ny, d)
+            };
+        let (wnx, wny) = body.rotate(lnx, lny);
+        Some(((wnx, wny), depth_cells * cs))
+    }
+
+    /// Grupuje surowe kontakty w rozmaitości: ta sama para i podobna
+    /// normalna (cos > 0.9) → jedna grupa, z niej 2 skrajne punkty wzdłuż
+    /// stycznej.
+    fn build_manifolds(raw: &[Contact], out: &mut Vec<Manifold>) {
+        out.clear();
+        let mut used = vec![false; raw.len()];
+        for i in 0..raw.len() {
+            if used[i] {
+                continue;
+            }
+            let c0 = raw[i];
+            let mut group = vec![i];
+            used[i] = true;
+            let (mut nx, mut ny) = c0.n;
+            for k in i + 1..raw.len() {
+                if used[k] || raw[k].a != c0.a || raw[k].b != c0.b {
+                    continue;
+                }
+                if raw[k].n.0 * c0.n.0 + raw[k].n.1 * c0.n.1 > 0.9 {
+                    used[k] = true;
+                    group.push(k);
+                    nx += raw[k].n.0;
+                    ny += raw[k].n.1;
+                }
+            }
+            let len = (nx * nx + ny * ny).sqrt().max(1e-9);
+            let n = (nx / len, ny / len);
+            let t = (-n.1, n.0);
+            let proj = |c: &Contact| c.ra.0 * t.0 + c.ra.1 * t.1;
+            let lo = *group.iter().min_by(|&&x, &&y| proj(&raw[x]).total_cmp(&proj(&raw[y]))).unwrap();
+            let hi = *group.iter().max_by(|&&x, &&y| proj(&raw[x]).total_cmp(&proj(&raw[y]))).unwrap();
+            let mut p0 = raw[lo];
+            p0.n = n;
+            let mut m = Manifold { a: c0.a, b: c0.b, n, pts: [p0, p0], count: 1 };
+            if hi != lo && (proj(&raw[hi]) - proj(&raw[lo])).abs() > 1e-4 {
+                let mut p1 = raw[hi];
+                p1.n = n;
+                m.pts[1] = p1;
+                m.count = 2;
+            }
+            // Głębokość punktów rozmaitości: największa w grupie (najgorsze
+            // wnikanie decyduje o wypychaniu).
+            let max_depth = group.iter().map(|&k| raw[k].depth_m).fold(0.0f32, f32::max);
+            for p in m.pts.iter_mut().take(m.count) {
+                p.depth_m = p.depth_m.max(max_depth * 0.5);
+            }
+            out.push(m);
+        }
+    }
+
+    fn generate_contacts(&self, bodies: &[RotatingBody], out: &mut Vec<Contact>) {
+        out.clear();
+        let cs = heat::CELL_SIZE_M;
+        for (ia, a) in bodies.iter().enumerate() {
+            if a.fixed {
+                continue;
+            }
+            for &(lx, ly, _, _) in &a.surface_points {
+                let (px, py) = a.local_to_world_cells(lx, ly, cs);
+                let ra = ((px - a.pos_x) * cs, (py - a.pos_y) * cs);
+                if let Some((n, depth)) = self.terrain_contact(px, py) {
+                    out.push(Contact {
+                        a: ia, b: None, ra, rb: (0.0, 0.0), n, depth_m: depth,
+                        normal_mass: 0.0, tangent_mass: 0.0, velocity_target: 0.0, lambda_n: 0.0, lambda_t: 0.0,
+                    });
+                }
+                for (ib, b) in bodies.iter().enumerate() {
+                    if ib == ia {
+                        continue;
+                    }
+                    let (dx, dy) = (b.pos_x - a.pos_x, b.pos_y - a.pos_y);
+                    let r = a.bounding_radius_cells + b.bounding_radius_cells;
+                    if dx * dx + dy * dy > r * r {
+                        continue;
+                    }
+                    if let Some((n, depth)) = Self::body_contact(b, px, py) {
+                        let rb = ((px - b.pos_x) * cs, (py - b.pos_y) * cs);
+                        out.push(Contact {
+                            a: ia, b: Some(ib), ra, rb, n, depth_m: depth,
+                            normal_mass: 0.0, tangent_mass: 0.0, velocity_target: 0.0, lambda_n: 0.0, lambda_t: 0.0,
+                        });
+                    }
                 }
             }
         }
-        false
     }
 
-    /// Narrow-phase: pozycje świata (integer) WSZYSTKICH penetrujących
-    /// komórek brzegowych bryły na kotwicy (ax,ay) i orientacji `bucket`.
-    /// Pusty wynik = brak kolizji.
-    pub(super) fn rotating_body_collisions(
-        &self,
-        body: &RotatingBody,
-        ax: isize,
-        ay: isize,
-        bucket: usize,
-        occupancy: &std::collections::HashMap<(isize, isize), usize>,
-        own_idx: usize,
-    ) -> Vec<(isize, isize)> {
-        let mut hits = Vec::new();
-        for &bi in &body.boundary {
-            let (ox, oy) = body.orientations[bucket][bi];
-            let wx = ax + ox as isize;
-            let wy = ay + oy as isize;
-            let m = self.material_i(wx, wy); // Wall poza siatką
-            let blocked_by_terrain = m != Material::Empty
-                && !crate::materials::is_liquid(m);
-            // Zgłoszony brak: kolizja bryła-bryła — komórka zajęta przez
-            // INNĄ RotatingBody (nie tę, którą właśnie przesuwamy) blokuje
-            // tak samo jak teren. Reużywa dokładnie tego samego, już
-            // sprawdzonego mechanizmu step-po-kroku, zamiast osobnego
-            // przejścia korygującego (patrz komentarz przy
-            // `rotating_body_occupancy`).
-            let blocked_by_body = occupancy.get(&(wx, wy)).is_some_and(|&owner| owner != own_idx);
-            if blocked_by_terrain || blocked_by_body {
-                hits.push((wx, wy));
-            }
-        }
-        hits
-    }
-
-    /// Faza 2 (TODO): integruje grawitację + swobodny ruch/rotację
-    /// wszystkich aktywnych `RotatingBody`, z kolizją i odbiciem od terenu.
-    ///
-    /// ZAKRES TEGO PRZEJŚCIA (patrz też `simulation::rotating_body`):
-    /// kolizja TYLKO z `grid.material` (teren + `FallingBody`, bo te siedzą
-    /// w grid.material) — kolizja RotatingBody-z-RotatingBody NIE jest tu
-    /// zaimplementowana (dwie obracające się bryły mogą się teraz
-    /// bezkarnie przenikać). Budzenie śpiącej bryły przez zewnętrzne
-    /// zaburzenie też nie — uśpienie jest jednokierunkowe.
-    /// Migawka: która komórka świata jest zajęta przez KTÓRĄ `RotatingBody`
-    /// (indeks). Przeliczana na nowo przed przetwarzaniem KAŻDEGO ciała w
-    /// `step_rotating_bodies`, żeby późniejsze ciała w tym samym ticku
-    /// widziały już zaktualizowane pozycje wcześniejszych — zgłoszony brak
-    /// (kolizja bryła-bryła) korzysta z tego samego, już sprawdzonego
-    /// mechanizmu step-po-kroku co kolizja z terenem, zamiast osobnego,
-    /// wyłącznie-prędkościowego przejścia korygującego (które okazało się
-    /// dawać drganie zamiast stabilnego opierania się jednej bryły na
-    /// drugiej — złapane testem `two_rotating_bodies_collide_...`).
-    pub(super) fn rotating_body_occupancy(&self, bodies: &[RotatingBody]) -> std::collections::HashMap<(isize, isize), usize> {
-        let mut map = std::collections::HashMap::new();
-        for (idx, body) in bodies.iter().enumerate() {
-            let ax = body.pos_x.round() as isize;
-            let ay = body.pos_y.round() as isize;
-            let bucket = Self::rotating_angle_bucket(body.angle);
-            for &(ox, oy) in &body.orientations[bucket] {
-                map.insert((ax + ox as isize, ay + oy as isize), idx);
-            }
-        }
-        map
-    }
-
+    /// Krok fizyki brył: BODY_SUBSTEPS podkroków, w każdym siły zewnętrzne
+    /// (grawitacja, gaz/ciecz), kontakty i więzy (sekwencyjne impulsy),
+    /// integracja pozycji. Na koniec rasteryzacja do siatki.
     pub fn step_rotating_bodies(&mut self, dt: f32) {
-        self.rotating_body_mask.iter_mut().for_each(|b| *b = false);
         if self.rotating_bodies.is_empty() {
             return;
         }
-
+        self.compute_body_fluid_forces();
         let mut bodies = std::mem::take(&mut self.rotating_bodies);
-        let cell_size = heat::CELL_SIZE_M;
+        let mut joints = std::mem::take(&mut self.joints);
+        let cs = heat::CELL_SIZE_M;
+        let h = dt / BODY_SUBSTEPS as f32;
+        let g = self.gravity_m_s2;
 
-        for idx in 0..bodies.len() {
-            let jointed = self.pivot_joints.iter().any(|j| j.body == idx)
-                || self.slider_joints.iter().any(|j| j.body == idx);
-            let sleeping = bodies[idx].sleeping;
-            if !sleeping && !jointed {
-                // Migawka INNYCH ciał na start przetwarzania tego — własne
-                // stare komórki tego ciała mogą tu być, ale są ignorowane
-                // niżej przez porównanie właściciela z `idx`.
-                let occupancy = self.rotating_body_occupancy(&bodies);
-
-                let body = &mut bodies[idx];
-                body.vel_y += self.gravity_m_s2 * dt;
-
-                body.vel_x *= LINEAR_DAMPING;
-                body.vel_y *= LINEAR_DAMPING;
-                body.angular_vel *= ANGULAR_DAMPING;
-
-                let speed_sq = body.vel_x * body.vel_x + body.vel_y * body.vel_y;
-                let max_speed_sq = ROTATING_TERMINAL_VELOCITY_M_S * ROTATING_TERMINAL_VELOCITY_M_S;
-                if speed_sq > max_speed_sq {
-                    let s = ROTATING_TERMINAL_VELOCITY_M_S / speed_sq.sqrt();
-                    body.vel_x *= s;
-                    body.vel_y *= s;
+        // Budzenie: więz z budzącą się bryłą, istotna zmiana siły od płynu.
+        for j in &joints {
+            let awake = |i: Option<usize>| i.is_some_and(|i| !bodies[i].sleeping);
+            if awake(j.body_a) || awake(Some(j.body_b)) {
+                if let Some(a) = j.body_a {
+                    bodies[a].sleeping = false;
                 }
-                body.angular_vel = body
-                    .angular_vel
-                    .clamp(-MAX_ANGULAR_VELOCITY_RAD_S, MAX_ANGULAR_VELOCITY_RAD_S);
-
-                let proposed_x = body.pos_x + body.vel_x * dt / cell_size;
-                let proposed_y = body.pos_y + body.vel_y * dt / cell_size;
-                let proposed_angle = body.angle + body.angular_vel * dt;
-                let ax = proposed_x.round() as isize;
-                let ay = proposed_y.round() as isize;
-                let bucket = Self::rotating_angle_bucket(proposed_angle);
-
-                let r = body.bounding_radius_cells.ceil() as isize;
-                let maybe_colliding = self.aabb_has_solid_or_oob(ax - r, ay - r, ax + r, ay + r)
-                    || (ax - r..=ax + r).any(|x| {
-                        (ay - r..=ay + r).any(|y| {
-                            occupancy.get(&(x, y)).is_some_and(|&owner| owner != idx)
-                        })
-                    });
-
-                let hits = if maybe_colliding {
-                    self.rotating_body_collisions(&bodies[idx], ax, ay, bucket, &occupancy, idx)
-                } else {
-                    Vec::new()
-                };
-
-                let body = &mut bodies[idx];
-                if hits.is_empty() {
-                    body.pos_x = proposed_x;
-                    body.pos_y = proposed_y;
-                    body.angle = proposed_angle;
-                } else {
-                    // Punkt kontaktu = centroid penetrujących komórek brzegu (TODO).
-                    let (mut cx, mut cy) = (0.0f32, 0.0f32);
-                    for &(hx, hy) in &hits {
-                        cx += hx as f32;
-                        cy += hy as f32;
-                    }
-                    let n_hits = hits.len() as f32;
-                    cx /= n_hits;
-                    cy /= n_hits;
-                    let rx = (cx - ax as f32) * cell_size;
-                    let ry = (cy - ay as f32) * cell_size;
-
-                    // Normalna uśredniona z lokalnego terenu: dla każdej
-                    // trafionej komórki sumujemy wektory KU jej otwartym
-                    // (Empty/ciecz) sąsiadom — przybliżenie gradientu terenu
-                    // bez pełnego SDF (TODO: "normalna = uśredniona z
-                    // lokalnego terenu").
-                    let mut nx = 0.0f32;
-                    let mut ny = 0.0f32;
-                    for &(hx, hy) in &hits {
-                        for (ddx, ddy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
-                            let nxy = (hx + ddx, hy + ddy);
-                            let m = self.material_i(nxy.0, nxy.1);
-                            let open_terrain = m == Material::Empty
-                                || crate::materials::is_liquid(m);
-                            // Sąsiad zajęty przez inną bryłę też nie liczy
-                            // się jako "otwarty" — inaczej normalna
-                            // kolizji bryła-bryła byłaby licz z pustej
-                            // (materiałowo) przestrzeni, w której faktycznie
-                            // jest druga bryła.
-                            let blocked_by_other_body = occupancy.get(&nxy).is_some_and(|&owner| owner != idx);
-                            if open_terrain && !blocked_by_other_body {
-                                let len = ((ddx * ddx + ddy * ddy) as f32).sqrt();
-                                nx += ddx as f32 / len;
-                                ny += ddy as f32 / len;
-                            }
-                        }
-                    }
-                    let nlen = (nx * nx + ny * ny).sqrt();
-                    let (nx, ny) = if nlen > 1e-6 {
-                        (nx / nlen, ny / nlen)
-                    } else {
-                        // Bryła całkowicie zagrzebana (brak jakiegokolwiek
-                        // otwartego sąsiada) — fallback: odbij wzdłuż
-                        // kierunku ruchu zamiast dzielić przez zero.
-                        let vlen = (body.vel_x * body.vel_x + body.vel_y * body.vel_y).sqrt();
-                        if vlen > 1e-6 {
-                            (-body.vel_x / vlen, -body.vel_y / vlen)
-                        } else {
-                            (0.0, -1.0)
-                        }
-                    };
-
-                    // Standardowy 2D impuls liniowy+kątowy w jednym punkcie
-                    // kontaktu (TODO: "bez pełnego manifoldu kontaktów jak
-                    // w Box2D — świadome uproszczenie").
-                    let vpx = body.vel_x - body.angular_vel * ry;
-                    let vpy = body.vel_y + body.angular_vel * rx;
-                    let vrel_n = vpx * nx + vpy * ny;
-                    if vrel_n < 0.0 {
-                        let r_cross_n = rx * ny - ry * nx;
-                        // Prawdziwy przypadek zdegenerowany (bryła bez
-                        // realnego rozkładu masy wokół środka, I≈0) —
-                        // pomijamy wkład kątowy do efektywnej masy zamiast
-                        // dzielić przez (blisko) zero. Fizycznie: taka
-                        // "bryła" nie ma sensownej orientacji do zachowania.
-                        let angular_term = if body.moment_of_inertia > 1e-12 {
-                            (r_cross_n * r_cross_n) / body.moment_of_inertia
-                        } else {
-                            0.0
-                        };
-                        let denom = 1.0 / body.mass_kg + angular_term;
-                        let j = -(1.0 + RESTITUTION) * vrel_n / denom;
-                        body.vel_x += (j / body.mass_kg) * nx;
-                        body.vel_y += (j / body.mass_kg) * ny;
-                        if body.moment_of_inertia > 1e-12 {
-                            body.angular_vel += (rx * (j * ny) - ry * (j * nx)) / body.moment_of_inertia;
-                        }
-                    }
-                    // Pozycja/kąt NIE zmieniają się w tym ticku — zostajemy
-                    // na ostatniej bezkolizyjnej; następny tick zintegruje
-                    // już odbitą prędkość ("test-then-response" zamiast
-                    // ciągłej detekcji kolizji/TOI — świadome uproszczenie).
-                }
-
-                let lin_speed = (body.vel_x * body.vel_x + body.vel_y * body.vel_y).sqrt();
-                if lin_speed < SLEEP_LINEAR_SPEED_M_S && body.angular_vel.abs() < SLEEP_ANGULAR_SPEED_RAD_S {
-                    body.sleep_ticks += 1;
-                } else {
-                    body.sleep_ticks = 0;
-                }
-                if body.sleep_ticks >= SLEEP_TICKS {
-                    body.sleeping = true;
-                    body.vel_x = 0.0;
-                    body.vel_y = 0.0;
-                    body.angular_vel = 0.0;
-                }
+                bodies[j.body_b].sleeping = false;
             }
-
-            // Zaznacz aktualnie zajmowane komórki (śpiące bryły też — nadal
-            // fizycznie tam są, tylko przestały się ruszać) — WSZYSTKIE
-            // komórki bryły, nie tylko brzegowe (maska służy do blokowania
-            // innych systemów, potrzebuje pełnego odcisku, nie tylko obrysu).
-            let body = &bodies[idx];
-            let ax = body.pos_x.round() as isize;
-            let ay = body.pos_y.round() as isize;
-            let bucket = Self::rotating_angle_bucket(body.angle);
-            for &(ox, oy) in &body.orientations[bucket] {
-                let wx = ax + ox as isize;
-                let wy = ay + oy as isize;
-                if wx >= 0 && wy >= 0 && (wx as usize) < self.width && (wy as usize) < self.height {
-                    let i = self.idx(wx as usize, wy as usize);
-                    self.rotating_body_mask[i] = true;
-                    self.wake_cell(wx as usize, wy as usize);
+        }
+        for b in bodies.iter_mut() {
+            if b.sleeping {
+                let w = b.mass_kg * g;
+                let excess = ((b.force.0).powi(2) + (b.force.1 + 0.0).powi(2)).sqrt();
+                if excess > 0.2 * w.max(1e-6) && excess > 1e-3 {
+                    b.sleeping = false;
+                    b.sleep_ticks = 0;
                 }
             }
         }
 
-        // Zgłoszony brak: kolizje bryła-bryła. Broad-phase (odległość
-        // środków vs suma promieni opisanych) -> narrow-phase (czy
-        // faktycznie nakładają się komórki) -> symetryczny impuls 2-ciałowy
-        // w jednym punkcie kontaktu (ten sam wzór co kolizja z terenem,
-        // teraz obie strony mają skończoną masę/moment bezwładności zamiast
-        // nieskończonej ściany). Działa na pozycjach JUŻ ustalonych przez
-        // kolizję z terenem powyżej — zmienia tylko prędkości (efekt widoczny
-        // od następnego ticku), nie przesuwa ciał w tym samym ticku w którym
-        // wykryto kolizję (ta sama uproszczona strategia "test-then-response"
-        // co reszta tego modułu, patrz komentarze wyżej).
-        for i in 0..bodies.len() {
-            for j in (i + 1)..bodies.len() {
-                if bodies[i].sleeping && bodies[j].sleeping {
+        let mut contacts: Vec<Contact> = Vec::new();
+        let mut manifolds: Vec<Manifold> = Vec::new();
+        for _ in 0..BODY_SUBSTEPS {
+            // Siły zewnętrzne.
+            for b in bodies.iter_mut() {
+                if b.fixed || b.sleeping {
                     continue;
                 }
-                let dx = bodies[j].pos_x - bodies[i].pos_x;
-                let dy = bodies[j].pos_y - bodies[i].pos_y;
-                let dist_sq = dx * dx + dy * dy;
-                let r_sum = bodies[i].bounding_radius_cells + bodies[j].bounding_radius_cells;
-                if dist_sq > r_sum * r_sum {
-                    continue; // broad-phase: na pewno za daleko
-                }
-
-                let ax_i = bodies[i].pos_x.round() as isize;
-                let ay_i = bodies[i].pos_y.round() as isize;
-                let bucket_i = Self::rotating_angle_bucket(bodies[i].angle);
-                let cells_i: std::collections::HashSet<(isize, isize)> = bodies[i].orientations[bucket_i]
-                    .iter()
-                    .map(|&(ox, oy)| (ax_i + ox as isize, ay_i + oy as isize))
-                    .collect();
-
-                let ax_j = bodies[j].pos_x.round() as isize;
-                let ay_j = bodies[j].pos_y.round() as isize;
-                let bucket_j = Self::rotating_angle_bucket(bodies[j].angle);
-                let mut hits: Vec<(isize, isize)> = Vec::new();
-                for &bi in &bodies[j].boundary {
-                    let (ox, oy) = bodies[j].orientations[bucket_j][bi];
-                    let p = (ax_j + ox as isize, ay_j + oy as isize);
-                    if cells_i.contains(&p) {
-                        hits.push(p);
+                let im = b.inv_mass();
+                b.vel_x += h * b.force.0 * im;
+                b.vel_y += h * (g + b.force.1 * im);
+                b.angular_vel += h * b.torque * b.inv_inertia();
+                // Opór płynu, niejawnie (stabilny także dla lekkich brył).
+                let speed = (b.vel_x * b.vel_x + b.vel_y * b.vel_y).sqrt();
+                let damp = 1.0 / (1.0 + b.drag_k * speed * h * im);
+                b.vel_x *= damp;
+                b.vel_y *= damp;
+                let ii = b.inv_inertia();
+                b.angular_vel /= 1.0 + b.drag_k_ang * b.angular_vel.abs() * h * ii;
+            }
+            // Kontakty → rozmaitości.
+            self.generate_contacts(&bodies, &mut contacts);
+            Self::build_manifolds(&contacts, &mut manifolds);
+            for c in manifolds.iter_mut().flat_map(|m| m.pts[..m.count].iter_mut()) {
+                let a = &bodies[c.a];
+                let (ima, iia) = (a.inv_mass(), a.inv_inertia());
+                let (imb, iib) = match c.b {
+                    Some(b) => (bodies[b].inv_mass(), bodies[b].inv_inertia()),
+                    None => (0.0, 0.0),
+                };
+                let rn_a = cross(c.ra.0, c.ra.1, c.n.0, c.n.1);
+                let rn_b = cross(c.rb.0, c.rb.1, c.n.0, c.n.1);
+                let kn = ima + imb + iia * rn_a * rn_a + iib * rn_b * rn_b;
+                c.normal_mass = if kn > 0.0 { 1.0 / kn } else { 0.0 };
+                let t = (-c.n.1, c.n.0);
+                let rt_a = cross(c.ra.0, c.ra.1, t.0, t.1);
+                let rt_b = cross(c.rb.0, c.rb.1, t.0, t.1);
+                let kt = ima + imb + iia * rt_a * rt_a + iib * rt_b * rt_b;
+                c.tangent_mass = if kt > 0.0 { 1.0 / kt } else { 0.0 };
+                // Docelowa prędkość rozdzielania: odbicie (restytucja) albo
+                // wypychanie z wnikania (Baumgarte), co większe.
+                let va = a.point_velocity(c.ra.0, c.ra.1);
+                let vb = c.b.map(|b| bodies[b].point_velocity(c.rb.0, c.rb.1)).unwrap_or((0.0, 0.0));
+                let vn = (va.0 - vb.0) * c.n.0 + (va.1 - vb.1) * c.n.1;
+                let bounce = if vn < -RESTITUTION_THRESHOLD_M_S { -RESTITUTION * vn } else { 0.0 };
+                let push = BAUMGARTE / h * (c.depth_m - PENETRATION_SLOP_M).max(0.0);
+                c.velocity_target = bounce.max(push);
+                // Kontakt z budzącą się bryłą budzi śpiącą.
+                if let Some(b) = c.b {
+                    if bodies[c.a].sleeping != bodies[b].sleeping && vn.abs() > 0.05 {
+                        bodies[c.a].sleeping = false;
+                        bodies[b].sleeping = false;
                     }
                 }
-                if hits.is_empty() {
+            }
+            Self::prepare_joints(&mut joints, &mut bodies);
+            for _ in 0..SOLVER_ITERATIONS {
+                Self::solve_joints_velocity(&mut joints, &mut bodies, h);
+                Self::solve_manifolds(&mut manifolds, &mut bodies);
+            }
+            // Integracja pozycji.
+            for b in bodies.iter_mut() {
+                if b.fixed || b.sleeping {
                     continue;
                 }
+                b.pos_x += b.vel_x * h / cs;
+                b.pos_y += b.vel_y * h / cs;
+                b.angle += b.angular_vel * h;
+            }
+        }
 
-                let cell_size = heat::CELL_SIZE_M;
-                let (mut cx, mut cy) = (0.0f32, 0.0f32);
-                for &(hx, hy) in &hits {
-                    cx += hx as f32;
-                    cy += hy as f32;
-                }
-                let n_hits = hits.len() as f32;
-                cx /= n_hits;
-                cy /= n_hits;
-
-                // Normalna: od środka i do środka j — solidny wybór dla
-                // brył zbliżonych do bryłowych; mniej precyzyjny dla bardzo
-                // podłużnych kształtów, ale bez patologicznych przypadków
-                // (zawsze dobrze zdefiniowana, o ile środki się nie pokrywają).
-                let nlen = dist_sq.sqrt();
-                let (nx, ny) = if nlen > 1e-6 { (dx / nlen, dy / nlen) } else { (0.0, -1.0) };
-
-                let ri_x = (cx - bodies[i].pos_x) * cell_size;
-                let ri_y = (cy - bodies[i].pos_y) * cell_size;
-                let rj_x = (cx - bodies[j].pos_x) * cell_size;
-                let rj_y = (cy - bodies[j].pos_y) * cell_size;
-
-                let vi_x = bodies[i].vel_x - bodies[i].angular_vel * ri_y;
-                let vi_y = bodies[i].vel_y + bodies[i].angular_vel * ri_x;
-                let vj_x = bodies[j].vel_x - bodies[j].angular_vel * rj_y;
-                let vj_y = bodies[j].vel_y + bodies[j].angular_vel * rj_x;
-                let vrel_n = (vj_x - vi_x) * nx + (vj_y - vi_y) * ny;
-                if vrel_n >= 0.0 {
-                    continue; // już się oddalają
-                }
-
-                let ri_cross_n = ri_x * ny - ri_y * nx;
-                let rj_cross_n = rj_x * ny - rj_y * nx;
-                // Ta sama ochrona przed dzieleniem przez (blisko) zero co w
-                // kolizji z terenem (patrz komentarz tam) — bryła
-                // jednokomórkowa ma moment_of_inertia DOKŁADNIE 0, co bez
-                // tego dawało 0/0 = NaN już przy pierwszej kolizji.
-                let angular_i = if bodies[i].moment_of_inertia > 1e-12 {
-                    (ri_cross_n * ri_cross_n) / bodies[i].moment_of_inertia
-                } else {
-                    0.0
-                };
-                let angular_j = if bodies[j].moment_of_inertia > 1e-12 {
-                    (rj_cross_n * rj_cross_n) / bodies[j].moment_of_inertia
-                } else {
-                    0.0
-                };
-                let inv_mass_sum = 1.0 / bodies[i].mass_kg + 1.0 / bodies[j].mass_kg + angular_i + angular_j;
-                let j_imp = -(1.0 + RESTITUTION) * vrel_n / inv_mass_sum;
-
-                bodies[i].vel_x -= (j_imp / bodies[i].mass_kg) * nx;
-                bodies[i].vel_y -= (j_imp / bodies[i].mass_kg) * ny;
-                if bodies[i].moment_of_inertia > 1e-12 {
-                    bodies[i].angular_vel -= (ri_x * (j_imp * ny) - ri_y * (j_imp * nx)) / bodies[i].moment_of_inertia;
-                }
-
-                bodies[j].vel_x += (j_imp / bodies[j].mass_kg) * nx;
-                bodies[j].vel_y += (j_imp / bodies[j].mass_kg) * ny;
-                if bodies[j].moment_of_inertia > 1e-12 {
-                    bodies[j].angular_vel += (rj_x * (j_imp * ny) - rj_y * (j_imp * nx)) / bodies[j].moment_of_inertia;
-                }
-
-                // Korekta POZYCYJNA, nie tylko prędkościowa: sam impuls nie
-                // gwarantuje realnego rozsunięcia w tym samym ticku (zwłaszcza
-                // dla brył 1-komórkowych, gdzie detekcja i tak trafia dopiero
-                // przy pełnym nałożeniu na tę samą komórkę) — bez tego obie
-                // strony mogły zasnąć wciąż nakładając się na siebie. Pchamy
-                // każdą stronę o pół komórki wzdłuż normalnej (razem więcej
-                // niż 1 komórka odstępu — margines na zaokrąglanie do
-                // najbliższej całkowitej pozycji przy renderze/kolizji).
-                bodies[i].pos_x -= 0.6 * nx;
-                bodies[i].pos_y -= 0.6 * ny;
-                bodies[j].pos_x += 0.6 * nx;
-                bodies[j].pos_y += 0.6 * ny;
-
-                bodies[i].sleeping = false;
-                bodies[i].sleep_ticks = 0;
-                bodies[j].sleeping = false;
-                bodies[j].sleep_ticks = 0;
+        // Usypianie swobodnych brył (bez więzów).
+        for (idx, b) in bodies.iter_mut().enumerate() {
+            if b.fixed {
+                continue;
+            }
+            let jointed = joints.iter().any(|j| j.body_b == idx || j.body_a == Some(idx));
+            let lin = (b.vel_x * b.vel_x + b.vel_y * b.vel_y).sqrt();
+            if !jointed && lin < SLEEP_LINEAR_SPEED_M_S && b.angular_vel.abs() < SLEEP_ANGULAR_SPEED_RAD_S {
+                b.sleep_ticks += 1;
+            } else {
+                b.sleep_ticks = 0;
+                b.sleeping = false;
+            }
+            if b.sleep_ticks >= SLEEP_TICKS {
+                b.sleeping = true;
+                b.vel_x = 0.0;
+                b.vel_y = 0.0;
+                b.angular_vel = 0.0;
             }
         }
 
         self.rotating_bodies = bodies;
+        self.joints = joints;
+        self.rasterize_bodies();
     }
 
-    // ── Faza 3 (TODO): jointy ────────────────────────────────────────────
+    fn normal_velocity(bodies: &[RotatingBody], c: &Contact) -> f32 {
+        let va = bodies[c.a].point_velocity(c.ra.0, c.ra.1);
+        let vb = c.b.map(|b| bodies[b].point_velocity(c.rb.0, c.rb.1)).unwrap_or((0.0, 0.0));
+        (va.0 - vb.0) * c.n.0 + (va.1 - vb.1) * c.n.1
+    }
+
+    fn solve_manifolds(manifolds: &mut [Manifold], bodies: &mut [RotatingBody]) {
+        for m in manifolds.iter_mut() {
+            // Tarcie (per punkt, |λt| ≤ μ·λn).
+            for k in 0..m.count {
+                let c = m.pts[k];
+                let va = bodies[c.a].point_velocity(c.ra.0, c.ra.1);
+                let vb = c.b.map(|b| bodies[b].point_velocity(c.rb.0, c.rb.1)).unwrap_or((0.0, 0.0));
+                let t = (-c.n.1, c.n.0);
+                let vt = (va.0 - vb.0) * t.0 + (va.1 - vb.1) * t.1;
+                let max_f = CONTACT_FRICTION * c.lambda_n;
+                let old = c.lambda_t;
+                let new = (old - c.tangent_mass * vt).clamp(-max_f, max_f);
+                m.pts[k].lambda_t = new;
+                let d = new - old;
+                Self::apply_contact_impulse(bodies, &c, t.0 * d, t.1 * d);
+            }
+            // Normalne.
+            if m.count == 1 {
+                let c = m.pts[0];
+                let vn = Self::normal_velocity(bodies, &c);
+                let old = c.lambda_n;
+                let new = (old + c.normal_mass * (c.velocity_target - vn)).max(0.0);
+                m.pts[0].lambda_n = new;
+                let d = new - old;
+                Self::apply_contact_impulse(bodies, &c, c.n.0 * d, c.n.1 * d);
+                continue;
+            }
+            // Blok 2×2 (Box2D): K·x + b ≥ 0, x ≥ 0, komplementarność.
+            let (c1, c2) = (m.pts[0], m.pts[1]);
+            let (ima, iia) = (bodies[m.a].inv_mass(), bodies[m.a].inv_inertia());
+            let (imb, iib) = m.b.map(|b| (bodies[b].inv_mass(), bodies[b].inv_inertia())).unwrap_or((0.0, 0.0));
+            let rn1a = cross(c1.ra.0, c1.ra.1, m.n.0, m.n.1);
+            let rn2a = cross(c2.ra.0, c2.ra.1, m.n.0, m.n.1);
+            let rn1b = cross(c1.rb.0, c1.rb.1, m.n.0, m.n.1);
+            let rn2b = cross(c2.rb.0, c2.rb.1, m.n.0, m.n.1);
+            let k11 = ima + imb + iia * rn1a * rn1a + iib * rn1b * rn1b;
+            let k22 = ima + imb + iia * rn2a * rn2a + iib * rn2b * rn2b;
+            let k12 = ima + imb + iia * rn1a * rn2a + iib * rn1b * rn2b;
+            let det = k11 * k22 - k12 * k12;
+            if k11 * k11 >= 1000.0 * det {
+                // Źle uwarunkowane (punkty prawie się pokrywają) — po kolei.
+                for k in 0..2 {
+                    let c = m.pts[k];
+                    let vn = Self::normal_velocity(bodies, &c);
+                    let old = c.lambda_n;
+                    let new = (old + c.normal_mass * (c.velocity_target - vn)).max(0.0);
+                    m.pts[k].lambda_n = new;
+                    let d = new - old;
+                    Self::apply_contact_impulse(bodies, &c, c.n.0 * d, c.n.1 * d);
+                }
+                continue;
+            }
+            let a1 = c1.lambda_n;
+            let a2 = c2.lambda_n;
+            let vn1 = Self::normal_velocity(bodies, &c1) - c1.velocity_target;
+            let vn2 = Self::normal_velocity(bodies, &c2) - c2.velocity_target;
+            let b1 = vn1 - (k11 * a1 + k12 * a2);
+            let b2 = vn2 - (k12 * a1 + k22 * a2);
+            let solve = |x1: f32, x2: f32| (x1, x2);
+            let (x1, x2) = {
+                let x1 = -(k22 * b1 - k12 * b2) / det;
+                let x2 = -(-k12 * b1 + k11 * b2) / det;
+                if x1 >= 0.0 && x2 >= 0.0 {
+                    solve(x1, x2)
+                } else {
+                    let x1 = -b1 / k11;
+                    if x1 >= 0.0 && k12 * x1 + b2 >= 0.0 {
+                        solve(x1, 0.0)
+                    } else {
+                        let x2 = -b2 / k22;
+                        if x2 >= 0.0 && k12 * x2 + b1 >= 0.0 {
+                            solve(0.0, x2)
+                        } else {
+                            solve(0.0, 0.0)
+                        }
+                    }
+                }
+            };
+            let (d1, d2) = (x1 - a1, x2 - a2);
+            m.pts[0].lambda_n = x1;
+            m.pts[1].lambda_n = x2;
+            Self::apply_contact_impulse(bodies, &c1, m.n.0 * d1, m.n.1 * d1);
+            Self::apply_contact_impulse(bodies, &c2, m.n.0 * d2, m.n.1 * d2);
+        }
+    }
+
+    fn apply_contact_impulse(bodies: &mut [RotatingBody], c: &Contact, px: f32, py: f32) {
+        {
+            let a = &mut bodies[c.a];
+            let (im, ii) = (a.inv_mass(), a.inv_inertia());
+            a.vel_x += im * px;
+            a.vel_y += im * py;
+            a.angular_vel += ii * cross(c.ra.0, c.ra.1, px, py);
+        }
+        if let Some(b) = c.b {
+            let b = &mut bodies[b];
+            let (im, ii) = (b.inv_mass(), b.inv_inertia());
+            b.vel_x -= im * px;
+            b.vel_y -= im * py;
+            b.angular_vel -= ii * cross(c.rb.0, c.rb.1, px, py);
+        }
+    }
+
+    /// Rasteryzacja brył do siatki: ułamek zajęcia każdej komórki
+    /// (nadpróbkowanie RASTER_SAMPLES²), właściciel i maska (≥ 50%), a
+    /// potem reakcja gazu na zmianę objętości otwartej (sprężanie tłokiem).
+    pub(super) fn rasterize_bodies(&mut self) {
+        self.rasterize_bodies_impl(false);
+    }
+
+    /// `displace`: bryła pojawiła się skokowo (utworzenie) — gaz z zajętej
+    /// objętości jest wypierany do sąsiadów, a nie sprężany.
+    fn rasterize_bodies_impl(&mut self, displace: bool) {
+        let cs = heat::CELL_SIZE_M;
+        // Poprzedni odcisk (do policzenia zmiany φ).
+        let mut prev: Vec<(usize, f32)> = Vec::with_capacity(self.body_cells_touched.len());
+        for &i in &self.body_cells_touched {
+            prev.push((i, self.body_fraction[i]));
+            self.body_fraction[i] = 0.0;
+            self.body_owner[i] = -1;
+            self.rotating_body_mask[i] = false;
+        }
+        let mut touched = std::mem::take(&mut self.body_cells_touched);
+        touched.clear();
+        let n = RASTER_SAMPLES as f32;
+        for (bi, body) in self.rotating_bodies.iter().enumerate() {
+            let r = body.bounding_radius_cells.ceil() as isize + 1;
+            let (cx, cy) = (body.pos_x.round() as isize, body.pos_y.round() as isize);
+            for wy in (cy - r).max(0)..=(cy + r).min(self.height as isize - 1) {
+                for wx in (cx - r).max(0)..=(cx + r).min(self.width as isize - 1) {
+                    let mut count = 0u32;
+                    for sy in 0..RASTER_SAMPLES {
+                        for sx in 0..RASTER_SAMPLES {
+                            let px = wx as f32 - 0.5 + (sx as f32 + 0.5) / n;
+                            let py = wy as f32 - 0.5 + (sy as f32 + 0.5) / n;
+                            let (lx, ly) = body.world_cells_to_local(px, py, cs);
+                            if body.cell_at_local(lx, ly, cs).is_some() {
+                                count += 1;
+                            }
+                        }
+                    }
+                    if count == 0 {
+                        continue;
+                    }
+                    let i = wy as usize * self.width + wx as usize;
+                    let f = count as f32 / (n * n);
+                    if self.body_owner[i] < 0 {
+                        touched.push(i);
+                    }
+                    if self.body_owner[i] < 0 || f > self.body_fraction[i] {
+                        self.body_owner[i] = bi as i16;
+                    }
+                    self.body_fraction[i] = (self.body_fraction[i] + f).min(1.0);
+                }
+            }
+        }
+        for &i in &touched {
+            self.rotating_body_mask[i] = self.body_fraction[i] >= 0.5;
+        }
+        // Reakcja gazu i cieczy na zmianę zajęcia.
+        let mut changed: Vec<(usize, f32, f32)> = Vec::new();
+        for &(i, f_old) in &prev {
+            let f_new = self.body_fraction[i];
+            if (f_new - f_old).abs() > 1e-6 {
+                changed.push((i, f_old, f_new));
+            }
+        }
+        for &i in &touched {
+            if !prev.iter().any(|&(j, _)| j == i) && self.body_fraction[i] > 0.0 {
+                changed.push((i, 0.0, self.body_fraction[i]));
+            }
+        }
+        self.body_cells_touched = touched;
+        for (i, f_old, f_new) in changed {
+            self.on_body_fraction_changed(i, f_old, f_new, displace);
+            self.wake_cell(i % self.width, i / self.width);
+        }
+    }
+
+    /// Gaz w komórce, której objętość otwarta zmieniła się z (1−f_old)·V na
+    /// (1−f_new)·V.
+    fn on_body_fraction_changed(&mut self, i: usize, f_old: f32, f_new: f32, displace: bool) {
+        let m = self.material[i];
+        if is_liquid(m) && f_new >= 0.5 {
+            self.displace_liquid_from(i);
+            return;
+        }
+        if !properties(m).is_gas {
+            return;
+        }
+        let phi_old = (1.0 - f_old).clamp(0.0, 1.0);
+        let phi_new = (1.0 - f_new).clamp(0.0, 1.0);
+        let open_old = phi_old >= fluid::PHI_MIN;
+        let open_new = phi_new >= fluid::PHI_MIN;
+        if open_old && open_new && displace && phi_new < phi_old {
+            // Utworzenie bryły: część gazu (proporcjonalna do zajętej
+            // objętości) przechodzi do otwartych sąsiadów.
+            let frac = (phi_old - phi_new) / phi_old;
+            let nbs = self.open_gas_neighbors(i);
+            if !nbs.is_empty() {
+                let per = frac / nbs.len() as f32;
+                for n in nbs {
+                    // Ułamek liczony od stanu bieżącego, który maleje.
+                    let rem = species::total_density(&self.gas[i]) as f32;
+                    if rem <= 0.0 {
+                        break;
+                    }
+                    self.move_gas(i, n, per.min(1.0));
+                }
+            }
+        } else if open_old && open_new {
+            // Praca sprężania/rozprężania: dE = −p·dV (energia na pełną
+            // objętość komórki: −p·Δφ).
+            let t = self.temperature[i] as f64;
+            let p = species::pressure(&self.gas[i], t) / phi_old as f64;
+            let e = species::internal_energy(&self.gas[i], t) - p * (phi_new - phi_old) as f64;
+            let tn = species::temperature_from_energy(&self.gas[i], e);
+            if tn > 0.0 {
+                self.temperature[i] = tn as f32;
+            }
+        } else if open_old && !open_new {
+            // Komórka się zamyka: gaz dostaje pracę sprężania pozostałej
+            // objętości (p·φ_old·V) i jest wypychany do otwartych sąsiadów.
+            let t = self.temperature[i] as f64;
+            let p = species::pressure(&self.gas[i], t) / phi_old as f64;
+            let e = species::internal_energy(&self.gas[i], t) + p * phi_old as f64;
+            let tn = species::temperature_from_energy(&self.gas[i], e);
+            if tn > 0.0 {
+                self.temperature[i] = tn as f32;
+            }
+            let nbs = self.open_gas_neighbors(i);
+            let k = nbs.len();
+            for (c, n) in nbs.into_iter().enumerate() {
+                self.move_gas(i, n, 1.0 / (k - c) as f32);
+            }
+        } else if !open_old && open_new {
+            // Komórka się otwiera: wypełnia ją gaz od sąsiadów.
+            let nbs = self.open_gas_neighbors(i);
+            if !nbs.is_empty() {
+                let share = 1.0 / (nbs.len() as f32 + 1.0);
+                let had_gas = species::total_density(&self.gas[i]) > 0.0;
+                if !had_gas {
+                    self.temperature[i] = self.temperature[nbs[0]];
+                }
+                let p_before = self.cell_gas_pressure(nbs[0]);
+                for n in nbs {
+                    self.move_gas(n, i, share);
+                }
+                // Gaz rozpręża się w nową objętość φ_new·V — praca −p·dV.
+                let t = self.temperature[i] as f64;
+                let e = species::internal_energy(&self.gas[i], t) - p_before * phi_new as f64;
+                let tn = species::temperature_from_energy(&self.gas[i], e.max(0.0));
+                if tn > 0.0 {
+                    self.temperature[i] = tn as f32;
+                }
+            }
+        }
+        self.pressure[i] = if open_new { self.cell_gas_pressure(i) as f32 } else { 0.0 };
+    }
+
+    fn open_gas_neighbors(&self, i: usize) -> Vec<usize> {
+        let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
+        let mut out = Vec::with_capacity(4);
+        for (nx, ny) in [(x, y - 1), (x - 1, y), (x + 1, y), (x, y + 1)] {
+            if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                continue;
+            }
+            let n = ny as usize * self.width + nx as usize;
+            if self.gas_open(n) {
+                out.push(n);
+            }
+        }
+        out
+    }
+
+    /// Bryła weszła w ciecz: ciecz przesuwa się do najbliższej wolnej
+    /// komórki gazu (najpierw w górę) — objętość zachowana.
+    fn displace_liquid_from(&mut self, i: usize) {
+        let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
+        for r in 1..=4isize {
+            for (dx, dy) in [(0, -r), (-r, 0), (r, 0), (-r, -r), (r, -r), (0, r)] {
+                let (nx, ny) = (x + dx, y + dy);
+                if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                    continue;
+                }
+                let n = ny as usize * self.width + nx as usize;
+                if self.gas_open(n) && !self.rotating_body_mask[n] {
+                    self.swap_all(x, y, nx, ny);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Siły i momenty od gazu i cieczy na każdą bryłę:
+    /// F = Σ p·∇f·V (dyskretne twierdzenie o dywergencji: przy stałym
+    /// ciśnieniu suma daje dokładnie zero; wypór i różnica ciśnień po obu
+    /// stronach tłoka wynikają same).
+    pub(super) fn compute_body_fluid_forces(&mut self) {
+        let cs = heat::CELL_SIZE_M as f64;
+        let v = cs * cs * cs;
+        let g = self.gravity_m_s2 as f64;
+        let (w, h) = (self.width as isize, self.height as isize);
+        let mut forces = vec![((0.0f64, 0.0f64), 0.0f64); self.rotating_bodies.len()];
+        for (bi, body) in self.rotating_bodies.iter().enumerate() {
+            let r = body.bounding_radius_cells.ceil() as isize + 2;
+            let (cx, cy) = (body.pos_x.round() as isize, body.pos_y.round() as isize);
+            let frac = |x: isize, y: isize| -> f64 {
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    return 0.0;
+                }
+                let i = (y * w + x) as usize;
+                if self.body_owner[i] == bi as i16 { self.body_fraction[i] as f64 } else { 0.0 }
+            };
+            let (mut fx, mut fy, mut tq) = (0.0f64, 0.0f64, 0.0f64);
+            for y in (cy - r).max(0)..=(cy + r).min(h - 1) {
+                for x in (cx - r).max(0)..=(cx + r).min(w - 1) {
+                    let gx = (frac(x + 1, y) - frac(x - 1, y)) / (2.0 * cs);
+                    let gy = (frac(x, y + 1) - frac(x, y - 1)) / (2.0 * cs);
+                    if gx == 0.0 && gy == 0.0 {
+                        continue;
+                    }
+                    let p = self.effective_pressure(x, y, g);
+                    // ∮p·n dA = −∫p·∇χ dV (∇χ wskazuje do wnętrza), więc
+                    // siła od płynu F = −∮p·n dA = +∫p·∇χ dV.
+                    let (cfx, cfy) = (p * gx * v, p * gy * v);
+                    fx += cfx;
+                    fy += cfy;
+                    let rx = (x as f64 - body.pos_x as f64) * cs;
+                    let ry = (y as f64 - body.pos_y as f64) * cs;
+                    tq += rx * cfy - ry * cfx;
+                }
+            }
+            forces[bi] = ((fx, fy), tq);
+        }
+        // Opór: punkty powierzchni w płynie (½·ρ·C_d·A każdy, A = ścianka/3).
+        let mut drags = vec![(0.0f32, 0.0f32); self.rotating_bodies.len()];
+        let area = (cs * cs) as f32 / 3.0;
+        for (bi, body) in self.rotating_bodies.iter().enumerate() {
+            let (mut k, mut ka) = (0.0f32, 0.0f32);
+            for &(lx, ly, _, _) in &body.surface_points {
+                let (px, py) = body.local_to_world_cells(lx, ly, cs as f32);
+                let (x, y) = (px.round() as isize, py.round() as isize);
+                if x < 0 || y < 0 || x >= w || y >= h {
+                    continue;
+                }
+                let i = (y * w + x) as usize;
+                let rho = if is_liquid(self.material[i]) {
+                    properties(self.material[i]).density
+                } else if self.gas_open(i) {
+                    (species::total_density(&self.gas[i]) / self.cell_phi(i).max(fluid::PHI_MIN) as f64) as f32
+                } else {
+                    0.0
+                };
+                let c = 0.5 * rho * crate::simulation::rotating_body::DRAG_COEFFICIENT * area;
+                let r = (lx * lx + ly * ly).sqrt();
+                k += c;
+                ka += c * r * r * r;
+            }
+            drags[bi] = (k, ka);
+        }
+        for ((b, ((fx, fy), tq)), (k, ka)) in self.rotating_bodies.iter_mut().zip(forces).zip(drags) {
+            b.force = (fx as f32, fy as f32);
+            b.torque = tq as f32;
+            b.drag_k = k;
+            b.drag_k_ang = ka;
+        }
+    }
+
+    /// Ciśnienie działające na powierzchnię bryły w komórce (x, y): gaz —
+    /// z równania stanu; ciecz — hydrostatycznie od powierzchni; komórka
+    /// zamknięta — średnia otwartych sąsiadów.
+    fn effective_pressure(&self, x: isize, y: isize, g: f64) -> f64 {
+        let w = self.width as isize;
+        let i = (y * w + x) as usize;
+        if self.gas_open(i) {
+            return self.pressure_solved[i] as f64;
+        }
+        let m = self.material[i];
+        if is_liquid(m) {
+            let rho = properties(m).density as f64;
+            let mut depth = 0;
+            let mut yy = y;
+            while yy > 0 && is_liquid(self.material[((yy - 1) * w + x) as usize]) {
+                yy -= 1;
+                depth += 1;
+            }
+            let top = if yy > 0 {
+                let j = ((yy - 1) * w + x) as usize;
+                if self.gas_open(j) { self.pressure_solved[j] as f64 } else { self.ambient_pressure_row(yy - 1) }
+            } else {
+                self.ambient_pressure_row(-1)
+            };
+            return top + rho * g * (depth as f64 + 0.5) * heat::CELL_SIZE_M as f64;
+        }
+        let mut sum = 0.0;
+        let mut n = 0;
+        for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
+            if nx < 0 || ny < 0 || nx >= w || ny >= self.height as isize {
+                continue;
+            }
+            let j = (ny * w + nx) as usize;
+            if self.gas_open(j) {
+                sum += self.pressure_solved[j] as f64;
+                n += 1;
+            }
+        }
+        if n > 0 { sum / n as f64 } else { self.ambient_pressure_row(y) }
+    }
+
+    /// Materiał bryły pokrywającej komórkę (do przewodzenia ciepła).
+    pub(super) fn body_material_at_cell(&self, i: usize) -> Option<Material> {
+        let o = self.body_owner[i];
+        if o < 0 {
+            return None;
+        }
+        let body = &self.rotating_bodies[o as usize];
+        let cs = heat::CELL_SIZE_M;
+        let (lx, ly) = body.world_cells_to_local((i % self.width) as f32, (i / self.width) as f32, cs);
+        body.cell_at_local(lx, ly, cs).map(|k| body.cells[k].material)
+    }
+
+    /// Temperatury komórek brył → komórki siatki, które pokrywają (przed
+    /// przewodzeniem/promieniowaniem).
+    pub(super) fn body_temps_to_grid(&mut self) {
+        let cs = heat::CELL_SIZE_M;
+        let mut acc: std::collections::HashMap<usize, (f32, u32)> = std::collections::HashMap::new();
+        for body in &self.rotating_bodies {
+            for c in &body.cells {
+                let (wx, wy) = body.local_to_world_cells(c.local_x_m, c.local_y_m, cs);
+                let (wx, wy) = (wx.round() as isize, wy.round() as isize);
+                if wx < 0 || wy < 0 || wx as usize >= self.width || wy as usize >= self.height {
+                    continue;
+                }
+                let i = wy as usize * self.width + wx as usize;
+                if self.rotating_body_mask[i] {
+                    let e = acc.entry(i).or_insert((0.0, 0));
+                    e.0 += c.temperature;
+                    e.1 += 1;
+                }
+            }
+        }
+        for (i, (sum, n)) in acc {
+            self.temperature[i] = sum / n as f32;
+        }
+    }
+
+    /// Komórki siatki → temperatury komórek brył (po przewodzeniu).
+    pub(super) fn grid_temps_to_bodies(&mut self) {
+        let cs = heat::CELL_SIZE_M;
+        let (w, h) = (self.width, self.height);
+        for body in self.rotating_bodies.iter_mut() {
+            let (s, c) = body.angle.sin_cos();
+            let (px, py) = (body.pos_x, body.pos_y);
+            for cell in body.cells.iter_mut() {
+                let wx = (px + (cell.local_x_m * c - cell.local_y_m * s) / cs).round() as isize;
+                let wy = (py + (cell.local_x_m * s + cell.local_y_m * c) / cs).round() as isize;
+                if wx < 0 || wy < 0 || wx as usize >= w || wy as usize >= h {
+                    continue;
+                }
+                let i = wy as usize * w + wx as usize;
+                if self.rotating_body_mask[i] {
+                    cell.temperature = self.temperature[i];
+                }
+            }
+        }
+    }
 }

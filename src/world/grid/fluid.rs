@@ -46,6 +46,9 @@ const TURBULENT_SCHMIDT: f32 = 0.7;
 /// Docelowa liczba Couranta dla transportu (2D, nierozdzielony MUSCL).
 const TRANSPORT_CFL: f32 = 0.45;
 const MAX_TRANSPORT_SUBSTEPS: usize = 1024;
+/// Poniżej tego ułamka otwartej objętości komórka (zajęta prawie w całości
+/// przez bryłę) jest dla gazu zamknięta.
+pub(super) const PHI_MIN: f32 = 0.05;
 /// Tolerancja solvera ciśnienia — maks. residuum dywergencji [1/s].
 const PRESSURE_TOLERANCE: f64 = 1e-5;
 const PRESSURE_MAX_ITERATIONS: usize = 600;
@@ -74,6 +77,10 @@ pub(crate) struct PressureScratch {
     pub(super) nu_t: Vec<f32>,
     state: Vec<Q>,
     state_new: Vec<Q>,
+    /// Stan fizyczny (na objętość otwartą) = stan / φ — do strumieni.
+    phys: Vec<Q>,
+    /// Ułamek otwartej objętości φ (1 − zajęcie przez bryły).
+    pub(super) phi: Vec<f32>,
     flux_u: Vec<Q>,
     flux_v: Vec<Q>,
     pub(super) last_iterations: usize,
@@ -100,6 +107,8 @@ impl PressureScratch {
             nu_t: vec![0.0; n],
             state: vec![[0.0; NQ]; n],
             state_new: vec![[0.0; NQ]; n],
+            phys: vec![[0.0; NQ]; n],
+            phi: vec![1.0; n],
             flux_u: Vec::new(),
             flux_v: Vec::new(),
             last_iterations: 0,
@@ -138,10 +147,17 @@ impl Grid {
         y * self.width + x
     }
 
-    /// Czy komórka przepuszcza gaz (gaz i nie zajęta przez bryłę).
+    /// Ułamek objętości komórki niezajęty przez bryły.
+    #[inline]
+    pub(super) fn cell_phi(&self, i: usize) -> f32 {
+        (1.0 - self.body_fraction[i]).clamp(0.0, 1.0)
+    }
+
+    /// Czy komórka przepuszcza gaz (gaz i nie zajęta prawie w całości przez
+    /// bryłę). Gaz w komórce częściowo zajętej ma objętość φ·V.
     #[inline]
     pub(super) fn gas_open(&self, i: usize) -> bool {
-        properties(self.material[i]).is_gas && !self.rotating_body_mask[i]
+        properties(self.material[i]).is_gas && self.cell_phi(i) >= PHI_MIN
     }
 
     /// Hydrostatyczny profil ciśnienia otoczenia, wiersze -1..=height
@@ -194,7 +210,8 @@ impl Grid {
     /// Ciśnienie bezwzględne komórki gazowej z równania stanu.
     #[inline]
     pub(super) fn cell_gas_pressure(&self, i: usize) -> f64 {
-        species::pressure(&self.gas[i], self.temperature[i] as f64)
+        // `gas` to masa na PEŁNĄ objętość komórki; gaz zajmuje φ·V.
+        species::pressure(&self.gas[i], self.temperature[i] as f64) / self.cell_phi(i).max(PHI_MIN) as f64
     }
 
     /// Ciśnienie "nagłowia" nad/obok cieczy — średnia z sąsiednich komórek
@@ -375,19 +392,27 @@ impl Grid {
         let w = self.width;
         let (r0, r1) = (ya * w, yb * w);
         let material = &self.material;
-        let rotating_mask = &self.rotating_body_mask;
+        let body_fraction = &self.body_fraction;
         let pm = &self.process_mask;
+        {
+            let ps = &mut self.pressure_scratch;
+            ps.phi[r0..r1].par_iter_mut().enumerate().for_each(|(k, f)| {
+                *f = (1.0 - body_fraction[r0 + k]).clamp(0.0, 1.0);
+            });
+        }
+        let phi = &self.pressure_scratch.phi;
         self.open_gas_scratch[r0..r1]
             .par_iter_mut()
             .enumerate()
             .for_each(|(k, o)| {
                 let i = r0 + k;
-                *o = pm[i] && properties(material[i]).is_gas && !rotating_mask[i];
+                *o = pm[i] && properties(material[i]).is_gas && phi[i] >= PHI_MIN;
             });
         let open = &self.open_gas_scratch;
         let gas = &self.gas;
         let temperature = &self.temperature;
         let ps = &mut self.pressure_scratch;
+        let phi = &ps.phi;
         ps.p_star[r0..r1]
             .par_iter_mut()
             .zip(ps.rho_tot[r0..r1].par_iter_mut())
@@ -395,8 +420,9 @@ impl Grid {
             .for_each(|(k, (p, rho))| {
                 let i = r0 + k;
                 if open[i] {
-                    *p = species::pressure(&gas[i], temperature[i] as f64);
-                    *rho = species::total_density(&gas[i]) as f32;
+                    let f = phi[i].max(PHI_MIN) as f64;
+                    *p = species::pressure(&gas[i], temperature[i] as f64) / f;
+                    *rho = (species::total_density(&gas[i]) / f) as f32;
                 } else {
                     *p = 0.0;
                     *rho = 0.0;
@@ -432,6 +458,21 @@ impl Grid {
             (Some(a), None) | (None, Some(a)) => a,
             _ => 1.0,
         }
+    }
+
+    /// Apertura ścianki u (x, y): ułamek powierzchni otwarty dla gazu.
+    #[inline]
+    fn u_aperture(phi: &[f32], w: usize, x: usize, y: usize) -> f32 {
+        let l = if x > 0 { phi[y * w + x - 1] } else { 1.0 };
+        let r = if x < w { phi[y * w + x] } else { 1.0 };
+        l.min(r)
+    }
+
+    #[inline]
+    fn v_aperture(phi: &[f32], w: usize, h: usize, x: usize, y: usize) -> f32 {
+        let u = if y > 0 { phi[(y - 1) * w + x] } else { 1.0 };
+        let d = if y < h { phi[y * w + x] } else { 1.0 };
+        u.min(d)
     }
 
     // ── 1. Adwekcja prędkości ────────────────────────────────────────────
@@ -704,16 +745,22 @@ impl Grid {
             return (0.0, 0.0, 0.0, 0.0);
         }
         let p_c = ps.p_star[i];
+        let phi = &ps.phi;
         let gamma = species::gamma(&self.gas[i], self.temperature[i] as f64);
-        let mut diag = 1.0 / (gamma * p_c.max(1.0) * dtd);
+        // Wiersz pomnożony przez φ (objętość gazu w komórce) — macierz
+        // zostaje symetryczna: φ·(p−p*)/(γp*Δt) + Σ aₛ·u*ₛ/Δx + Σ aₛ·kₛ·(p−pₙ) = 0.
+        let mut diag = phi[i] as f64 / (gamma * p_c.max(1.0) * dtd);
         let mut ax = 0.0;
         let mut ay = 0.0;
-        // Dywergencja prędkości tymczasowej (ścianki zamknięte = 0).
-        let div = (self.face_u[self.u_idx(x + 1, y)] - self.face_u[self.u_idx(x, y)]
-            + self.face_v[self.v_idx(x, y + 1)]
-            - self.face_v[self.v_idx(x, y)]) as f64
+        let (al, ar) = (Self::u_aperture(phi, w, x, y), Self::u_aperture(phi, w, x + 1, y));
+        let (au, ad) = (Self::v_aperture(phi, w, h, x, y), Self::v_aperture(phi, w, h, x, y + 1));
+        // Dywergencja (ważona aperturami) prędkości tymczasowej.
+        let div = (ar * self.face_u[self.u_idx(x + 1, y)] - al * self.face_u[self.u_idx(x, y)]
+            + ad * self.face_v[self.v_idx(x, y + 1)]
+            - au * self.face_v[self.v_idx(x, y)]) as f64
             / dx;
         let mut b = -div;
+        let apertures = [al, ar, au, ad];
         let open = &self.open_gas_scratch;
         let faces: [(bool, f32, Side, u8); 4] = [
             (
@@ -745,7 +792,7 @@ impl Grid {
             if !is_open {
                 continue;
             }
-            let k = dtd / (rho_f.max(1e-6) as f64 * dx * dx);
+            let k = apertures[dir as usize] as f64 * dtd / (rho_f.max(1e-6) as f64 * dx * dx);
             diag += k;
             match side {
                 Side::Cell(n) if ps.unknown[n] => {
@@ -1100,7 +1147,21 @@ impl Grid {
         flux_u.resize((w + 1) * h, [0.0; NQ]);
         flux_v.resize(w * (h + 1), [0.0; NQ]);
         for _ in 0..n_sub {
+            // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.
+            {
+                let ps = &mut self.pressure_scratch;
+                let (state_ref, phi_ref) = (&ps.state, &ps.phi);
+                ps.phys[ys * w..ye * w].par_iter_mut().enumerate().for_each(|(k, out)| {
+                    let i = ys * w + k;
+                    let f = phi_ref[i].max(PHI_MIN);
+                    for q in 0..NQ {
+                        out[q] = state_ref[i][q] / f;
+                    }
+                });
+            }
             let state = &self.pressure_scratch.state;
+            let phys = &self.pressure_scratch.phys;
+            let phi = &self.pressure_scratch.phi;
             let open = &self.open_gas_scratch;
             let pm = &self.process_mask;
             let fu = &self.face_u;
@@ -1132,11 +1193,17 @@ impl Grid {
                         }
                         let vel = fu[y * (w + 1) + x];
                         let (xi, yi) = (x as isize, y as isize);
+                        let a = Self::u_aperture(phi, w, x, y);
                         *out = Self::muscl_flux(
-                            state, amb_ref,
+                            phys, amb_ref,
                             cell(xi - 2, yi), cell(xi - 1, yi), cell(xi, yi), cell(xi + 1, yi),
                             vel, vel * ratio, present_ref,
                         );
+                        if a < 1.0 {
+                            for v in out.iter_mut() {
+                                *v *= a;
+                            }
+                        }
                     }
                 });
             flux_v[ys * w..(ye + 1).min(h + 1) * w]
@@ -1151,11 +1218,17 @@ impl Grid {
                         }
                         let vel = fv[y * w + x];
                         let (xi, yi) = (x as isize, y as isize);
+                        let a = Self::v_aperture(phi, w, h, x, y);
                         *out = Self::muscl_flux(
-                            state, amb_ref,
+                            phys, amb_ref,
                             cell(xi, yi - 2), cell(xi, yi - 1), cell(xi, yi), cell(xi, yi + 1),
                             vel, vel * ratio, present_ref,
                         );
+                        if a < 1.0 {
+                            for v in out.iter_mut() {
+                                *v *= a;
+                            }
+                        }
                     }
                 });
             let (fuv, fvv) = (&flux_u, &flux_v);
@@ -1218,18 +1291,19 @@ impl Grid {
                     let q = &ps.state[i];
                     let mut g = species::NO_GAS;
                     g.copy_from_slice(&q[..NS]);
-                    let face_vel = |active: bool, v: f32| if active { v } else { 0.0 };
-                    let ul = face_vel(Self::u_face_active(pm, w, x, y), fu[y * (w + 1) + x]);
-                    let ur = face_vel(Self::u_face_active(pm, w, x + 1, y), fu[y * (w + 1) + x + 1]);
-                    let vu = face_vel(Self::v_face_active(pm, w, h, x, y), fv[y * w + x]);
-                    let vd = face_vel(Self::v_face_active(pm, w, h, x, y + 1), fv[(y + 1) * w + x]);
+                    let phi = &ps.phi;
+                    let face_vel = |active: bool, v: f32, a: f32| if active { v * a } else { 0.0 };
+                    let ul = face_vel(Self::u_face_active(pm, w, x, y), fu[y * (w + 1) + x], Self::u_aperture(phi, w, x, y));
+                    let ur = face_vel(Self::u_face_active(pm, w, x + 1, y), fu[y * (w + 1) + x + 1], Self::u_aperture(phi, w, x + 1, y));
+                    let vu = face_vel(Self::v_face_active(pm, w, h, x, y), fv[y * w + x], Self::v_aperture(phi, w, h, x, y));
+                    let vd = face_vel(Self::v_face_active(pm, w, h, x, y + 1), fv[(y + 1) * w + x], Self::v_aperture(phi, w, h, x, y + 1));
                     let div = ((ur - ul + vd - vu) / dx) as f64;
                     let p_new = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
                     let e = q[NS] as f64 - p_new * div * dt as f64;
                     let t = species::temperature_from_energy(&g, e).max(1.0);
                     grow[x] = g;
                     trow[x] = t as f32;
-                    prow[x] = species::pressure(&g, t) as f32;
+                    prow[x] = (species::pressure(&g, t) / phi[i].max(PHI_MIN) as f64) as f32;
                 }
             });
         let mut write = vec![false; (ye - ys) * w];
@@ -1260,6 +1334,7 @@ impl Grid {
                 // Natychmiastowe detonacje zapisują swój szczyt same
                 // (`inject_blast`).
                 self.pressure_peak[i] = self.pressure_peak[i].max(p_solved as f32);
+                self.pressure_solved[i] = if ps.unknown[i] { p_solved as f32 } else { new_p[k] };
             }
         }
     }
@@ -1275,7 +1350,8 @@ impl Grid {
         let open = &self.open_gas_scratch;
         let pm = &self.process_mask;
         let nu = &self.pressure_scratch.nu_t;
-        let rho_of = |i: usize| species::total_density(&gas[i]) as f32;
+        let phi = &self.pressure_scratch.phi;
+        let rho_of = |i: usize| (species::total_density(&gas[i]) / phi[i].max(PHI_MIN) as f64) as f32;
         let diff = |i: usize| (MOLECULAR_DIFFUSIVITY + nu[i] / TURBULENT_SCHMIDT).min(d_max);
         // Strumień masy gatunków przez ściankę między a i b (dodatni a→b),
         // na podstawie gradientu udziału masowego (zachowuje stratyfikację
@@ -1289,7 +1365,7 @@ impl Grid {
             if ra <= 0.0 || rb <= 0.0 {
                 return f;
             }
-            let d = 0.5 * (diff(a) + diff(b));
+            let d = 0.5 * (diff(a) + diff(b)) * phi[a].min(phi[b]);
             let rho_f = 0.5 * (ra + rb);
             for k in 0..NS {
                 let ya_ = gas[a][k] / ra;

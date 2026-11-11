@@ -1345,12 +1345,13 @@ fn rotating_body_mass_and_com_correct_for_two_different_materials() {
     );
     assert!(expected_com_dx < 0.5, "środek masy powinien być przesunięty w stronę cięższego Iron");
 
-    // Moment bezwładności: suma m_i * r_i^2 względem środka masy (patrz
-    // uproszczenie udokumentowane w simulation::rotating_body).
+    // Moment bezwładności: każda komórka jako kwadrat o boku s:
+    // m·(r² + s²/6) względem środka masy bryły.
     let cell_size = heat::CELL_SIZE_M;
     let r_iron = expected_com_dx * cell_size;
     let r_wood = (1.0 - expected_com_dx) * cell_size;
-    let expected_i = m_iron * r_iron * r_iron + m_wood * r_wood * r_wood;
+    let sq = cell_size * cell_size / 6.0;
+    let expected_i = m_iron * (r_iron * r_iron + sq) + m_wood * (r_wood * r_wood + sq);
     assert!(
         (body.moment_of_inertia - expected_i).abs() < expected_i.max(1e-9) * 1e-2,
         "moment bezwładności: oczekiwano {expected_i}, jest {}", body.moment_of_inertia
@@ -1414,139 +1415,119 @@ fn rotating_body_drops_collides_at_an_angle_and_settles_without_numerical_blowup
     assert_eq!(pos_after_sleep, pos_later, "śpiąca bryła nie powinna się dalej ruszać");
 }
 
-// ── Faza 3 (TODO): jointy — dokładny scenariusz akceptacyjny ────────
+// ── Więzy ───────────────────────────────────────────────────────────
+
+fn iron_cell(dx: i32, dy: i32) -> RotatingBodyCellSpec {
+    RotatingBodyCellSpec { dx, dy, material: Material::Iron, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0 }
+}
 
 #[test]
 fn crank_rod_piston_mechanism_produces_correct_reciprocating_period() {
+    // Korba napędzana silnikiem przegubu (dynamicznie, nie kinematycznie),
+    // korbowód = więz odległości, tłok na prowadnicy.
+    use crate::simulation::joints::Motor;
     let mut g = Grid::new(200, 100);
-    let cell_size = heat::CELL_SIZE_M;
-
-    let anchor = (50.0f32, 50.0f32); // wał korby, świato-stały
+    let cs = heat::CELL_SIZE_M;
+    let anchor = (50.0f32, 50.0f32);
     let r_cells = 5.0f32;
     let l_cells = 15.0f32;
-    let r_m = r_cells * cell_size;
-    let l_m = l_cells * cell_size;
-    let omega = 2.0f32; // rad/s, wymuszony obrót korby
+    let omega = 2.0f32;
 
-    // Korba: pojedyncza komórka -- jej środek masy JEST czopem, do
-    // którego dołączony jest korbowód; pivot (wał) jest przesunięty o
-    // promień w lokalnym układzie ciała.
-    let crank_idx = g
-        .spawn_rotating_body(anchor.0 - r_cells, anchor.1, vec![RotatingBodyCellSpec {
-            dx: 0, dy: 0, material: Material::Iron, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0,
-        }])
-        .expect("spawn korby");
-    assert!(g.add_pivot_joint(PivotJoint {
-        body: crank_idx,
-        local_point_m: (-r_m, 0.0),
-        anchor_cells: anchor,
-        angular_velocity_rad_s: omega,
-    }));
-
-    // Tłok: pojedyncza komórka, ograniczona do poziomej osi na
-    // wysokości wału korby (najprostsza, symetryczna geometria).
-    let piston_start_x = anchor.0 + r_cells + l_cells; // theta=0: pełne wysunięcie
-    let piston_idx = g
-        .spawn_rotating_body(piston_start_x, anchor.1, vec![RotatingBodyCellSpec {
-            dx: 0, dy: 0, material: Material::Iron, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0,
-        }])
-        .expect("spawn tłoka");
-    assert!(g.add_slider_joint(SliderJoint {
-        body: piston_idx,
-        axis_point_cells: anchor,
-        axis_dir: (1.0, 0.0),
-    }));
-
-    assert!(g.add_rod_joint(RodJoint {
-        body_a: crank_idx,
-        local_point_a_m: (0.0, 0.0),
-        body_b: piston_idx,
-        local_point_b_m: (0.0, 0.0),
-        length_m: l_m,
-    }));
+    let crank = g.spawn_rotating_body(anchor.0 + r_cells, anchor.1, vec![iron_cell(0, 0)]).expect("korba");
+    g.add_revolute_joint(None, crank, anchor, Some(Motor { speed_rad_s: omega, max_torque: 1.0e4 }), 0.0)
+        .expect("wał");
+    let piston_x = anchor.0 + r_cells + l_cells;
+    let piston = g.spawn_rotating_body(piston_x, anchor.1, vec![iron_cell(0, 0)]).expect("tłok");
+    g.add_prismatic_joint(None, piston, (piston_x, anchor.1), (1.0, 0.0), None, 0.0).expect("prowadnica");
+    g.add_distance_joint(Some(crank), (anchor.0 + r_cells, anchor.1), piston, (piston_x, anchor.1))
+        .expect("korbowód");
 
     let dt = 1.0 / 60.0;
     let period_ticks = ((std::f32::consts::TAU / omega) / dt).round() as usize;
-
     let mut xs = Vec::new();
-    let total_ticks = period_ticks * 2 + 10;
-    for t in 0..total_ticks {
-        g.step_joints(dt);
+    let mut max_rod_err = 0.0f32;
+    for t in 0..period_ticks * 3 {
         g.step_rotating_bodies(dt);
-        let b = &g.rotating_bodies[piston_idx];
-        assert!(
-            b.pos_x.is_finite() && b.pos_y.is_finite(),
-            "NaN/Inf w pozycji tłoka, tick {t}"
-        );
-        xs.push(b.pos_x);
+        let (c, p) = (&g.rotating_bodies[crank], &g.rotating_bodies[piston]);
+        assert!(p.pos_x.is_finite() && p.pos_y.is_finite(), "NaN/Inf w pozycji tłoka, tick {t}");
+        let rod = ((p.pos_x - c.pos_x).powi(2) + (p.pos_y - c.pos_y).powi(2)).sqrt();
+        if t > 30 {
+            max_rod_err = max_rod_err.max((rod - l_cells).abs());
+        }
+        xs.push(p.pos_x);
     }
+    let settled = &xs[period_ticks..];
+    let max_x = settled.iter().cloned().fold(f32::MIN, f32::max);
+    let min_x = settled.iter().cloned().fold(f32::MAX, f32::min);
+    assert!((max_x - (anchor.0 + r_cells + l_cells)).abs() < 0.15, "x_max = {max_x}");
+    assert!((min_x - (anchor.0 - r_cells + l_cells)).abs() < 0.15, "x_min = {min_x}");
+    assert!((max_x - min_x - 2.0 * r_cells).abs() < 0.2, "skok = 2r");
+    assert!(max_rod_err < 0.05 * l_cells, "długość korbowodu dryfuje o {max_rod_err} komórek");
+    let x0 = xs[period_ticks];
+    let x1 = xs[2 * period_ticks];
+    assert!((x0 - x1).abs() < 0.2, "okres niezgodny: {x0} vs {x1}");
+    let _ = cs;
+}
 
-    let max_x = xs.iter().cloned().fold(f32::MIN, f32::max);
-    let min_x = xs.iter().cloned().fold(f32::MAX, f32::min);
-    let expected_max = anchor.0 + r_cells + l_cells;
-    let expected_min = anchor.0 - r_cells + l_cells;
-    assert!(
-        (max_x - expected_max).abs() < 0.05,
-        "skok tłoka: max_x={max_x}, oczekiwano {expected_max} (klasyczna kinematyka korbowa: x_max = px+r+L)"
-    );
-    assert!(
-        (min_x - expected_min).abs() < 0.05,
-        "skok tłoka: min_x={min_x}, oczekiwano {expected_min} (x_min = px-r+L)"
-    );
-    // Skok = 2×promień korby -- podstawowe twierdzenie mechanizmu korbowo-suwakowego.
-    assert!((max_x - min_x - 2.0 * r_cells).abs() < 0.05);
+#[test]
+fn free_pendulum_swings_with_the_physical_pendulum_period() {
+    let mut g = Grid::new(100, 100);
+    let cs = heat::CELL_SIZE_M;
+    let pivot = (50.0f32, 20.0f32);
+    let l_cells = 20.0f32;
+    let theta0 = 0.15f32; // rad — mała amplituda
+    let (bx, by) = (pivot.0 + l_cells * theta0.sin(), pivot.1 + l_cells * theta0.cos());
+    let bob = g.spawn_rotating_body(bx, by, vec![iron_cell(0, 0)]).expect("ciężarek");
+    g.add_revolute_joint(None, bob, pivot, None, 0.0).expect("zawieszenie");
 
-    // Okres: pozycja tłoka po jednym pełnym okresie obrotu korby
-    // powinna wrócić do (prawie) tej samej wartości.
-    let x0 = xs[10];
-    let x_after_period = xs[10 + period_ticks];
+    // T = 2π·√(I/(m·g·L)), I = m·(L² + s²/6) względem osi obrotu.
+    let l_m = l_cells * cs;
+    let i_over_m = l_m * l_m + cs * cs / 6.0;
+    let expected = std::f32::consts::TAU * (i_over_m / (g.gravity_m_s2 * l_m)).sqrt();
+
+    let dt = 1.0 / 60.0;
+    let mut crossings = Vec::new();
+    let mut prev = g.rotating_bodies[bob].pos_x - pivot.0;
+    for t in 1..=1200 {
+        g.step_rotating_bodies(dt);
+        let x = g.rotating_bodies[bob].pos_x - pivot.0;
+        if prev > 0.0 && x <= 0.0 {
+            // Interpolacja liniowa momentu przejścia przez pion.
+            crossings.push((t as f32 - 1.0 + prev / (prev - x)) * dt);
+        }
+        prev = x;
+    }
+    assert!(crossings.len() >= 3, "wahadło powinno się wahać (przejścia: {})", crossings.len());
+    let measured = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f32;
     assert!(
-        (x0 - x_after_period).abs() < 0.05,
-        "okres niezgodny: x0={x0}, x_po_jednym_okresie={x_after_period}"
+        (measured - expected).abs() < 0.02 * expected,
+        "okres wahadła {measured} s, oczekiwany {expected} s"
     );
 }
 
-// ── Zgłoszony brak: RotatingBody powinno blokować gaz/ciśnienie ─────
+// ── Bryły blokują gaz ───────────────────────────────────────────────
 
 #[test]
 fn rotating_body_plugs_a_gap_and_blocks_pressure_leak() {
     let mut g = Grid::new(60, 20);
-    // Ściana z jedną szparą na y=10.
     for y in 0..20 {
         if y != 10 {
             g.set_material(30, y, Material::Wall);
         }
     }
-    // Bryła dokładnie zatykająca szparę, przypięta pivotem o zerowej
-    // prędkości kątowej — nieruchoma, dokładnie w otworze.
-    let body_idx = g
-        .spawn_rotating_body(30.0, 10.0, vec![RotatingBodyCellSpec {
-            dx: 0, dy: 0, material: Material::Iron, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0,
-        }])
-        .expect("spawn zatyczki");
-    assert!(g.add_pivot_joint(PivotJoint {
-        body: body_idx,
-        local_point_m: (0.0, 0.0),
-        anchor_cells: (30.0, 10.0),
-        angular_velocity_rad_s: 0.0,
-    }));
+    // Nieruchoma bryła dokładnie w szparze.
+    let plug = g.spawn_rotating_body(30.0, 10.0, vec![iron_cell(0, 0)]).expect("zatyczka");
+    g.set_body_fixed(plug, true);
 
-    // Wstrzykujemy ciśnienie daleko po LEWEJ stronie zatyczki.
     g.inject_pressure_delta(10, 10, 5, true);
-
     for _ in 0..300 {
         g.begin_tick();
-        g.step_joints(1.0 / 60.0);
         g.step_rotating_bodies(1.0 / 60.0);
         g.step_pressure(1.0 / 60.0);
         g.end_tick();
     }
-
     let right_pressure = g.pressure_at(50, 10).abs();
-    assert!(
-        right_pressure < 1.0,
-        "ciśnienie przeciekło przez zatkaną szparę mimo RotatingBody: {right_pressure} Pa po prawej stronie"
-    );
+    assert!(right_pressure < 1.0, "ciśnienie przeciekło przez zatkaną szparę: {right_pressure} Pa po prawej");
 }
 
 #[test]
@@ -1649,7 +1630,7 @@ fn profile_pipeline_steps_on_gameplay_scene() {
         g.step_phase_transitions(1.0 / 60.0); lap(&mut acc, 4);
         g.step_destruction(); lap(&mut acc, 5);
         g.step_falling_bodies(dt); lap(&mut acc, 6);
-        g.step_joints(dt); lap(&mut acc, 7);
+        lap(&mut acc, 7);
         g.step_rotating_bodies(dt); lap(&mut acc, 8);
         for _ in 0..3 { g.step_gravity_liquid(); } lap(&mut acc, 9);
         g.step_liquid_pressure_equalize(); lap(&mut acc, 10);
@@ -1860,4 +1841,136 @@ fn gasoline_evaporates_far_faster_than_diesel() {
     let gas = vapor_after(Material::Gasoline, Species::Gasoline);
     let die = vapor_after(Material::Diesel, Species::Diesel);
     assert!(gas > 100.0 * die, "opary benzyny {gas} vs oleju {die}");
+}
+
+// ── M3: bryły w gazie i cieczy ──────────────────────────────────────
+
+/// Cylinder pionowy: ściany x = x0−1 i x0+w, dno y = y1; wnętrze x0..x0+w,
+/// y0..y1. Tłok (żelazo) w szerokości wnętrza na górze.
+fn cylinder_with_piston(w: i32, y0: usize, y1: usize, x0: usize) -> (Grid, usize) {
+    let mut g = Grid::new(x0 + w as usize + 10, y1 + 5);
+    for y in 0..=y1 {
+        g.set_material(x0 - 1, y, Material::Wall);
+        g.set_material(x0 + w as usize, y, Material::Wall);
+    }
+    for x in x0 - 1..=x0 + w as usize {
+        g.set_material(x, y1, Material::Wall);
+    }
+    let mut cells = Vec::new();
+    for dx in 0..w {
+        for dy in 0..3 {
+            cells.push(iron_cell(dx, dy));
+        }
+    }
+    let piston = g.spawn_rotating_body(x0 as f32, y0 as f32 - 3.0, cells).expect("tłok");
+    (g, piston)
+}
+
+fn mean_gas_state_in(g: &Grid, x0: usize, x1: usize, y0: usize, y1: usize) -> (f64, f64, f64) {
+    // Średnia temperatura (ważona masą), ciśnienie i objętość gazu.
+    let (mut m, mut mt, mut pv, mut vol) = (0.0, 0.0, 0.0, 0.0);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = g.idx(x, y);
+            if !g.gas_open(i) {
+                continue;
+            }
+            let phi = g.cell_phi(i) as f64;
+            let mass = species::total_density(&g.gas[i]);
+            m += mass;
+            mt += mass * g.temperature[i] as f64;
+            pv += g.cell_gas_pressure(i) * phi;
+            vol += phi;
+        }
+    }
+    (mt / m, pv / vol, vol)
+}
+
+#[test]
+fn slow_piston_compression_is_adiabatic() {
+    let (x0, w, y0, y1) = (10usize, 10i32, 10usize, 50usize);
+    let (mut g, piston) = cylinder_with_piston(w, y0, y1, x0);
+    g.set_gravity(0.0);
+    g.set_body_fixed(piston, true);
+    let below0 = (g.rotating_bodies[piston].pos_y + 1.0).floor() as usize;
+    let (t1, p1, v1) = mean_gas_state_in(&g, x0, x0 + w as usize, below0, y1);
+    let gamma = species::gamma(&species::air_state(p1, t1), t1);
+    // Tłok w dół o połowę wysokości słupa gazu, powoli (quasi-statycznie).
+    let travel = (y1 - y0) as f32 / 2.0;
+    let steps = 1200;
+    for _ in 0..steps {
+        g.rotating_bodies[piston].pos_y += travel / steps as f32;
+        g.rasterize_bodies();
+        g.step_pressure(1.0 / 60.0);
+    }
+    for _ in 0..120 {
+        g.step_pressure(1.0 / 60.0);
+    }
+    // Tylko gaz POD tłokiem (nad nim komórki otwierają się do atmosfery).
+    let below = (g.rotating_bodies[piston].pos_y + 1.0).floor() as usize;
+    let (t2, p2, v2) = mean_gas_state_in(&g, x0, x0 + w as usize, below, y1);
+    let ratio = v1 / v2;
+    let t_expected = t1 * ratio.powf(gamma - 1.0);
+    let p_expected = p1 * ratio.powf(gamma);
+    assert!((ratio - 2.0).abs() < 0.15, "stosunek objętości {ratio}");
+    assert!((t2 - t_expected).abs() < 0.03 * t_expected, "T po sprężeniu {t2:.1} K, adiabata {t_expected:.1} K");
+    assert!((p2 - p_expected).abs() < 0.03 * p_expected, "p po sprężeniu {p2:.0} Pa, adiabata {p_expected:.0} Pa");
+}
+
+#[test]
+fn gas_pressure_accelerates_a_free_piston() {
+    let (x0, w, y0, y1) = (10usize, 10i32, 30usize, 50usize);
+    let (mut g, piston) = cylinder_with_piston(w, y0, y1, x0);
+    g.set_gravity(0.0);
+    g.add_prismatic_joint(None, piston, (x0 as f32 + 4.5, y0 as f32 - 2.0), (0.0, 1.0), None, 0.0)
+        .expect("prowadnica");
+    // Gaz pod tłokiem sprężony 2×.
+    for y in y0..y1 {
+        for x in x0..x0 + w as usize {
+            let i = g.idx(x, y);
+            for k in 0..species::NS {
+                g.gas[i][k] *= 2.0;
+            }
+        }
+    }
+    g.step_pressure(1.0 / 60.0);
+    let p_below = g.pressure_solved[g.idx(x0 + 5, y0 + 2)] as f64;
+    let p_above = g.pressure_solved[g.idx(x0 + 5, y0 - 6)] as f64;
+    let area = w as f64 * (heat::CELL_SIZE_M as f64).powi(2);
+    let mass = g.rotating_bodies[piston].mass_kg as f64;
+    let a_expected = -(p_below - p_above) * area / mass; // w górę (−y)
+    g.step_rotating_bodies(1.0 / 60.0);
+    let a = g.rotating_bodies[piston].vel_y as f64 * 60.0;
+    assert!(a < 0.0, "tłok powinien ruszyć w górę");
+    assert!((a - a_expected).abs() < 0.1 * a_expected.abs(), "przyspieszenie {a:.2} m/s², oczekiwane {a_expected:.2}");
+}
+
+#[test]
+fn wooden_block_floats_in_water() {
+    let mut g = closed_box(40, 40);
+    for y in 25..39 {
+        for x in 1..39 {
+            g.set_material(x, y, Material::Water);
+        }
+    }
+    let mut cells = Vec::new();
+    for dx in 0..6 {
+        for dy in 0..4 {
+            cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 });
+        }
+    }
+    // Zanurzony całkowicie, głęboko pod powierzchnią.
+    let b = g.spawn_rotating_body(17.0, 32.0, cells).expect("klocek");
+    let y_start = g.rotating_bodies[b].pos_y;
+    for _ in 0..600 {
+        g.begin_tick();
+        g.step_pressure(1.0 / 60.0);
+        g.step_rotating_bodies(1.0 / 60.0);
+        for _ in 0..3 {
+            g.step_gravity_liquid();
+        }
+        g.end_tick();
+    }
+    let y_end = g.rotating_bodies[b].pos_y;
+    assert!(y_end < y_start - 3.0, "klocek powinien wypłynąć w górę: {y_start} → {y_end}");
 }

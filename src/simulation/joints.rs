@@ -1,69 +1,70 @@
-//! Jointy (Faza 3 z TODO planu obiektów grawitacyjnych) — "most do
-//! prawdziwych mechanizmów". Krok fizyki (`Grid::step_joints`) żyje w
-//! `world::grid` z tego samego powodu co `FallingBody`/`RotatingBody`.
+//! Więzy między bryłami (krok 6, M4) rozwiązywane metodą sekwencyjnych
+//! impulsów (jak Box2D): w każdym podkroku fizyki kilka iteracji, każda
+//! poprawia prędkości tak, żeby spełnić warunek więzu, z korekcją dryfu
+//! pozycji (Baumgarte) i akumulacją impulsów (warm starting).
 //!
-//! ## Zakres tego przejścia (świadomie węższy niż pełny ogólny solver)
-//!
-//! TODO opisuje trzy typy jointów jako ogólne klocki (dowolny pivot,
-//! dowolny slider, dowolny sztywny pręt między dwiema bryłami) plus
-//! jeden konkretny test akceptacyjny: napędzana korba + korbowód + tłok.
-//! Pełny ogólny solver więzów (iteracyjny, à la sequential-impulse jak w
-//! Box2D) to osobny, duży i ryzykowny kawałek fizyki — zamiast tego te
-//! trzy typy są tu rozwiązywane GEOMETRYCZNIE/POZYCYJNIE, zamkniętymi
-//! wzorami, co jest znacznie stabilniejsze numerycznie kosztem
-//! ogólności:
-//!
-//! - **`PivotJoint`** obsługuje TYLKO napędzany (kinematyczny) obrót —
-//!   kąt narasta ze stałą prędkością kątową, pozycja ciała jest
-//!   WYLICZONA wprost z ograniczenia "punkt lokalny = kotwica". Swobodne,
-//!   nienapędzane wahadło (obrót pod wpływem samej grawitacji wokół
-//!   pivotu innego niż środek masy) NIE jest zaimplementowane — wymagałoby
-//!   liczenia momentu siły względem pivotu, nie środka masy, co jest
-//!   osobnym kawałkiem pracy.
-//! - **`SliderJoint`** rzutuje pozycję ciała na oś i blokuje jego obrót
-//!   (typowy tłok — nie wiruje).
-//! - **`RodJoint`** łączy punkt na ciele napędzanym pivotem z punktem na
-//!   ciele ograniczonym sliderem, rozwiązywany jako przecięcie
-//!   okrąg-prosta (promień = długość pręta, prosta = oś slidera) —
-//!   dokładne, zamknięte rozwiązanie, zero iteracji. NIE obsługuje pręta
-//!   między dwiema w pełni swobodnymi bryłami (obydwa końce muszą być
-//!   już gdzieś "zakotwiczone" przez pivot/slider) — to jest dokładnie
-//!   przypadek "korba+korbowód+tłok" z TODO, nie więcej.
-//!
-//! Ciało z aktywnym jointem jest CAŁKOWICIE wyłączone ze zwykłej,
-//! swobodnej fizyki w `step_rotating_bodies` (grawitacja/kolizja/sen) —
-//! jego pozycja/kąt są w 100% wyznaczone przez joint co tick.
+//! Typy:
+//! - **Revolute** — przegub obrotowy (sworzeń) między bryłą a światem albo
+//!   dwiema bryłami; opcjonalny silnik (prędkość docelowa, maks. moment) i
+//!   tarcie łożyska,
+//! - **Prismatic** — prowadnica: ruch tylko wzdłuż osi, obrót zablokowany;
+//!   opcjonalne limity skoku i tarcie (pierścienie tłoka),
+//! - **Distance** — sztywny pręt o stałej długości (korbowód),
+//! - **Weld** — sztywne spojenie dwóch brył (wał + koło zamachowe).
 
-/// Napędza `RotatingBody` ze stałą prędkością kątową wokół
-/// świato-stałego punktu — "korba". `local_point_m`: punkt zaczepienia w
-/// lokalnym układzie ciała (metry, względem jego WŁASNEGO środka masy
-/// przy kącie=0) — dla samej korby zwykle (0,0), czyli pivot = środek
-/// masy; dla ramienia korby, w którym doczepiony jest korbowód gdzieś
-/// indziej niż środek obrotu, patrz `RodJoint::local_point_a_m`.
-pub struct PivotJoint {
-    pub body: usize,
-    pub local_point_m: (f32, f32),
-    pub anchor_cells: (f32, f32),
-    pub angular_velocity_rad_s: f32,
+/// Silnik przegubu obrotowego.
+#[derive(Clone, Copy, Debug)]
+pub struct Motor {
+    /// Prędkość docelowa [rad/s] (bryła B względem A).
+    pub speed_rad_s: f32,
+    /// Maksymalny moment [N·m].
+    pub max_torque: f32,
 }
 
-/// Ogranicza `RotatingBody` do ruchu po jednej osi (prostej), blokuje
-/// obrót — "tłok w cylindrze".
-pub struct SliderJoint {
-    pub body: usize,
-    pub axis_point_cells: (f32, f32),
-    /// Musi być znormalizowany (długość 1) — brak walidacji w tym przejściu.
-    pub axis_dir: (f32, f32),
+#[derive(Clone, Copy, Debug)]
+pub enum JointKind {
+    Revolute {
+        motor: Option<Motor>,
+        /// Moment tarcia łożyska [N·m].
+        friction_torque: f32,
+    },
+    Prismatic {
+        /// Oś ruchu: w układzie bryły A (albo w świecie, gdy A = świat),
+        /// znormalizowana.
+        axis: (f32, f32),
+        /// Limity przesunięcia B wzdłuż osi względem położenia przy
+        /// tworzeniu [m].
+        limits: Option<(f32, f32)>,
+        /// Siła tarcia wzdłuż osi [N].
+        friction_force: f32,
+        /// Kąt B względem A przy tworzeniu [rad] (obrót zablokowany).
+        reference_angle: f32,
+    },
+    Distance {
+        length_m: f32,
+    },
+    Weld {
+        /// Kąt B względem A przy tworzeniu [rad].
+        reference_angle: f32,
+    },
 }
 
-/// Sztywny pręt o stałej długości łączący punkt na ciele napędzanym
-/// pivotem (`body_a`, MUSI mieć odpowiadający `PivotJoint`) z punktem na
-/// ciele ograniczonym sliderem (`body_b`, MUSI mieć odpowiadający
-/// `SliderJoint`) — "korbowód".
-pub struct RodJoint {
-    pub body_a: usize,
-    pub local_point_a_m: (f32, f32),
+#[derive(Clone, Copy, Debug)]
+pub struct Joint {
+    /// Bryła A (None = nieruchomy świat).
+    pub body_a: Option<usize>,
     pub body_b: usize,
-    pub local_point_b_m: (f32, f32),
-    pub length_m: f32,
+    /// Kotwica w A: lokalnie [m od środka masy A] albo w świecie [m], gdy A = świat.
+    pub anchor_a: (f32, f32),
+    /// Kotwica w B: lokalnie [m od środka masy B].
+    pub anchor_b: (f32, f32),
+    pub kind: JointKind,
+    /// Akumulowane impulsy (warm starting): punkt (2), kąt/oś (1), limit/silnik (1), tarcie (1).
+    pub(crate) impulse: [f32; 5],
+}
+
+impl Joint {
+    pub fn new(body_a: Option<usize>, body_b: usize, anchor_a: (f32, f32), anchor_b: (f32, f32), kind: JointKind) -> Self {
+        Self { body_a, body_b, anchor_a, anchor_b, kind, impulse: [0.0; 5] }
+    }
 }

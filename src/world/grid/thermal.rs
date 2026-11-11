@@ -31,7 +31,9 @@ impl Grid {
                 *hr = 0.0;
             }
         }
+        self.body_temps_to_grid();
         self.diffuse_temperature(dt);
+        self.grid_temps_to_bodies();
         self.step_combustion(dt);
         self.step_gas_combustion(dt);
     }
@@ -41,7 +43,7 @@ impl Grid {
         let v = combustion::CELL_VOLUME_M3 as f64;
         let m = self.material[i];
         if self.rotating_body_mask[i] {
-            let p = properties(Material::Wall);
+            let p = properties(self.body_material_at_cell(i).unwrap_or(Material::Wall));
             return p.density as f64 * p.specific_heat as f64 * v;
         }
         let p = properties(m);
@@ -57,7 +59,7 @@ impl Grid {
     /// Przewodność komórki [W/(m·K)] — dla gazu molekularna + turbulentna.
     fn cell_conductivity(&self, i: usize) -> f64 {
         if self.rotating_body_mask[i] {
-            return properties(Material::Wall).thermal_conductivity as f64;
+            return properties(self.body_material_at_cell(i).unwrap_or(Material::Wall)).thermal_conductivity as f64;
         }
         let m = self.material[i];
         let p = properties(m);
@@ -355,6 +357,7 @@ impl Grid {
         let dx = heat::CELL_SIZE_M as f64;
         let range = heat::RADIATION_MAX_RANGE_CELLS;
         let dtd = dt as f64;
+        self.body_temps_to_grid();
 
         for y in 0..self.height {
             for x in 0..self.width {
@@ -410,6 +413,7 @@ impl Grid {
                 }
             }
         }
+        self.grid_temps_to_bodies();
     }
 }
 

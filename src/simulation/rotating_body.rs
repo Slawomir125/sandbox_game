@@ -1,114 +1,153 @@
-//! `RotatingBody` (Faza 2 z TODO planu obiektów grawitacyjnych): swobodna
-//! rotacja dla kół, trybów, elementów mechanizmów — w przeciwieństwie do
-//! `FallingBody` (Faza 1) NIGDY nie wraca do `grid.material`. To trwała,
-//! osobna encja: rendering i kolizje z gazem/cieczą muszą pytać osobno "czy
-//! ta komórka świata jest zajęta przez którąś `RotatingBody`" (TODO, Faza 2).
-//! Krok fizyki (`Grid::step_rotating_bodies`) żyje w `world::grid` z tego
-//! samego powodu co `FallingBody`/`AutomationRule` — potrzebuje pól SoA
-//! siatki.
+//! Bryły sztywne (krok 6, M3/M4): dowolny kształt z komórek, swobodny ruch
+//! i obrót, kontakty z terenem i innymi bryłami (impulsy z tarciem
+//! Coulomba), więzy (`simulation::joints`), siły od gazu i cieczy.
 //!
-//! ## Świadome uproszczenia (udokumentowane, nie przeoczone)
+//! Bryła NIGDY nie trafia do `grid.material` — siatka widzi ją przez
+//! ułamkowe zajęcie komórek (rasteryzacja z nadpróbkowaniem), które gaz
+//! traktuje jako zmniejszoną objętość komórki (płynne sprężanie pod tłokiem).
 //!
-//! - **Moment bezwładności jako suma mas punktowych**: `I = Σ mᵢ·rᵢ²`
-//!   (każda komórka jako punkt masy w swoim środku, nie pełna bryła sztywna
-//!   `(1/6)·mᵢ·s²` na komórkę). Dominujący wyraz przy więcej niż garstce
-//!   komórek — różnica jest pomijalna, a to standardowe uproszczenie w
-//!   silnikach opartych na siatce/wokselach.
-//! - **Brak jawnego tarcia Coulomba** — zamiast tego stałe tłumienie liniowe
-//!   i kątowe co tick (ten sam rodzaj przybliżenia co `DAMPING` przy gazie w
-//!   `step_pressure`). Bez tarcia bryła po ślizgowym uderzeniu kręciłaby się
-//!   w nieskończoność (energia tracona tylko przy zderzeniach z
-//!   restytucją<1) — tłumienie gwarantuje realny zbieg do spoczynku,
-//!   kosztem precyzyjnego toczenia się/ślizgania. Łatwe do podmiany na
-//!   prawdziwe tarcie stożkowe później, jeśli zabraknie realizmu.
-//! - **Kolizja TYLKO z terenem (`grid.material`)** — bryła-bryła (dwie
-//!   `RotatingBody` naraz) NIE jest w tym przejściu zaimplementowana; patrz
-//!   komentarz przy `Grid::step_rotating_bodies`.
-//! - **Brak budzenia przez zewnętrzne zaburzenie** (np. wybuch obok śpiącej
-//!   bryły) — uśpienie jest czysto czasowe (brak ruchu przez N ticków), nie
-//!   nasłuchuje na zmiany otoczenia. Task na później, jeśli okaże się
-//!   potrzebne w praktyce.
+//! Krok fizyki (`Grid::step_rotating_bodies`) żyje w `world::grid::rotating`,
+//! bo potrzebuje terenu do generowania kontaktów.
 
 use crate::materials::Material;
 
-/// Wejście publiczne do `Grid::spawn_rotating_body` — jedna komórka bryły,
-/// we współrzędnych CAŁKOWITYCH względem dowolnej kotwicy (np. lewy-górny
-/// róg narysowanego kształtu, tak jak dostarcza UI). Środek masy jest
-/// liczony automatycznie przy tworzeniu — nie trzeba go znać z góry.
+/// Wejście do `Grid::spawn_rotating_body` — komórka bryły we współrzędnych
+/// całkowitych względem dowolnej kotwicy. Środek masy liczony automatycznie.
 #[derive(Clone, Copy, Debug)]
 pub struct RotatingBodyCellSpec {
     pub dx: i32,
     pub dy: i32,
     pub material: Material,
     pub temperature: f32,
+    #[allow(dead_code)] // paliwo komórki bryły — na razie bryły się nie spalają
     pub fuel_fraction: f32,
 }
 
-/// Wewnętrzna reprezentacja jednej komórki: przesunięcie względem środka
-/// masy w METRACH (ciągłe, bo środek masy generalnie NIE wypada dokładnie
-/// na komórce), plus jej stały (nie obracany) materiał/temperatura.
+/// Komórka bryły: położenie środka komórki względem środka masy [m] w
+/// układzie bryły (przy kącie 0), materiał i własna temperatura.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RotatingBodyCell {
     pub local_x_m: f32,
     pub local_y_m: f32,
     pub material: Material,
-    /// Przechowywane od utworzenia bryły, ale NIEUŻYWANE w tym przejściu —
-    /// integracja z ciepłem/spalaniem dla RotatingBody (bryła płonąca w
-    /// locie, tak jak już działa dla FallingBody) to świadomie odłożone
-    /// rozszerzenie, patrz known-limitations w komentarzu modułu.
-    #[allow(dead_code)]
     pub temperature: f32,
-    #[allow(dead_code)]
-    pub fuel_fraction: f32,
 }
-
-/// Liczba zdyskretyzowanych orientacji — TODO sugeruje "co 2-4°"; 180 = 2°.
-pub const ORIENTATION_BUCKETS: usize = 180;
 
 pub struct RotatingBody {
     pub(crate) cells: Vec<RotatingBodyCell>,
-    /// Indeksy do `cells` będące komórkami BRZEGOWYMI (mają co najmniej
-    /// jednego sąsiada spoza bryły w ORYGINALNEJ, nieobróconej siatce
-    /// lokalnej) — tylko one biorą udział w teście kolizji.
-    pub(crate) boundary: Vec<usize>,
-    /// `orientations[k][i]` = zaokrąglone przesunięcie (w komórkach) komórki
-    /// `cells[i]` po obrocie o kąt `k · (2π / ORIENTATION_BUCKETS)`.
-    /// Policzone RAZ przy tworzeniu (patrz moduł-level doc).
-    pub(crate) orientations: Vec<Vec<(i32, i32)>>,
-    /// Promień okręgu opisanego na bryle, w komórkach — do broad-phase.
+    /// Kształt w lokalnej siatce całkowitej (współrzędne jak w specyfikacji
+    /// komórek): `bmp[(y−min_y)·w + (x−min_x)]` = indeks komórki albo −1.
+    pub(crate) bmp_min: (i32, i32),
+    pub(crate) bmp_w: i32,
+    pub(crate) bmp_h: i32,
+    pub(crate) bmp: Vec<i32>,
+    /// Środek masy we współrzędnych lokalnej siatki (komórki).
+    pub(crate) com_local: (f32, f32),
+    /// Punkty próbkowania kontaktu: środki odsłoniętych ścianek komórek
+    /// brzegowych (lokalnie, metry od środka masy) + normalna na zewnątrz.
+    pub(crate) surface_points: Vec<(f32, f32, f32, f32)>,
+    /// Promień okręgu opisanego [komórki] — broad-phase.
     pub(crate) bounding_radius_cells: f32,
 
-    /// Środek masy, w KOMÓRKACH świata (ciągły).
+    /// Środek masy [komórki świata], ciągły.
     pub(crate) pos_x: f32,
     pub(crate) pos_y: f32,
-    /// Radiany, ciągły (NIE snapowany — tylko kształt użyty do kolizji/
-    /// renderu snapuje do najbliższej zdyskretyzowanej orientacji).
+    /// [rad]
     pub(crate) angle: f32,
+    /// [m/s], [rad/s]
     pub(crate) vel_x: f32,
     pub(crate) vel_y: f32,
     pub(crate) angular_vel: f32,
 
     pub(crate) mass_kg: f32,
     pub(crate) moment_of_inertia: f32,
+    /// Siła [N] i moment [N·m] od gazu/cieczy, policzone po kroku gazu i
+    /// działające przez cały następny tick.
+    pub(crate) force: (f32, f32),
+    pub(crate) torque: f32,
+    /// Opór płynu (kwadratowy): F = −K·|v|·v, τ = −K_ω·|ω|·ω — K liczone z
+    /// powierzchni bryły zanurzonej w cieczy/gazie (½·ρ·C_d·A).
+    pub(crate) drag_k: f32,
+    pub(crate) drag_k_ang: f32,
+    /// Bryła nieruchoma (nieskończona masa) — np. przykręcona do podłoża.
+    pub(crate) fixed: bool,
 
     pub(crate) sleep_ticks: u32,
     pub(crate) sleeping: bool,
 }
 
-/// Maks. jednoczesnych aktywnych brył — ten sam rząd co `MAX_FALLING_BODIES`.
-pub const MAX_ROTATING_BODIES: usize = 32;
+impl RotatingBody {
+    pub(crate) fn inv_mass(&self) -> f32 {
+        if self.fixed || self.mass_kg <= 0.0 { 0.0 } else { 1.0 / self.mass_kg }
+    }
+
+    pub(crate) fn inv_inertia(&self) -> f32 {
+        if self.fixed || self.moment_of_inertia <= 1e-12 { 0.0 } else { 1.0 / self.moment_of_inertia }
+    }
+
+    /// Punkt lokalny [m od środka masy] → świat [komórki].
+    pub(crate) fn local_to_world_cells(&self, lx: f32, ly: f32, cell_size: f32) -> (f32, f32) {
+        let (s, c) = self.angle.sin_cos();
+        (self.pos_x + (lx * c - ly * s) / cell_size, self.pos_y + (lx * s + ly * c) / cell_size)
+    }
+
+    /// Punkt świata [komórki] → lokalny [m od środka masy].
+    pub(crate) fn world_cells_to_local(&self, wx: f32, wy: f32, cell_size: f32) -> (f32, f32) {
+        let (s, c) = self.angle.sin_cos();
+        let dx = (wx - self.pos_x) * cell_size;
+        let dy = (wy - self.pos_y) * cell_size;
+        (dx * c + dy * s, -dx * s + dy * c)
+    }
+
+    /// Czy punkt lokalny [m od środka masy] leży wewnątrz bryły; zwraca
+    /// indeks komórki.
+    pub(crate) fn cell_at_local(&self, lx: f32, ly: f32, cell_size: f32) -> Option<usize> {
+        let gx = (self.com_local.0 + lx / cell_size).round() as i32;
+        let gy = (self.com_local.1 + ly / cell_size).round() as i32;
+        let ix = gx - self.bmp_min.0;
+        let iy = gy - self.bmp_min.1;
+        if ix < 0 || iy < 0 || ix >= self.bmp_w || iy >= self.bmp_h {
+            return None;
+        }
+        let v = self.bmp[(iy * self.bmp_w + ix) as usize];
+        (v >= 0).then_some(v as usize)
+    }
+
+    /// Wektor obrócony z układu bryły do świata.
+    pub(crate) fn rotate(&self, x: f32, y: f32) -> (f32, f32) {
+        let (s, c) = self.angle.sin_cos();
+        (x * c - y * s, x * s + y * c)
+    }
+
+    /// Prędkość punktu bryły o ramieniu r [m, w świecie] względem środka masy.
+    pub(crate) fn point_velocity(&self, rx: f32, ry: f32) -> (f32, f32) {
+        (self.vel_x - self.angular_vel * ry, self.vel_y + self.angular_vel * rx)
+    }
+}
+
+/// Maks. jednoczesnych brył.
+pub const MAX_ROTATING_BODIES: usize = 64;
 /// Maks. komórek na bryłę.
-pub const MAX_ROTATING_BODY_CELLS: usize = 2_000;
+pub const MAX_ROTATING_BODY_CELLS: usize = 4_000;
 
-pub const TERMINAL_VELOCITY_M_S: f32 = 15.0;
-pub const MAX_ANGULAR_VELOCITY_RAD_S: f32 = 20.0;
-/// Tłumienie liniowe/kątowe na tick — patrz "Świadome uproszczenia" wyżej.
-pub const LINEAR_DAMPING: f32 = 0.995;
-pub const ANGULAR_DAMPING: f32 = 0.98;
-/// Restytucja (0 = niesprężyste, 1 = w pełni sprężyste) przy zderzeniu z
-/// terenem — niska wartość: gruz/koło nie powinno odbijać się jak piłka.
-pub const RESTITUTION: f32 = 0.15;
+/// Podkroki fizyki brył na tick (więzy i kontakty liczone w każdym).
+pub const BODY_SUBSTEPS: usize = 8;
+/// Iteracje solvera impulsów na podkrok.
+pub const SOLVER_ITERATIONS: usize = 10;
+/// Współczynnik oporu ścianki bryły w płynie (płaska ścianka ⟂ przepływu).
+pub const DRAG_COEFFICIENT: f32 = 1.0;
+/// Współczynnik tarcia Coulomba w kontaktach.
+pub const CONTACT_FRICTION: f32 = 0.5;
+/// Restytucja kontaktów (0 = niesprężyste).
+pub const RESTITUTION: f32 = 0.1;
+/// Poniżej tej prędkości zderzenia [m/s] restytucja jest pomijana
+/// (zapobiega drganiu spoczywających brył).
+pub const RESTITUTION_THRESHOLD_M_S: f32 = 0.5;
+/// Korekcja pozycji (Baumgarte): ułamek błędu usuwany na podkrok.
+pub const BAUMGARTE: f32 = 0.2;
+/// Dopuszczalne wnikanie bez korekcji [m].
+pub const PENETRATION_SLOP_M: f32 = 0.005;
 
-pub const SLEEP_LINEAR_SPEED_M_S: f32 = 0.05;
-pub const SLEEP_ANGULAR_SPEED_RAD_S: f32 = 0.05;
-pub const SLEEP_TICKS: u32 = 30;
+pub const SLEEP_LINEAR_SPEED_M_S: f32 = 0.02;
+pub const SLEEP_ANGULAR_SPEED_RAD_S: f32 = 0.02;
+pub const SLEEP_TICKS: u32 = 60;
