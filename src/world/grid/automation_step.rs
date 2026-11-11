@@ -34,6 +34,12 @@ impl Grid {
 
     pub fn remove_automation_rule(&mut self, idx: usize) {
         if idx < self.automation_rules.len() {
+            // Usunięta reguła silnika przegubu nie może zostawić go włączonego.
+            if let Actuator::JointMotor { joint, .. } = self.automation_rules[idx].actuator {
+                if self.automation_prev[idx] {
+                    self.set_joint_motor(joint, None);
+                }
+            }
             self.automation_rules.remove(idx);
             self.automation_prev.remove(idx);
         }

@@ -54,7 +54,11 @@ const CRANK_R: f32 = 12.0;
 const ROD_L: f32 = 36.0;
 const BORE_X0: usize = 111; // wnętrze cylindra x = 111..=130
 const BORE_W: usize = 20;
-const MAX_RPM: f32 = 150.0;
+/// Regulator obrotów: wtrysk tylko poniżej tej prędkości.
+const MAX_RPM: f32 = 300.0;
+/// Obciążenie wału (silnik "napędza hamulec"): moment tarcia łożyska [N·m].
+/// Z obciążeniem silnik zapala prawie w każdym cyklu przy ~300 obr/min.
+const CRANK_LOAD_NM: f32 = 600.0;
 
 fn rect(g: &mut Grid, x0: usize, y0: usize, x1: usize, y1: usize, m: Material) {
     for y in y0..=y1 {
@@ -179,7 +183,7 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         }
     }
     let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("koło zamachowe");
-    let crank_joint = g.add_revolute_joint(None, flywheel, (CX, CY), None, 100.0).expect("łożysko wału");
+    let crank_joint = g.add_revolute_joint(None, flywheel, (CX, CY), None, CRANK_LOAD_NM).expect("łożysko wału");
 
     // Tłok 20×4 komórki, środek masy na sworzniu.
     let mut piston_cells = Vec::new();
@@ -226,7 +230,9 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
                 angle,
                 ThresholdMode::Window { from: 10.0, to: 160.0 },
                 0.0,
-                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 1.0, rail_pressure_bar: 3.0 },
+                // 4 mm²: ok. stechiometryczna mieszanka w cylindrze (1 mm² dawało
+                // φ ≈ 0,3 — zbyt ubogo, płomień od iskry gasł).
+                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 4.0, rail_pressure_bar: 3.0 },
                 governor,
             ));
             g.add_automation_rule(rule(

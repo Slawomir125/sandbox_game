@@ -61,13 +61,22 @@ impl Grid {
         for ch in c.iter_mut() {
             *ch += (235.0 - *ch) * fog;
         }
-        // Świecenie: gorący gaz od ~800 K, płomień (duża moc spalania) jaśniej.
-        if t > 800.0 {
+        // Świecenie: gorący gaz od ~700 K (ciemnoczerwony → żółtobiały przy
+        // ~2000 K i więcej), wyraźnie widoczny w cylindrze po zapłonie.
+        if t > 700.0 {
             let glow_t = crate::materials::tint_with_heat([0, 0, 0, 255], t);
-            let flame = (self.heat_release[i] / 2.0e7).min(1.0);
-            let k = (((t - 800.0) / 1400.0).min(1.0) * 0.6 + flame * 0.4).min(1.0);
+            let k = ((t - 700.0) / 900.0).clamp(0.0, 1.0) * 0.95;
             for (ch, &gl) in c.iter_mut().zip(glow_t.iter()) {
                 *ch += (gl as f32 - *ch) * k;
+            }
+        }
+        // Front płomienia (komórki, w których właśnie trwa reakcja): jaskrawy
+        // pomarańczowo-żółty, niezależnie od temperatury.
+        if self.heat_release[i] > 1.0e5 {
+            let flame = (self.heat_release[i] / 5.0e6).sqrt().clamp(0.35, 1.0);
+            let fc = [255.0, 190.0, 60.0];
+            for (ch, f) in c.iter_mut().zip(fc) {
+                *ch += (f - *ch) * flame;
             }
         }
         [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255]

@@ -2710,3 +2710,101 @@ fn engine_gas_stays_physical() {
     }
     println!("worst |u| = {worst:.0} m/s, avg substeps {:.2}", subs as f64 / 300.0);
 }
+
+#[test]
+#[ignore]
+fn tune_otto_firing_rate() {
+    use crate::simulation::automation::Actuator;
+    // Strojenie dema: GATE (obr/min), NOZZLE (mm²), LOAD (N·m), TICKS —
+    // bez zmiennych środowiska używa wartości ze sceny.
+    let gate: Option<f32> = std::env::var("GATE").ok().and_then(|v| v.parse().ok());
+    let nozzle: Option<f32> = std::env::var("NOZZLE").ok().and_then(|v| v.parse().ok());
+    let ticks: usize = std::env::var("TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
+    let mut sc = crate::scenes::engine_otto();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let k = g.automation_rules().iter().position(|r| matches!(r.actuator, Actuator::Injector { .. })).unwrap();
+    {
+        let r = g.automation_rule_mut(k).unwrap();
+        if let (Some(gt), Some(v)) = (&mut r.gate, gate) { gt.threshold = v; }
+        if let (Actuator::Injector { nozzle_area_mm2, .. }, Some(v)) = (&mut r.actuator, nozzle) { *nozzle_area_mm2 = v; }
+    }
+    if let Some(f) = std::env::var("LOAD").ok().and_then(|v| v.parse::<f32>().ok()) {
+        g.set_joint_friction(sc.crank_joint, f);
+    }
+    let (mut fires, mut was_hot) = (0, false);
+    let a0 = g.body_kinematics(sc.flywheel).unwrap().2;
+    let mut line = String::new();
+    for t in 0..ticks {
+        if t == 200 {
+            let s = g.automation_rules().iter().position(|r| matches!(r.actuator, Actuator::JointMotor { .. })).unwrap();
+            g.remove_automation_rule(s);
+        }
+        g.step(1.0 / 60.0);
+        let tmax = (111..=130).flat_map(|x| (135..180).map(move |y| (x, y))).filter(|&(x, y)| g.gas_open(g.idx(x, y))).map(|(x, y)| g.temperature_at(x, y)).fold(0.0f32, f32::max);
+        let hot = tmax > 1800.0;
+        if hot && !was_hot { fires += 1; line += &format!(" F@{t}"); }
+        {
+            let ang = g.body_kinematics(sc.flywheel).unwrap().2.to_degrees().rem_euclid(720.0);
+            if ang >= 330.0 && ang < 345.0 && t >= 200 && t < 700 {
+                // Mieszanka w cylindrze nad tłokiem i przy świecy.
+                let ptop = g.rotating_bodies[sc.piston].pos_y - 2.0;
+                let (mut fv, mut fm, mut o2, mut n) = (0.0f32, 0.0f32, 0.0f32, 0);
+                for x in 111..=130 { for y in 140..(ptop as usize) {
+                    let i = g.idx(x, y); if !g.gas_open(i) { continue; }
+                    fv += g.gas[i][Species::Gasoline as usize]; fm += g.gas[i][Species::GasolineMist as usize]; o2 += g.gas[i][Species::O2 as usize]; n += 1;
+                }}
+                let phi_v = fv / (o2 / 0.233) * 15.1;
+                let phi_m = fm / (o2 / 0.233) * 15.1;
+                let pi = g.idx(120, 145);
+                let plug_phi = g.gas[pi][Species::Gasoline as usize] / (g.gas[pi][Species::O2 as usize] / 0.233).max(1e-9) * 15.1;
+                line += &format!("\n   spark t={t} ang={ang:.0} cyl cells={n} phi_vapor={phi_v:.2} phi_mist={phi_m:.2} plug_phi={plug_phi:.2} T={:.0} p={:.1}bar", g.temperature_at(120, 145), g.absolute_pressure_at(120, 145) / 1e5);
+            }
+        }
+        was_hot = hot;
+        if t % 100 == 99 {
+            let (_, _, a, w) = g.body_kinematics(sc.flywheel).unwrap();
+            let fuel: f32 = (0..g.material.len()).filter(|&i| g.gas_open(i)).map(|i| g.gas[i][Species::Gasoline as usize] + g.gas[i][Species::GasolineMist as usize]).sum::<f32>() * combustion::CELL_VOLUME_M3;
+            let region = |x0: usize, x1: usize, y0: usize, y1: usize| -> (f32, f32) {
+                let (mut v, mut m) = (0.0, 0.0);
+                for x in x0..=x1 { for y in y0..=y1 { let i = g.idx(x, y); if g.gas_open(i) { v += g.gas[i][Species::Gasoline as usize]; m += g.gas[i][Species::GasolineMist as usize]; } } }
+                (v * combustion::CELL_VOLUME_M3, m * combustion::CELL_VOLUME_M3)
+            };
+            let liquid = (0..g.material.len()).filter(|&i| g.material[i] == Material::Gasoline).count();
+            line += &format!("\n   intake duct vap/mist={:?} cyl={:?} exhaust duct={:?} above_y100={:?} liquid_cells={liquid}", region(113, 116, 100, 139), region(111, 130, 140, 180), region(125, 128, 100, 139), region(0, 239, 0, 99));
+            line += &format!("\n t={t} rpm={:.0} cycles={:.1} fuel_gas={:.4}kg", w * 60.0 / std::f32::consts::TAU, (a - a0) / (4.0 * std::f32::consts::PI), fuel);
+        }
+    }
+    let a = g.body_kinematics(sc.flywheel).unwrap().2;
+    println!("GATE={gate:?} NOZZLE={nozzle:?}: fires={fires} cycles={:.1}{line}", (a - a0) / (4.0 * std::f32::consts::PI));
+}
+
+/// Zapłon jest widoczny w obrazie: podczas spalania w cylindrze pojawiają
+/// się jasne (żółto-pomarańczowe) piksele (wolny, --ignored).
+#[test]
+#[ignore]
+fn combustion_is_visible_in_render() {
+    let mut sc = crate::scenes::engine_otto();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let (vw, vh) = (240usize, 135usize);
+    let cam = (0usize, 80usize);
+    let mut buf = vec![0u8; vw * vh * 4];
+    let mut best = 0usize;
+    for _ in 0..140 {
+        g.step(1.0 / 60.0);
+        g.render_rgba_viewport(&mut buf, cam.0, cam.1, vw, vh);
+        let mut bright = 0;
+        for y in 135..180 {
+            for x in 111..=130 {
+                let i = ((y - cam.1) * vw + x) * 4;
+                if buf[i] > 230 && buf[i + 1] > 140 {
+                    bright += 1;
+                }
+            }
+        }
+        best = best.max(bright);
+    }
+    println!("max bright cylinder pixels = {best}");
+    assert!(best > 40, "combustion should light up the cylinder, got {best} bright pixels");
+}
