@@ -45,7 +45,8 @@ const MOLECULAR_DIFFUSIVITY: f32 = 2.0e-5;
 const TURBULENT_SCHMIDT: f32 = 0.7;
 /// Docelowa liczba Couranta dla transportu (2D, nierozdzielony MUSCL).
 const TRANSPORT_CFL: f32 = 0.45;
-const MAX_TRANSPORT_SUBSTEPS: usize = 1024;
+/// Maks. poziom transportu wielotempowego (2^10 = 1024 podkroki).
+const MAX_TRANSPORT_LEVEL: u32 = 10;
 /// Poniżej tego ułamka otwartej objętości komórka (zajęta prawie w całości
 /// przez bryłę) jest dla gazu zamknięta.
 pub(super) const PHI_MIN: f32 = 0.05;
@@ -1185,20 +1186,33 @@ impl Grid {
         let mut max_vel = 0.0f32;
         for y in y0..y1 {
             for x in 0..=w {
-                if Self::u_face_active(&self.process_mask, w, x, y) {
+                if Self::u_face_active(&self.process_mask, w, x, y) && Self::u_face_open(&self.open_gas_scratch, w, x, y) {
                     max_vel = max_vel.max(self.face_u[self.u_idx(x, y)].abs());
                 }
             }
         }
         for y in y0..(y1 + 1).min(h + 1) {
             for x in 0..w {
-                if Self::v_face_active(&self.process_mask, w, h, x, y) {
+                if Self::v_face_active(&self.process_mask, w, h, x, y) && Self::v_face_open(&self.open_gas_scratch, w, h, x, y) {
                     max_vel = max_vel.max(self.face_v[self.v_idx(x, y)].abs());
                 }
             }
         }
-        let cfl_total = max_vel * dt / dx;
-        let n_sub = ((cfl_total / TRANSPORT_CFL).ceil() as usize).clamp(1, MAX_TRANSPORT_SUBSTEPS);
+        // Transport wielotempowy: ścianka o CFL (dla pełnego kroku) c dostaje
+        // poziom L = ⌈log₂(c/TRANSPORT_CFL)⌉ — 2^L podkroków; najszybsza
+        // wyznacza K i n_sub = 2^K. Ścianka poziomu L liczona co 2^(K−L)
+        // podkroków, na odpowiednio dłuższy czas. Każdy strumień trafia do
+        // obu komórek przy ściance — masa zachowana dokładnie.
+        let level_of = |vel: f32| -> u32 {
+            let c = vel.abs() * dt / dx;
+            if c <= TRANSPORT_CFL {
+                0
+            } else {
+                ((c / TRANSPORT_CFL).log2().ceil() as u32).min(MAX_TRANSPORT_LEVEL)
+            }
+        };
+        let k_max = level_of(max_vel);
+        let n_sub = 1usize << k_max;
         let dts = dt / n_sub as f32;
         let ratio = dts / dx;
 
@@ -1227,40 +1241,57 @@ impl Grid {
         let mut flux_v = std::mem::take(&mut self.pressure_scratch.flux_v);
         flux_u.resize((w + 1) * h, [0.0; NQ]);
         flux_v.resize(w * (h + 1), [0.0; NQ]);
-        // Transport dwutempowy: ścianki "wolne" (CFL ≤ TRANSPORT_CFL dla
-        // pełnego kroku) dostają strumień raz, na cały krok (w podkroku 0);
-        // ścianki "szybkie" (strugi w zaworach) — w każdym podkroku, a
-        // kolejne podkroki liczą się tylko w pasie wierszy wokół nich.
-        // Każdy strumień trafia do obu komórek przy ściance — masa zachowana.
-        let slow_vel = TRANSPORT_CFL * dx / dt;
-        let (mut fast_lo, mut fast_hi) = (usize::MAX, 0usize);
-        for y in y0..y1 {
-            for x in 0..=w {
-                if Self::u_face_active(&self.process_mask, w, x, y) && self.face_u[self.u_idx(x, y)].abs() > slow_vel {
-                    fast_lo = fast_lo.min(y);
-                    fast_hi = fast_hi.max(y + 1);
-                }
+        // Prostokąt (y0, y1, x0, x1) ścianek poziomu ≥ k, dla k ≥ 1.
+        let mut rects = [(usize::MAX, 0usize, usize::MAX, 0usize); MAX_TRANSPORT_LEVEL as usize + 1];
+        let mut mark = |rects: &mut [(usize, usize, usize, usize)], lvl: u32, ylo: usize, yhi: usize, xlo: usize, xhi: usize| {
+            for r in rects.iter_mut().take(lvl as usize + 1).skip(1) {
+                r.0 = r.0.min(ylo);
+                r.1 = r.1.max(yhi);
+                r.2 = r.2.min(xlo);
+                r.3 = r.3.max(xhi);
             }
-        }
-        for y in y0..(y1 + 1).min(h + 1) {
-            for x in 0..w {
-                if Self::v_face_active(&self.process_mask, w, h, x, y) && self.face_v[self.v_idx(x, y)].abs() > slow_vel {
-                    fast_lo = fast_lo.min(y.saturating_sub(1));
-                    fast_hi = fast_hi.max(y + 1);
-                }
-            }
-        }
-        let (fs, fe) = if fast_lo == usize::MAX {
-            (0, 0)
-        } else {
-            (fast_lo.saturating_sub(3).max(ys), (fast_hi + 3).min(ye))
         };
-        for sub in 0..n_sub {
-            let (rs, re) = if sub == 0 { (ys, ye) } else { (fs, fe) };
-            if rs >= re {
-                break;
+        if k_max > 0 {
+            for y in y0..y1 {
+                for x in 0..=w {
+                    if Self::u_face_active(&self.process_mask, w, x, y) && Self::u_face_open(&self.open_gas_scratch, w, x, y) {
+                        let l = level_of(self.face_u[self.u_idx(x, y)]);
+                        if l > 0 {
+                            mark(&mut rects, l, y, y + 1, x.saturating_sub(1), x + 1);
+                        }
+                    }
+                }
             }
-            let slow_scale = n_sub as f32;
+            for y in y0..(y1 + 1).min(h + 1) {
+                for x in 0..w {
+                    if Self::v_face_active(&self.process_mask, w, h, x, y) && Self::v_face_open(&self.open_gas_scratch, w, h, x, y) {
+                        let l = level_of(self.face_v[self.v_idx(x, y)]);
+                        if l > 0 {
+                            mark(&mut rects, l, y.saturating_sub(1), y + 1, x, x + 1);
+                        }
+                    }
+                }
+            }
+        }
+        // Margines 3: szablon MUSCL sięga 2 komórek, a ścianki na brzegu
+        // prostokąta mają niższy poziom (w tym podkroku nieliczone).
+        for r in rects.iter_mut() {
+            if r.0 == usize::MAX {
+                *r = (0, 0, 0, 0);
+            } else {
+                *r = (r.0.saturating_sub(3).max(ys), (r.1 + 3).min(ye), r.2.saturating_sub(3), (r.3 + 3).min(w));
+            }
+        }
+        if std::env::var_os("SBX_TRACE_TRANSPORT").is_some() {
+            let areas: Vec<usize> = rects.iter().take(k_max as usize + 1).skip(1).map(|r| (r.1 - r.0) * (r.3 - r.2)).collect();
+            eprintln!("transport n_sub={n_sub} rows {ys}..{ye} rect areas {areas:?} vmax={max_vel:.1}");
+        }
+        for sub in 0..n_sub {
+            let k_min = if sub == 0 { 0 } else { k_max - sub.trailing_zeros() };
+            let (rs, re, xa, xb) = if k_min == 0 { (ys, ye, 0, w) } else { rects[k_min as usize] };
+            if rs >= re || xa >= xb {
+                continue;
+            }
             // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.
             {
                 let ps = &mut self.pressure_scratch;
@@ -1269,6 +1300,10 @@ impl Grid {
                 let (state_ref, phi_ref) = (&ps.state, &ps.phi_old);
                 ps.phys[rs * w..re * w].par_iter_mut().enumerate().for_each(|(k, out)| {
                     let i = rs * w + k;
+                    let x = i % w;
+                    if x < xa || x >= xb {
+                        return;
+                    }
                     let f = phi_ref[i].max(PHI_MIN);
                     for q in 0..NQ {
                         out[q] = state_ref[i][q] / f;
@@ -1302,20 +1337,21 @@ impl Grid {
                 .enumerate()
                 .for_each(|(ly, row)| {
                     let y = rs + ly;
-                    for (x, out) in row.iter_mut().enumerate() {
+                    for (x, out) in row.iter_mut().enumerate().take(xb + 1).skip(xa) {
                         if !Self::u_face_active(pm, w, x, y) || !Self::u_face_open(open, w, x, y) {
                             *out = [0.0; NQ];
                             continue;
                         }
                         let vel = fu[y * (w + 1) + x];
-                        let slow = vel.abs() <= slow_vel;
-                        if slow && sub > 0 {
+                        let lvl = level_of(vel);
+                        if lvl < k_min {
                             *out = [0.0; NQ];
                             continue;
                         }
+                        let stride = (1usize << (k_max - lvl)) as f32;
                         let (xi, yi) = (x as isize, y as isize);
-                        let a = Self::u_aperture(phi, w, x, y) * if slow { slow_scale } else { 1.0 };
-                        let cfl = vel * ratio * if slow { slow_scale } else { 1.0 };
+                        let a = Self::u_aperture(phi, w, x, y) * stride;
+                        let cfl = vel * ratio * stride;
                         *out = Self::muscl_flux(
                             phys, amb_ref,
                             cell(xi - 2, yi), cell(xi - 1, yi), cell(xi, yi), cell(xi + 1, yi),
@@ -1333,20 +1369,21 @@ impl Grid {
                 .enumerate()
                 .for_each(|(ly, row)| {
                     let y = rs + ly;
-                    for (x, out) in row.iter_mut().enumerate() {
+                    for (x, out) in row.iter_mut().enumerate().take(xb).skip(xa) {
                         if !Self::v_face_active(pm, w, h, x, y) || !Self::v_face_open(open, w, h, x, y) {
                             *out = [0.0; NQ];
                             continue;
                         }
                         let vel = fv[y * w + x];
-                        let slow = vel.abs() <= slow_vel;
-                        if slow && sub > 0 {
+                        let lvl = level_of(vel);
+                        if lvl < k_min {
                             *out = [0.0; NQ];
                             continue;
                         }
+                        let stride = (1usize << (k_max - lvl)) as f32;
                         let (xi, yi) = (x as isize, y as isize);
-                        let a = Self::v_aperture(phi, w, h, x, y) * if slow { slow_scale } else { 1.0 };
-                        let cfl = vel * ratio * if slow { slow_scale } else { 1.0 };
+                        let a = Self::v_aperture(phi, w, h, x, y) * stride;
+                        let cfl = vel * ratio * stride;
                         *out = Self::muscl_flux(
                             phys, amb_ref,
                             cell(xi, yi - 2), cell(xi, yi - 1), cell(xi, yi), cell(xi, yi + 1),
@@ -1368,7 +1405,7 @@ impl Grid {
                 let mut lim = std::mem::take(&mut self.pressure_scratch.lim);
                 lim[rs * w..re * w].par_chunks_mut(w).enumerate().for_each(|(ly, row)| {
                     let y = rs + ly;
-                    for (x, l) in row.iter_mut().enumerate() {
+                    for (x, l) in row.iter_mut().enumerate().take(xb).skip(xa) {
                         let i = y * w + x;
                         *l = [1.0; NQ];
                         if !open[i] {
@@ -1397,7 +1434,7 @@ impl Grid {
                 .enumerate()
                 .for_each(|(ly, row)| {
                     let y = rs + ly;
-                    for (x, out) in row.iter_mut().enumerate() {
+                    for (x, out) in row.iter_mut().enumerate().take(xb).skip(xa) {
                         let i = y * w + x;
                         *out = state[i];
                         if !open[i] {
@@ -1435,7 +1472,9 @@ impl Grid {
                 });
             let ps = &mut self.pressure_scratch;
             let (st, stn) = (&mut ps.state, &ps.state_new);
-            st[rs * w..re * w].copy_from_slice(&stn[rs * w..re * w]);
+            for y in rs..re {
+                st[y * w + xa..y * w + xb].copy_from_slice(&stn[y * w + xa..y * w + xb]);
+            }
         }
         self.pressure_scratch.flux_u = flux_u;
         self.pressure_scratch.flux_v = flux_v;

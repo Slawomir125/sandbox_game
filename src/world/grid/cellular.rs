@@ -297,8 +297,7 @@ impl Grid {
         let (xi, yi) = (x as isize, y as isize);
 
         // Spada pionowo
-        let below = self.material_i(xi, yi + 1);
-        if Self::can_displace(m, below) {
+        if self.target_open(m, xi, yi + 1) {
             self.swap_all(xi, yi, xi, yi + 1);
             return;
         }
@@ -308,8 +307,7 @@ impl Grid {
 
         // Skok po skosie
         for dx in [dx1, dx2] {
-            let target = self.material_i(xi + dx, yi + 1);
-            if Self::can_displace(m, target) {
+            if self.target_open(m, xi + dx, yi + 1) {
                 self.swap_all(xi, yi, xi + dx, yi + 1);
                 return;
             }
@@ -325,9 +323,8 @@ impl Grid {
             let mut moved = false;
             for reach in 1..=max_spread {
                 let tx = xi + dx * reach;
-                let tm = self.material_i(tx, yi);
-                if !Self::open_for_movers(tm) { break; } // zablokowane — nie przelatujemy przez ściany
-                if reach == max_spread || !Self::open_for_movers(self.material_i(tx + dx, yi)) {
+                if !self.target_open_gas(tx, yi) { break; } // zablokowane — nie przelatujemy przez ściany ani bryły
+                if reach == max_spread || !self.target_open_gas(tx + dx, yi) {
                     // To jest najdalszy osiągalny pusty cel (albo granica skanu)
                     self.swap_all(xi, yi, tx, yi);
                     moved = true;
@@ -353,8 +350,7 @@ impl Grid {
         if !is_solid_granule { return; }
 
         let (xi, yi) = (x as isize, y as isize);
-        let below = self.material_i(xi, yi + 1);
-        if Self::can_displace(m, below) {
+        if self.target_open(m, xi, yi + 1) {
             self.swap_all(xi, yi, xi, yi + 1);
             return;
         }
@@ -363,8 +359,7 @@ impl Grid {
         let (dx1, dx2) = if prefer_left { (-1isize, 1isize) } else { (1isize, -1isize) };
 
         for dx in [dx1, dx2] {
-            let target = self.material_i(xi + dx, yi + 1);
-            if Self::can_displace(m, target) {
+            if self.target_open(m, xi + dx, yi + 1) {
                 self.swap_all(xi, yi, xi + dx, yi + 1);
                 return;
             }
@@ -394,6 +389,26 @@ impl Grid {
         properties(m).is_gas && m != Material::ValveOpen
     }
 
+    /// Czy komórka (x, y) przyjmie poruszający się materiał: wolno ją wyprzeć
+    /// i nie leży pod bryłą (bryła jest dla cieczy/sypkich ścianą — inaczej
+    /// ciecz wpadałaby pod bryłę, a pusty gaz spod bryły trafiał w otwarte
+    /// powietrze jako próżnia).
+    fn target_open(&self, mover: Material, x: isize, y: isize) -> bool {
+        Self::can_displace(mover, self.material_i(x, y)) && !self.body_masked(x, y)
+    }
+
+    fn target_open_gas(&self, x: isize, y: isize) -> bool {
+        Self::open_for_movers(self.material_i(x, y)) && !self.body_masked(x, y)
+    }
+
+    fn body_masked(&self, x: isize, y: isize) -> bool {
+        if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
+            return false;
+        }
+        let i = y as usize * self.width + x as usize;
+        self.rotating_body_mask[i] || self.falling_body_mask[i]
+    }
+
     pub(super) fn can_displace(mover: Material, other: Material) -> bool {
         if properties(other).is_gas {
             return Self::open_for_movers(other);
@@ -412,6 +427,9 @@ impl Grid {
         self.gas.swap(i1, i2);
         self.fuel_fraction.swap(i1, i2);
         self.pressure.swap(i1, i2);
+        // Ciśnienie z rozwiązania wędruje z gazem — siły na bryły czytają je
+        // także w uśpionych chunkach, gdzie krok gazu go nie odświeża.
+        self.pressure_solved.swap(i1, i2);
         self.latent_energy_buffer.swap(i1, i2);
         self.composition.swap(i1, i2);
         self.ignition_progress.swap(i1, i2);

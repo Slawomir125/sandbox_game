@@ -22,7 +22,9 @@ use crate::simulation::automation::{Actuator, AutomationRule, Gate, Sensor, Thre
 use crate::simulation::rotating_body::RotatingBodyCellSpec;
 use crate::world::grid::Grid;
 
-pub const WORLD_W: usize = 480;
+/// Szerokość świata scen silnika = szerokość widoku (silnik na środku, x = 120,5);
+/// dalsze pole powietrza tylko kosztowałoby czas solvera gazu.
+pub const WORLD_W: usize = 240;
 pub const WORLD_H: usize = 270;
 
 /// Wynik budowy sceny silnika: siatka + indeksy kluczowych elementów.

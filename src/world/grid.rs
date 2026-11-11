@@ -516,10 +516,10 @@ impl Grid {
                 if len < 1e-6 {
                     continue;
                 }
-                let (wnx, wny) = b.rotate(nx / len, ny / len);
+                let _ = (nx, ny);
                 let (rx, ry) = b.rotate(lx, ly);
                 let (vx, vy) = b.point_velocity(rx, ry);
-                v_max = v_max.max((vx * wnx + vy * wny).abs());
+                v_max = v_max.max((vx * vx + vy * vy).sqrt());
             }
         }
         ((v_max * dt / (BODY_MAX_SHIFT_CELLS * cs)).ceil() as usize).clamp(1, MAX_SUBSTEPS)

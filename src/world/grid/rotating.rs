@@ -740,10 +740,11 @@ impl Grid {
     /// (1−f_new)·V.
     fn on_body_fraction_changed(&mut self, i: usize, f_old: f32, f_new: f32, displace: bool) {
         let m = self.material[i];
-        if is_liquid(m) && f_new >= 0.5 {
-            self.displace_liquid_from(i);
-            return;
-        }
+        // Ciecz pod bryłą zostaje na miejscu (zamrożona, dopóki bryła jej
+        // nie odsłoni): wypór liczy się z ciśnienia hydrostatycznego wokół
+        // bryły, więc przesuwanie cieczy nie jest potrzebne, a wcześniejsze
+        // "wypychanie" teleportowało wodę nad powierzchnię i zostawiało pod
+        // bryłą próżnię.
         if !properties(m).is_gas {
             return;
         }
@@ -905,25 +906,6 @@ impl Grid {
             }
         }
         out
-    }
-
-    /// Bryła weszła w ciecz: ciecz przesuwa się do najbliższej wolnej
-    /// komórki gazu (najpierw w górę) — objętość zachowana.
-    fn displace_liquid_from(&mut self, i: usize) {
-        let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
-        for r in 1..=4isize {
-            for (dx, dy) in [(0, -r), (-r, 0), (r, 0), (-r, -r), (r, -r), (0, r)] {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
-                    continue;
-                }
-                let n = ny as usize * self.width + nx as usize;
-                if self.gas_open(n) && !self.rotating_body_mask[n] {
-                    self.swap_all(x, y, nx, ny);
-                    return;
-                }
-            }
-        }
     }
 
     /// Siły i momenty od gazu i cieczy na każdą bryłę:

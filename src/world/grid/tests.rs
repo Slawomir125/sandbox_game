@@ -1920,17 +1920,19 @@ fn wooden_block_floats_in_water() {
     // Zanurzony całkowicie, głęboko pod powierzchnią.
     let b = g.spawn_rotating_body(17.0, 32.0, cells).expect("klocek");
     let y_start = g.rotating_bodies[b].pos_y;
+    // Pełny krok (z podziałem ticku przy szybkim ruchu bryły).
+    let mut y_min = y_start;
     for _ in 0..600 {
-        g.begin_tick();
-        g.step_pressure(1.0 / 60.0);
-        g.step_rotating_bodies(1.0 / 60.0);
-        for _ in 0..3 {
-            g.step_gravity_liquid();
-        }
-        g.end_tick();
+        g.step(1.0 / 60.0);
+        y_min = y_min.min(g.rotating_bodies[b].pos_y);
     }
-    let y_end = g.rotating_bodies[b].pos_y;
+    let rb = &g.rotating_bodies[b];
+    let y_end = rb.pos_y;
     assert!(y_end < y_start - 3.0, "klocek powinien wypłynąć w górę: {y_start} → {y_end}");
+    // Drewno (ρ≈0,6 g/cm³) pływa: środek przy powierzchni (y = 25), nie
+    // wystrzeliwuje w powietrze.
+    assert!(y_min > 20.0, "klocek nie powinien wyskoczyć z wody: min y = {y_min}");
+    assert!((rb.vel_x.powi(2) + rb.vel_y.powi(2)).sqrt() < 0.5, "klocek powinien się uspokoić: v=({}, {})", rb.vel_x, rb.vel_y);
 }
 
 // ── M5: elementy silnika ────────────────────────────────────────────
@@ -2512,5 +2514,68 @@ fn debug_body_speeds() {
             let s: Vec<String> = g.rotating_bodies.iter().map(|b| format!("v=({:.2},{:.2}) w={:.2} pts={}", b.vel_x, b.vel_y, b.angular_vel, b.surface_points.len())).collect();
             println!("t={t} subs={} {:?}", g.body_substeps_needed(1.0 / 60.0), s);
         }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_velocity_spikes() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    for t in 0..200 {
+        g.step(1.0 / 60.0);
+        let w = g.width;
+        let mut best = (0.0f32, 0usize, 0usize, 'u');
+        for y in 0..g.height { for x in 0..=w { let v = g.face_u[y * (w + 1) + x].abs(); if v > best.0 { best = (v, x, y, 'u'); } } }
+        for y in 0..=g.height { for x in 0..w { let v = g.face_v[y * w + x].abs(); if v > best.0 { best = (v, x, y, 'v'); } } }
+        if best.0 > 300.0 || t % 20 == 0 {
+            let (v, x, y, d) = best;
+            let cx = x.min(w - 1); let cy = y.min(g.height - 1);
+            let i = g.idx(cx, cy);
+            println!("t={t} |{d}|max={v:.0} at ({x},{y}) mat={:?} phi={:.2} T={:.0} p={:.0} body_frac={:.2}", g.material[i], g.cell_phi(i), g.temperature[i], g.pressure[i], g.body_fraction[i]);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_float_velocities() {
+    let mut g = closed_box(40, 40);
+    for y in 25..39 { for x in 1..39 { g.set_material(x, y, Material::Water); } }
+    let mut cells = Vec::new();
+    for dx in 0..6 { for dy in 0..4 {
+        cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 });
+    } }
+    let b = g.spawn_rotating_body(17.0, 32.0, cells).expect("klocek");
+    for t in 0..200 {
+        let subs = g.body_substeps_needed(1.0 / 60.0);
+        g.step(1.0 / 60.0);
+        if (36..=38).contains(&t) {
+            for y in 20..28 {
+                let row: Vec<String> = (15..25).map(|x| { let i = g.idx(x, y);
+                    let m = g.material[i]; let c = if crate::materials::is_liquid(m) { 'W' } else if g.gas_open(i) { 'g' } else { '#' };
+                    format!("{c}{:>4.0}/{:.1}", g.pressure_solved[i] / 1000.0, g.body_fraction[i]) }).collect();
+                println!("  y={y}: {}", row.join(" "));
+            }
+        }
+        if (28..=40).contains(&t) { for x in [18usize, 19] { let i = g.idx(x, 24); println!("  cell({x},24) f={:.2} phi_prev={:.2} T={:.0} p={:.0} gas={:?}", g.body_fraction[i], g.phi_prev[i], g.temperature[i], g.pressure[i], g.gas[i].iter().map(|v| (v * 1000.0).round() / 1000.0).collect::<Vec<_>>()); } }
+        { let mut worst = (0.0f32, 0usize); for i in 0..g.material.len() { if g.gas_open(i) { let d = (g.pressure[i] - 101325.0).abs(); if d > worst.0 { worst = (d, i); } } }
+          let wi = worst.1; println!("  worst dp={:.0} at ({},{}) f={:.2} phi_prev={:.2} mat={:?}", worst.0, wi % g.width, wi / g.width, g.body_fraction[wi], g.phi_prev[wi], g.material[wi]); }
+        { let m: f64 = (0..g.material.len()).filter(|&i| g.gas_open(i)).map(|i| species::total_density(&g.gas[i])).sum(); let mall: f64 = g.gas.iter().map(|q| species::total_density(q)).sum(); println!("  gasmass open={m:.3} all={mall:.3}"); }
+        { let rb = &g.rotating_bodies[b]; println!("tick {t} subs={subs} pos=({:.2},{:.2}) v=({:.2},{:.2}) w={:.2} F=({:.0},{:.0}) m={:.1}", rb.pos_x, rb.pos_y, rb.vel_x, rb.vel_y, rb.angular_vel, rb.force.0, rb.force.1, rb.mass_kg); }
+        let w = g.width;
+        let mut best = (0.0f32, 0usize, 0usize, 'u');
+        for y in 0..g.height { for x in 0..=w { let v = g.face_u[y * (w + 1) + x].abs(); if v > best.0 && x > 0 && x < w && g.gas_open(y*w+x-1) && g.gas_open(y*w+x) { best = (v, x, y, 'u'); } } }
+        for y in 1..g.height { for x in 0..w { let v = g.face_v[y * w + x].abs(); if v > best.0 && g.gas_open((y-1)*w+x) && g.gas_open(y*w+x) { best = (v, x, y, 'v'); } } }
+        if best.0 > 50.0 {
+            let (v, x, y, d) = best;
+            let i = g.idx(x.min(w-1), y.min(g.height-1));
+            let rb = &g.rotating_bodies[b];
+            println!("t={t} {d}={v:.0} at ({x},{y}) phi={:.2} p={:.0} T={:.0} body=({:.1},{:.1}) mats={:?}/{:?}", g.cell_phi(i), g.pressure[i], g.temperature[i], rb.pos_x, rb.pos_y, g.material[i], if d=='u' {g.material[i-1]} else {g.material[i-w]});
+        }
+    }
+    for y in 0..40 {
+        let row: String = (0..40).map(|x| { let i = g.idx(x, y); if g.rotating_body_mask[i] { 'B' } else if crate::materials::is_liquid(g.material[i]) { '~' } else if g.gas_open(i) { '.' } else { '#' } }).collect();
+        println!("map {row}");
     }
 }
