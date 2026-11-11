@@ -12,14 +12,15 @@
 /// Odczytuje ciągłą wartość ze świata. Jednostki zależą od typu: K dla
 /// temperatury, Pa dla ciśnienia, 0..1 dla poziomu cieczy, stopnie [0, 360)
 /// dla kąta bryły, obr/min dla prędkości obrotowej, komórki dla położenia.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Sensor {
     Temperature { x: usize, y: usize },
     Pressure { x: usize, y: usize },
     /// Ułamek komórek cieczy w pionowej kolumnie [y_top, y_bottom] pod x.
     LiquidLevel { x: usize, y_top: usize, y_bottom: usize },
-    /// Kąt bryły w stopniach [0, 360) — "czujnik położenia wału".
-    BodyAngle { body: usize },
+    /// Kąt bryły w stopniach [0, okres) — "czujnik położenia wału"; okres
+    /// 720° = czujnik wałka rozrządu (cykl czterosuwowy to dwa obroty).
+    BodyAngle { body: usize, period_deg: f32 },
     /// Prędkość obrotowa bryły [obr/min].
     BodyRpm { body: usize },
     /// Położenie środka masy bryły [komórki].
@@ -27,7 +28,7 @@ pub enum Sensor {
     BodyPositionY { body: usize },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Actuator {
     /// Zawór gazowy: aktywny = OTWARTY. Działa na całą spójną grupę komórek
     /// zaworu (Valve/ValveOpen) zawierającą (x, y).
@@ -46,7 +47,7 @@ pub enum Actuator {
     JointMotor { joint: usize, speed_rad_s: f32, max_torque: f32 },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ThresholdMode {
     /// Siłownik aktywny, gdy wartość czujnika > próg.
     ActivateAbove,
@@ -73,10 +74,22 @@ impl ThresholdMode {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Dodatkowy warunek reguły (AND): np. "wtrysk w oknie kątowym, ale tylko
+/// poniżej 120 obr/min" (regulator obrotów).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Gate {
+    pub sensor: Sensor,
+    pub threshold: f32,
+    pub mode: ThresholdMode,
+}
+
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AutomationRule {
     pub sensor: Sensor,
     pub threshold: f32,
     pub mode: ThresholdMode,
     pub actuator: Actuator,
+    /// Opcjonalny drugi warunek (oba muszą być spełnione).
+    #[serde(default)]
+    pub gate: Option<Gate>,
 }

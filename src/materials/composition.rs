@@ -3,7 +3,7 @@
 //! `simulation::species` i `world::grid::phase`; ten moduł trzyma tylko
 //! format składu i dane do wyświetlania.
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SubstanceId {
     Water,
     Ethanol,

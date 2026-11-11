@@ -79,6 +79,9 @@ pub(crate) struct PressureScratch {
     state_new: Vec<Q>,
     /// Stan fizyczny (na objętość otwartą) = stan / φ — do strumieni.
     phys: Vec<Q>,
+    /// Ogranicznik wypływu per komórka i składnik (≤ 1): strumienie
+    /// wypływające z komórki skalowane tak, żeby nie oddała więcej, niż ma.
+    lim: Vec<Q>,
     /// Ułamek otwartej objętości φ (1 − zajęcie przez bryły).
     pub(super) phi: Vec<f32>,
     flux_u: Vec<Q>,
@@ -108,6 +111,7 @@ impl PressureScratch {
             state: vec![[0.0; NQ]; n],
             state_new: vec![[0.0; NQ]; n],
             phys: vec![[0.0; NQ]; n],
+            lim: vec![[1.0; NQ]; n],
             phi: vec![1.0; n],
             flux_u: Vec::new(),
             flux_v: Vec::new(),
@@ -1232,6 +1236,38 @@ impl Grid {
                     }
                 });
             let (fuv, fvv) = (&flux_u, &flux_v);
+            // Ogranicznik dodatniości (zachowuje masę): wypływ z dawcy nie
+            // większy niż jego zawartość — przy silnej ekspansji komórka
+            // oddaje gaz wszystkimi ściankami naraz, a limit CFL pojedynczej
+            // ścianki tego nie gwarantuje.
+            {
+                let mut lim = std::mem::take(&mut self.pressure_scratch.lim);
+                lim[ys * w..ye * w].par_chunks_mut(w).enumerate().for_each(|(ly, row)| {
+                    let y = ys + ly;
+                    for (x, l) in row.iter_mut().enumerate() {
+                        let i = y * w + x;
+                        *l = [1.0; NQ];
+                        if !open[i] {
+                            continue;
+                        }
+                        let fl = &fuv[y * (w + 1) + x];
+                        let fr = &fuv[y * (w + 1) + x + 1];
+                        let fup = &fvv[y * w + x];
+                        let fdn = &fvv[(y + 1) * w + x];
+                        for k in 0..NQ {
+                            if !present_ref[k] {
+                                continue;
+                            }
+                            let out = ratio * (fr[k].max(0.0) + (-fl[k]).max(0.0) + fdn[k].max(0.0) + (-fup[k]).max(0.0));
+                            if out > state[i][k] && out > 0.0 {
+                                l[k] = (state[i][k] / out).max(0.0);
+                            }
+                        }
+                    }
+                });
+                self.pressure_scratch.lim = lim;
+            }
+            let lim = &self.pressure_scratch.lim;
             self.pressure_scratch.state_new[ys * w..ye * w]
                 .par_chunks_mut(w)
                 .enumerate()
@@ -1247,12 +1283,27 @@ impl Grid {
                         let fr = &fuv[y * (w + 1) + x + 1];
                         let fup = &fvv[y * w + x];
                         let fdn = &fvv[(y + 1) * w + x];
+                        // Skala strumienia = ogranicznik jego dawcy (strona
+                        // pod prąd); poza światem — atmosfera, bez limitu.
+                        let lim_at = |xx: isize, yy: isize, k: usize| -> f32 {
+                            if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
+                                1.0
+                            } else {
+                                lim[yy as usize * w + xx as usize][k]
+                            }
+                        };
+                        let (xi, yi) = (x as isize, y as isize);
                         for k in 0..NQ {
                             if !present_ref[k] {
                                 continue;
                             }
-                            out[k] -= ratio * (fr[k] - fl[k] + fdn[k] - fup[k]);
+                            let sl = fl[k] * if fl[k] > 0.0 { lim_at(xi - 1, yi, k) } else { lim[i][k] };
+                            let sr = fr[k] * if fr[k] > 0.0 { lim[i][k] } else { lim_at(xi + 1, yi, k) };
+                            let su = fup[k] * if fup[k] > 0.0 { lim_at(xi, yi - 1, k) } else { lim[i][k] };
+                            let sd = fdn[k] * if fdn[k] > 0.0 { lim[i][k] } else { lim_at(xi, yi + 1, k) };
+                            out[k] -= ratio * (sr - sl + sd - su);
                             if out[k] < 0.0 {
+                                // Tylko zaokrąglenia (ogranicznik gwarantuje ≥ 0).
                                 out[k] = 0.0;
                             }
                         }

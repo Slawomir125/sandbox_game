@@ -31,7 +31,7 @@ use crate::materials::Material;
 /// Ten sam typ służy jako publiczne wejście do `Grid::spawn_falling_body`
 /// (UI dostarcza listę zamalowanych komórek z sesji rysowania) i jako
 /// wewnętrzny format przechowywania — nie ma powodu do dwóch osobnych typów.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FallingBodyCellSpec {
     pub dx: i32,
     pub dy: i32,
@@ -48,6 +48,7 @@ pub struct FallingBodyCellSpec {
 /// tworzenia/mutacji to `Grid::spawn_falling_body`/`Grid::step_falling_bodies`,
 /// żeby niezmiennik "komórki bryły == to, co jest w grid.material w tej
 /// pozycji" nigdy nie mógł zostać złamany z zewnątrz.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FallingBody {
     pub(crate) cells: Vec<FallingBodyCellSpec>,
     /// Kotwica bryły w KOMÓRKACH (nie metrach), ciągła — komórka `cell` o

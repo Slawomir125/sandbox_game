@@ -1,0 +1,255 @@
+//! Sceny referencyjne (krok 6, M6): jednocylindrowe silniki czterosuwowe
+//! zbudowane wyłącznie z tych samych klocków, którymi dysponuje gracz
+//! (materiały, bryły, więzy, reguły automatyki). Służą jako dowód działania
+//! fizyki i testy akceptacyjne; gracz buduje własne.
+//!
+//! Wspólny układ (komórka = 5 cm):
+//! - cylinder pionowy, średnica 20 komórek (1 m), skok 24 (1.2 m),
+//!   korbowód 36 komórek, wał w (120.5, 200),
+//! - koło zamachowe z czopem korby (bryła na przegubie ze światem, z
+//!   tarciem łożyska), tłok (bryła na prowadnicy, tarcie pierścieni),
+//!   korbowód (więz odległości),
+//! - głowica z zaworem dolotowym i wydechowym, kanały do atmosfery,
+//! - układ paliwowy: odpowietrzany zbiornik → przewód grawitacyjny →
+//!   pompowtryskiwacz,
+//! - "ECU": reguły automatyki na czujniku kąta wału o okresie 720°
+//!   (wałek rozrządu), z regulatorem obrotów (wtrysk tylko poniżej
+//!   limitu — jak w starych silnikach stacjonarnych "hit-and-miss") i
+//!   rozrusznikiem (silnik przegubu wału poniżej 40 obr/min).
+
+use crate::materials::Material;
+use crate::simulation::automation::{Actuator, AutomationRule, Gate, Sensor, ThresholdMode};
+use crate::simulation::rotating_body::RotatingBodyCellSpec;
+use crate::world::grid::Grid;
+
+pub const WORLD_W: usize = 480;
+pub const WORLD_H: usize = 270;
+
+/// Wynik budowy sceny silnika: siatka + indeksy kluczowych elementów.
+pub struct EngineScene {
+    pub grid: Grid,
+    pub flywheel: usize,
+    pub piston: usize,
+    pub crank_joint: usize,
+    /// Indeks reguły rozrusznika (testy mogą ją usunąć po rozruchu).
+    pub starter_rule: usize,
+    pub camera: (isize, isize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Ignition {
+    /// Benzyna, wtrysk do kanału dolotowego, zapłon iskrowy.
+    Spark,
+    /// Olej napędowy, wtrysk bezpośredni pod koniec sprężania, samozapłon
+    /// (świeca żarowa grzeje komorę tylko przy rozruchu).
+    Compression,
+}
+
+const CX: f32 = 120.5;
+const CY: f32 = 200.0;
+const CRANK_R: f32 = 12.0;
+const ROD_L: f32 = 36.0;
+const BORE_X0: usize = 111; // wnętrze cylindra x = 111..=130
+const BORE_W: usize = 20;
+const MAX_RPM: f32 = 150.0;
+
+fn rect(g: &mut Grid, x0: usize, y0: usize, x1: usize, y1: usize, m: Material) {
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            g.set_material(x, y, m);
+        }
+    }
+}
+
+fn rule(sensor: Sensor, mode: ThresholdMode, threshold: f32, actuator: Actuator, gate: Option<Gate>) -> AutomationRule {
+    AutomationRule { sensor, threshold, mode, actuator, gate }
+}
+
+pub fn engine_otto() -> EngineScene {
+    build_engine(Ignition::Spark)
+}
+
+pub fn engine_diesel() -> EngineScene {
+    build_engine(Ignition::Compression)
+}
+
+pub fn build_engine(ignition: Ignition) -> EngineScene {
+    let mut g = Grid::new(WORLD_W, WORLD_H);
+    let steel = Material::SteelPipe;
+    for x in 0..WORLD_W {
+        g.set_material(x, WORLD_H - 1, Material::Wall);
+    }
+
+    // Tłok w GMP: górna krawędź na y = 150.
+    let tdc_pin_y = CY - CRANK_R - ROD_L; // 152
+    let piston_top_tdc = tdc_pin_y - 2.0; // 150
+
+    // Głowica: przestrzeń sprężania nad tłokiem w GMP.
+    //  Otto: 5 wierszy (+½) → stopień sprężania ≈ 5.4.
+    //  Diesel: 1 wiersz (+½) → ≈ 17.
+    let chamber_rows: usize = match ignition {
+        Ignition::Spark => 5,
+        Ignition::Compression => 1,
+    };
+    let head_bottom = piston_top_tdc as usize - chamber_rows - 1; // ostatni wiersz głowicy
+    let head_top = head_bottom - 3;
+
+    // Ścianki cylindra (3 komórki grubości) od głowicy do dołu tulei.
+    rect(&mut g, BORE_X0 - 3, head_top, BORE_X0 - 1, 181, steel);
+    rect(&mut g, BORE_X0 + BORE_W, head_top, BORE_X0 + BORE_W + 2, 181, steel);
+    // Głowica.
+    rect(&mut g, BORE_X0 - 3, head_top, BORE_X0 + BORE_W + 2, head_bottom, steel);
+
+    // Zawory (grupy przez całą grubość głowicy) i kanały do atmosfery.
+    let intake_x = (BORE_X0 + 2, BORE_X0 + 5);
+    let exhaust_x = (BORE_X0 + 14, BORE_X0 + 17);
+    rect(&mut g, intake_x.0, head_top, intake_x.1, head_bottom, Material::Valve);
+    rect(&mut g, exhaust_x.0, head_top, exhaust_x.1, head_bottom, Material::Valve);
+    let duct_top = 100;
+    for (x0, x1) in [intake_x, exhaust_x] {
+        rect(&mut g, x0 - 1, duct_top, x0 - 1, head_top - 1, steel);
+        rect(&mut g, x1 + 1, duct_top, x1 + 1, head_top - 1, steel);
+    }
+
+    // Zapłon: świeca w głowicy (Otto) albo świeca żarowa + wtryskiwacz w
+    // głowicy (Diesel).
+    let plug = (BORE_X0 + 9, head_bottom);
+    let mut fuel_tank_material = Material::Gasoline;
+    let injector;
+    match ignition {
+        Ignition::Spark => {
+            g.set_material(plug.0, plug.1, Material::SparkPlug);
+            // Wtrysk do kanału dolotowego (lewa ścianka kanału).
+            injector = (intake_x.0 - 1, 125usize);
+        }
+        Ignition::Compression => {
+            fuel_tank_material = Material::Diesel;
+            // Wtryskiwacz w głowicy nad komorą, zasilanie od góry.
+            injector = (BORE_X0 + 10, head_bottom);
+        }
+    }
+    g.set_material(injector.0, injector.1, Material::Injector);
+
+    // Układ paliwowy: zbiornik nad przewodem, przewód pionowy do komórki
+    // zasilającej wtryskiwacz.
+    let (supply_x, supply_y) = match ignition {
+        Ignition::Spark => (injector.0 - 1, injector.1),
+        Ignition::Compression => (injector.0, injector.1 - 1),
+    };
+    let pipe_top = 81;
+    // Ścianki przewodu (x±1), dno pod komórką zasilającą (Otto).
+    for y in pipe_top..=supply_y {
+        for x in [supply_x - 1, supply_x + 1] {
+            if g.material_at(x, y) == Material::Empty {
+                g.set_material(x, y, steel);
+            }
+        }
+    }
+    if ignition == Ignition::Spark {
+        g.set_material(supply_x, supply_y + 1, steel);
+    }
+    // Zbiornik 8×10 z odpowietrzeniem w pokrywie.
+    let (tx0, tx1, ty0, ty1) = (supply_x - 7, supply_x, 70usize, 79usize);
+    rect(&mut g, tx0 - 1, ty0 - 1, tx1 + 1, ty0 - 1, steel);
+    g.set_material(tx0, ty0 - 1, Material::Empty); // odpowietrzenie
+    rect(&mut g, tx0 - 1, ty0, tx0 - 1, ty1 + 1, steel);
+    rect(&mut g, tx1 + 1, ty0, tx1 + 1, ty1 + 1, steel);
+    for x in tx0 - 1..tx1 {
+        g.set_material(x, ty1 + 1, steel);
+    }
+    rect(&mut g, tx0, ty0, tx1, ty1, fuel_tank_material);
+    for y in ty1 + 1..=supply_y {
+        g.set_material(supply_x, y, fuel_tank_material);
+    }
+
+    // Koło zamachowe z czopem korby: tarcza R = 14 komórek.
+    let mut fly_cells = Vec::new();
+    for wy in (CY as i32 - 15)..=(CY as i32 + 15) {
+        for wx in 104..=137i32 {
+            let (dx, dy) = (wx as f32 - CX, wy as f32 - CY);
+            if dx * dx + dy * dy <= 14.0 * 14.0 {
+                fly_cells.push(RotatingBodyCellSpec { dx: wx, dy: wy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
+            }
+        }
+    }
+    let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("koło zamachowe");
+    let crank_joint = g.add_revolute_joint(None, flywheel, (CX, CY), None, 100.0).expect("łożysko wału");
+
+    // Tłok 20×4 komórki, środek masy na sworzniu.
+    let mut piston_cells = Vec::new();
+    for dx in 0..BORE_W as i32 {
+        for dy in 0..4 {
+            piston_cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
+        }
+    }
+    let piston = g
+        .spawn_rotating_body(BORE_X0 as f32, tdc_pin_y - 1.5, piston_cells)
+        .expect("tłok");
+    g.add_prismatic_joint(None, piston, (CX, tdc_pin_y), (0.0, 1.0), None, 300.0).expect("prowadnica tłoka");
+    g.add_distance_joint(Some(flywheel), (CX, CY - CRANK_R), piston, (CX, tdc_pin_y)).expect("korbowód");
+
+    // ECU.
+    let angle = Sensor::BodyAngle { body: flywheel, period_deg: 720.0 };
+    let rpm = Sensor::BodyRpm { body: flywheel };
+    let governor = Some(Gate { sensor: rpm, threshold: MAX_RPM, mode: ThresholdMode::ActivateBelow });
+    let starter_rule = 0;
+    g.add_automation_rule(rule(
+        rpm,
+        ThresholdMode::ActivateBelow,
+        40.0,
+        Actuator::JointMotor { joint: crank_joint, speed_rad_s: 6.0, max_torque: 20_000.0 },
+        None,
+    ));
+    g.add_automation_rule(rule(
+        angle,
+        ThresholdMode::Window { from: 700.0, to: 200.0 },
+        0.0,
+        Actuator::Valve { x: intake_x.0, y: head_bottom },
+        None,
+    ));
+    g.add_automation_rule(rule(
+        angle,
+        ThresholdMode::Window { from: 500.0, to: 20.0 },
+        0.0,
+        Actuator::Valve { x: exhaust_x.0, y: head_bottom },
+        None,
+    ));
+    match ignition {
+        Ignition::Spark => {
+            g.add_automation_rule(rule(
+                angle,
+                ThresholdMode::Window { from: 10.0, to: 160.0 },
+                0.0,
+                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 1.0, rail_pressure_bar: 3.0 },
+                governor,
+            ));
+            g.add_automation_rule(rule(
+                angle,
+                ThresholdMode::Window { from: 330.0, to: 355.0 },
+                0.0,
+                Actuator::Spark { x: plug.0, y: plug.1 },
+                None,
+            ));
+        }
+        Ignition::Compression => {
+            g.add_automation_rule(rule(
+                angle,
+                ThresholdMode::Window { from: 345.0, to: 380.0 },
+                0.0,
+                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 0.3, rail_pressure_bar: 400.0 },
+                governor,
+            ));
+            // Świeca żarowa przy rozruchu (zimne ścianki odbierają ciepło
+            // sprężonemu powietrzu).
+            g.add_automation_rule(rule(
+                rpm,
+                ThresholdMode::ActivateBelow,
+                60.0,
+                Actuator::Heater { x: plug.0, y: head_bottom + 1, radius: 1, power_watts: 3000.0 },
+                None,
+            ));
+        }
+    }
+
+    EngineScene { grid: g, flywheel, piston, crank_joint, starter_rule, camera: (0, 60) }
+}

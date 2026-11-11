@@ -155,7 +155,7 @@ impl Grid {
             sleeping: false,
         });
         let idx = self.rotating_bodies.len() - 1;
-        self.rasterize_bodies_impl(true);
+        self.rasterize_bodies_impl(true, true);
         Some(idx)
     }
 
@@ -504,6 +504,10 @@ impl Grid {
                 b.pos_y += b.vel_y * h / cs;
                 b.angle += b.angular_vel * h;
             }
+            // Korekcja pozycji więzów (bez wpływu na prędkości).
+            for _ in 0..4 {
+                Self::solve_joints_position(&joints, &mut bodies);
+            }
         }
 
         // Usypianie swobodnych brył (bez więzów).
@@ -645,12 +649,17 @@ impl Grid {
     /// (nadpróbkowanie RASTER_SAMPLES²), właściciel i maska (≥ 50%), a
     /// potem reakcja gazu na zmianę objętości otwartej (sprężanie tłokiem).
     pub(super) fn rasterize_bodies(&mut self) {
-        self.rasterize_bodies_impl(false);
+        self.rasterize_bodies_impl(false, true);
+    }
+
+    /// Rasteryzacja bez reakcji gazu (odtworzenie odcisku po wczytaniu).
+    pub(super) fn rasterize_bodies_silent(&mut self) {
+        self.rasterize_bodies_impl(false, false);
     }
 
     /// `displace`: bryła pojawiła się skokowo (utworzenie) — gaz z zajętej
     /// objętości jest wypierany do sąsiadów, a nie sprężany.
-    fn rasterize_bodies_impl(&mut self, displace: bool) {
+    fn rasterize_bodies_impl(&mut self, displace: bool, react: bool) {
         let cs = heat::CELL_SIZE_M;
         // Poprzedni odcisk (do policzenia zmiany φ).
         let mut prev: Vec<(usize, f32)> = Vec::with_capacity(self.body_cells_touched.len());
@@ -711,6 +720,9 @@ impl Grid {
             }
         }
         self.body_cells_touched = touched;
+        if !react {
+            return;
+        }
         for (i, f_old, f_new) in changed {
             self.on_body_fraction_changed(i, f_old, f_new, displace);
             self.wake_cell(i % self.width, i / self.width);

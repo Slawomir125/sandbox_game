@@ -13,7 +13,7 @@ use crate::materials::Material;
 
 /// Wejście do `Grid::spawn_rotating_body` — komórka bryły we współrzędnych
 /// całkowitych względem dowolnej kotwicy. Środek masy liczony automatycznie.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RotatingBodyCellSpec {
     pub dx: i32,
     pub dy: i32,
@@ -25,7 +25,7 @@ pub struct RotatingBodyCellSpec {
 
 /// Komórka bryły: położenie środka komórki względem środka masy [m] w
 /// układzie bryły (przy kącie 0), materiał i własna temperatura.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RotatingBodyCell {
     pub local_x_m: f32,
     pub local_y_m: f32,
@@ -33,6 +33,7 @@ pub(crate) struct RotatingBodyCell {
     pub temperature: f32,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RotatingBody {
     pub(crate) cells: Vec<RotatingBodyCell>,
     /// Kształt w lokalnej siatce całkowitej (współrzędne jak w specyfikacji

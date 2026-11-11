@@ -30,7 +30,10 @@ impl Grid {
         let rules = self.automation_rules.clone();
         for (k, rule) in rules.iter().enumerate() {
             let value = self.read_sensor(&rule.sensor);
-            let active = rule.mode.is_active(value, rule.threshold);
+            let gate_ok = rule
+                .gate
+                .is_none_or(|g| g.mode.is_active(self.read_sensor(&g.sensor), g.threshold));
+            let active = gate_ok && rule.mode.is_active(value, rule.threshold);
             let rising = active && !self.automation_prev[k];
             self.automation_prev[k] = active;
             self.apply_actuator_edge(&rule.actuator, active, rising, dt);
@@ -47,10 +50,10 @@ impl Grid {
                 let filled = (lo..=hi).filter(|&y| is_liquid(self.material_at(x, y))).count();
                 filled as f32 / total as f32
             }
-            Sensor::BodyAngle { body } => self
+            Sensor::BodyAngle { body, period_deg } => self
                 .rotating_bodies
                 .get(body)
-                .map(|b| b.angle.to_degrees().rem_euclid(360.0))
+                .map(|b| b.angle.to_degrees().rem_euclid(period_deg.max(1.0)))
                 .unwrap_or(0.0),
             Sensor::BodyRpm { body } => self
                 .rotating_bodies

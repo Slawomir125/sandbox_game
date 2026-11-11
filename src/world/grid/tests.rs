@@ -1052,6 +1052,7 @@ fn thermostat_keeps_water_temperature_stable_near_target() {
         threshold: 320.0,
         mode: ThresholdMode::ActivateBelow,
         actuator: Actuator::Heater { x: 2, y: 2, radius: 0, power_watts: 2000.0 },
+        gate: None,
     });
 
     let mut max_temp = 0.0f32;
@@ -1945,6 +1946,7 @@ fn valve_actuator_opens_and_closes_a_whole_valve_group() {
         threshold: 400.0,
         mode: ThresholdMode::ActivateAbove,
         actuator: Actuator::Valve { x: 4, y: 5 },
+        gate: None,
     });
     g.step_automation(1.0 / 60.0);
     assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "poniżej progu zawór zamknięty");
@@ -2049,6 +2051,7 @@ fn spark_plug_ignites_a_stoichiometric_gasoline_charge() {
         threshold: 0.0,
         mode: ThresholdMode::ActivateAbove,
         actuator: Actuator::Spark { x: 8, y: 14 },
+        gate: None,
     });
     for _ in 0..240 {
         g.step_automation(1.0 / 60.0);
@@ -2070,6 +2073,7 @@ fn spark_needs_a_rising_edge_not_a_steady_signal() {
         threshold: 0.0,
         mode: ThresholdMode::ActivateAbove,
         actuator: Actuator::Spark { x: 4, y: 6 },
+        gate: None,
     });
     g.step_automation(1.0 / 60.0);
     let t1 = g.temperature_at(4, 5);
@@ -2077,4 +2081,191 @@ fn spark_needs_a_rising_edge_not_a_steady_signal() {
     g.set_temperature(4, 5, 300.0);
     g.step_automation(1.0 / 60.0);
     assert!(g.temperature_at(4, 5) < 301.0, "trwający sygnał nie powinien iskrzyć co tick");
+}
+
+#[test]
+#[ignore]
+fn debug_engine_otto() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    let t0 = std::time::Instant::now();
+    for t in 0..900u32 {
+        g.step(1.0 / 60.0);
+        if t % 15 == 0 {
+            let (_, py, ang, w) = g.body_kinematics(sc.flywheel).unwrap();
+            let _ = py;
+            let piston_y = g.rotating_bodies[sc.piston].pos_y;
+            let chamber = g.idx(120, 147);
+            let ch_p = g.absolute_pressure_at(120, 147) / 1e5;
+            let ch_t = g.temperature_at(120, 147);
+            let fuel_v: f32 = (0..g.material.len()).filter(|&i| g.gas_open(i)).map(|i| g.gas[i][Species::Gasoline as usize] + g.gas[i][Species::GasolineMist as usize]).sum::<f32>() * combustion::CELL_VOLUME_M3;
+            let iv = g.material_at(113, 144);
+            let ev = g.material_at(125, 144);
+            println!("t={t:4} rpm={:6.1} θ720={:5.1} piston_y={piston_y:6.2} chamber p={ch_p:5.2}bar T={ch_t:6.0}K fuel_in_gas={:.4}kg hr={:.2e} iv={:?} ev={:?} [{:.1}s]",
+                w * 60.0 / std::f32::consts::TAU, ang.to_degrees().rem_euclid(720.0), fuel_v, g.heat_release[chamber], iv, ev, t0.elapsed().as_secs_f32());
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_engine_mechanics_only() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    for t in 0..240u32 {
+        g.step_automation(1.0 / 60.0);
+        g.step_rotating_bodies(1.0 / 60.0);
+        if t % 10 == 0 {
+            let (_, _, ang, w) = g.body_kinematics(sc.flywheel).unwrap();
+            let p = &g.rotating_bodies[sc.piston];
+            let f = &g.rotating_bodies[sc.flywheel];
+            println!("t={t:3} rpm={:7.1} θ={:6.1} piston=({:.2},{:.2}) pv={:.2} fly=({:.2},{:.2}) Ff=({:.1},{:.1},{:.1}) Fp=({:.1},{:.1})", w*60.0/std::f32::consts::TAU, ang.to_degrees(), p.pos_x, p.pos_y, p.vel_y, f.pos_x, f.pos_y, f.force.0, f.force.1, f.torque, p.force.0, p.force.1);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_crank_energy() {
+    for variant in 0..3 {
+        let mut sc = crate::scenes::engine_otto();
+        let g = &mut sc.grid;
+        g.automation_rules.clear();
+        g.automation_prev.clear();
+        if variant == 0 {
+            // tylko koło: usuń prowadnicę i korbowód
+            g.joints.truncate(1);
+            g.rotating_bodies[sc.piston].fixed = true;
+        }
+        if variant == 1 { g.set_gravity(0.0); }
+        g.rotating_bodies[sc.flywheel].angular_vel = 6.0;
+        let ke = |g: &Grid| -> f32 {
+            g.rotating_bodies.iter().filter(|b| !b.fixed).map(|b| 0.5 * b.mass_kg * (b.vel_x*b.vel_x + b.vel_y*b.vel_y) + 0.5 * b.moment_of_inertia * b.angular_vel * b.angular_vel).sum()
+        };
+        print!("variant {variant}: ");
+        for t in 0..60u32 {
+            g.step_rotating_bodies(1.0 / 60.0);
+            if t % 10 == 0 { print!("t{t} KE={:.0} w={:.2} | ", ke(g), g.rotating_bodies[sc.flywheel].angular_vel); }
+        }
+        println!();
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_crank_motor() {
+    use crate::simulation::joints::Motor;
+    for torque in [500.0f32, 5000.0, 20000.0] {
+        let mut sc = crate::scenes::engine_otto();
+        let g = &mut sc.grid;
+        g.automation_rules.clear();
+        g.automation_prev.clear();
+        g.set_joint_motor(sc.crank_joint, Some(Motor { speed_rad_s: 6.0, max_torque: torque }));
+        print!("torque {torque}: ");
+        for t in 0..60u32 {
+            g.step_rotating_bodies(1.0 / 60.0);
+            if t % 6 == 0 { print!("{:.2} ", g.rotating_bodies[sc.flywheel].angular_vel); }
+        }
+        println!();
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_fuel_mass() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    let total = |g: &Grid| -> f64 {
+        let v = combustion::CELL_VOLUME_M3 as f64;
+        let mut m = 0.0;
+        for i in 0..g.material.len() {
+            if g.material[i] == Material::Gasoline { m += g.fuel_fraction[i] as f64 * 700.0 * v; }
+            m += (g.gas[i][Species::Gasoline as usize] + g.gas[i][Species::GasolineMist as usize]) as f64 * v;
+        }
+        m
+    };
+    let dt = 1.0 / 60.0;
+    let mut last = total(g);
+    for t in 0..200u32 {
+        let mut check = |g: &Grid, name: &str| {
+            let now = total(g);
+            if (now - last).abs() > 1e-4 * last.max(1e-3) + 1e-6 {
+                println!("t={t} {name}: {last:.6} -> {now:.6} (d={:+.6})", now - last);
+            }
+            last = now;
+        };
+        g.begin_tick(); check(g, "begin");
+        g.step_heat_and_combustion(dt); check(g, "heat");
+        g.step_radiation(dt); check(g, "rad");
+        g.step_pressure(dt); check(g, "pressure");
+        g.step_phase_transitions(dt); check(g, "phase");
+        g.step_destruction(); check(g, "destr");
+        g.step_falling_bodies(dt); check(g, "falling");
+        g.step_rotating_bodies(dt); check(g, "bodies");
+        for _ in 0..3 { g.step_gravity_liquid(); } check(g, "liquid");
+        g.step_liquid_pressure_equalize(); check(g, "equalize");
+        g.step_gravity_solid(); check(g, "solid");
+        g.step_pumps(); check(g, "pumps");
+        g.step_automation(dt); check(g, "automation");
+        g.end_tick();
+    }
+}
+
+#[test]
+#[ignore]
+fn profile_engine() {
+    use std::time::{Duration, Instant};
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    for _ in 0..60 { g.step(1.0 / 60.0); }
+    let dt = 1.0 / 60.0;
+    let names = ["heat", "rad", "pressure", "phase", "destr", "falling", "bodies", "liquid", "equalize", "solid", "pumps", "auto"];
+    let mut acc = [Duration::ZERO; 12];
+    let n = 30;
+    for _ in 0..n {
+        let mut t = Instant::now();
+        let mut lap = |k: usize, acc: &mut [Duration; 12]| { acc[k] += t.elapsed(); t = Instant::now(); };
+        g.begin_tick();
+        g.step_heat_and_combustion(dt); lap(0, &mut acc);
+        g.step_radiation(dt); lap(1, &mut acc);
+        g.step_pressure(dt); lap(2, &mut acc);
+        g.step_phase_transitions(dt); lap(3, &mut acc);
+        g.step_destruction(); lap(4, &mut acc);
+        g.step_falling_bodies(dt); lap(5, &mut acc);
+        g.step_rotating_bodies(dt); lap(6, &mut acc);
+        for _ in 0..3 { g.step_gravity_liquid(); } lap(7, &mut acc);
+        g.step_liquid_pressure_equalize(); lap(8, &mut acc);
+        g.step_gravity_solid(); lap(9, &mut acc);
+        g.step_pumps(); lap(10, &mut acc);
+        g.step_automation(dt); lap(11, &mut acc);
+        g.end_tick();
+    }
+    let (a, tot) = g.active_chunk_stats();
+    println!("active chunks {a}/{tot}, iters={}", g.last_pressure_iterations());
+    for k in 0..12 { println!("{:>10}: {:8.2} ms", names[k], acc[k].as_secs_f64() * 1000.0 / n as f64); }
+}
+
+#[test]
+#[ignore]
+fn debug_engine_activity() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    for _ in 0..90 { g.step(1.0 / 60.0); }
+    let mut reasons = std::collections::BTreeMap::new();
+    let mut far_samples = Vec::new();
+    for y in 0..g.height { for x in 0..g.width {
+        let i = g.idx(x, y);
+        let (vx, vy) = g.velocity_at(x, y);
+        let r = if vx.abs().max(vy.abs()) > 0.1 { "vel" }
+            else if (g.temperature[i] - AMBIENT_TEMPERATURE).abs() > 0.25 { "temp" }
+            else if g.gas_open(i) && g.pressure_at(x, y).abs() > 1.0 { "pressure" }
+            else if g.gas_open(i) && g.gas[i][Species::H2O as usize..].iter().any(|&v| v > 1e-4) { "species" }
+            else if g.gas_open(i) && (species::mass_fraction(&g.gas[i], Species::O2) - species::AIR_MASS_FRACTION_O2).abs() > 1e-4 { "o2" }
+            else if g.heat_release[i] > 0.0 || g.ignition_progress[i] > 0.0 { "comb" }
+            else { "none" };
+        *reasons.entry(r).or_insert(0) += 1;
+        if x == 400 && y % 40 == 0 { far_samples.push((y, r, vx, vy, g.pressure_at(x, y), g.temperature[i])); }
+    }}
+    println!("{reasons:?}");
+    for s in far_samples { println!("{s:?}"); }
 }

@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::simulation::joints::{Joint, JointKind, Motor};
-use crate::simulation::rotating_body::BAUMGARTE;
 
 #[inline]
 fn cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -164,7 +163,12 @@ impl Grid {
     pub fn set_joint_motor(&mut self, joint: usize, motor: Option<Motor>) {
         if let Some(j) = self.joints.get_mut(joint) {
             if let JointKind::Revolute { motor: m, .. } = &mut j.kind {
+                let changed = m.is_some() != motor.is_some();
                 *m = motor;
+                if changed {
+                    j.impulse[3] = 0.0;
+                    j.impulse[4] = 0.0;
+                }
             }
             let (a, b) = (j.body_a, j.body_b);
             self.wake_bodies(a, b);
@@ -264,6 +268,121 @@ impl Grid {
         }
     }
 
+    /// Korekcja pozycji (nieliniowy Gauss-Seidel, jak Box2D): błędy więzów
+    /// usuwane bezpośrednio na pozycjach i kątach po integracji — bez
+    /// wpychania ich do prędkości (Baumgarte pompowałby energię w sztywnym
+    /// łańcuchu korba–korbowód–tłok).
+    pub(super) fn solve_joints_position(joints: &[Joint], bodies: &mut [RotatingBody]) {
+        const MAX_CORRECTION_M: f32 = 0.05;
+        let cs = heat::CELL_SIZE_M;
+        let shift = |bodies: &mut [RotatingBody], idx: Option<usize>, r: (f32, f32), px: f32, py: f32, ang: f32| {
+            if let Some(i) = idx {
+                let b = &mut bodies[i];
+                let (im, ii) = (b.inv_mass(), b.inv_inertia());
+                b.pos_x += im * px / cs;
+                b.pos_y += im * py / cs;
+                b.angle += ii * (cross(r.0, r.1, px, py) + ang);
+            }
+        };
+        for j in joints {
+            let a = Self::side(bodies, j.body_a, j.anchor_a);
+            let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+            let point = |bodies: &mut [RotatingBody], a: Side, b: Side| {
+                let c = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+                let len = (c.0 * c.0 + c.1 * c.1).sqrt();
+                let scale = if len > MAX_CORRECTION_M { MAX_CORRECTION_M / len } else { 1.0 };
+                let c = (c.0 * scale, c.1 * scale);
+                let k11 = a.im + b.im + a.ii * a.r.1 * a.r.1 + b.ii * b.r.1 * b.r.1;
+                let k12 = -a.ii * a.r.0 * a.r.1 - b.ii * b.r.0 * b.r.1;
+                let k22 = a.im + b.im + a.ii * a.r.0 * a.r.0 + b.ii * b.r.0 * b.r.0;
+                let det = k11 * k22 - k12 * k12;
+                if det.abs() < 1e-12 {
+                    return;
+                }
+                let px = -(k22 * c.0 - k12 * c.1) / det;
+                let py = -(-k12 * c.0 + k11 * c.1) / det;
+                shift(bodies, j.body_a, a.r, -px, -py, 0.0);
+                shift(bodies, Some(j.body_b), b.r, px, py, 0.0);
+            };
+            let angle = |bodies: &mut [RotatingBody], a: Side, b: Side, reference: f32| {
+                let k = a.ii + b.ii;
+                if k <= 0.0 {
+                    return;
+                }
+                let c = (b.angle - a.angle - reference).clamp(-0.2, 0.2);
+                let l = -c / k;
+                shift(bodies, j.body_a, a.r, 0.0, 0.0, -l);
+                shift(bodies, Some(j.body_b), b.r, 0.0, 0.0, l);
+            };
+            match j.kind {
+                JointKind::Revolute { .. } => point(bodies, a, b),
+                JointKind::Weld { reference_angle } => {
+                    angle(bodies, a, b, reference_angle);
+                    let a = Self::side(bodies, j.body_a, j.anchor_a);
+                    let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+                    point(bodies, a, b);
+                }
+                JointKind::Distance { length_m } => {
+                    let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+                    let len = (d.0 * d.0 + d.1 * d.1).sqrt();
+                    if len < 1e-9 {
+                        continue;
+                    }
+                    let u = (d.0 / len, d.1 / len);
+                    let ra_u = cross(a.r.0, a.r.1, u.0, u.1);
+                    let rb_u = cross(b.r.0, b.r.1, u.0, u.1);
+                    let k = a.im + b.im + a.ii * ra_u * ra_u + b.ii * rb_u * rb_u;
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let c = (len - length_m).clamp(-MAX_CORRECTION_M, MAX_CORRECTION_M);
+                    let l = -c / k;
+                    shift(bodies, j.body_a, a.r, -l * u.0, -l * u.1, 0.0);
+                    shift(bodies, Some(j.body_b), b.r, l * u.0, l * u.1, 0.0);
+                }
+                JointKind::Prismatic { axis, limits, reference_angle, .. } => {
+                    angle(bodies, a, b, reference_angle);
+                    let a = Self::side(bodies, j.body_a, j.anchor_a);
+                    let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+                    let axis = match j.body_a {
+                        Some(i) => bodies[i].rotate(axis.0, axis.1),
+                        None => axis,
+                    };
+                    let perp = (-axis.1, axis.0);
+                    let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+                    for (dir, c) in [
+                        (perp, Some(d.0 * perp.0 + d.1 * perp.1)),
+                        (axis, limits.and_then(|(lo, hi)| {
+                            let t = d.0 * axis.0 + d.1 * axis.1;
+                            if t < lo { Some(t - lo) } else if t > hi { Some(t - hi) } else { None }
+                        })),
+                    ] {
+                        let Some(c) = c else { continue };
+                        let s1 = cross(d.0 + a.r.0, d.1 + a.r.1, dir.0, dir.1);
+                        let s2 = cross(b.r.0, b.r.1, dir.0, dir.1);
+                        let k = a.im + b.im + a.ii * s1 * s1 + b.ii * s2 * s2;
+                        if k <= 0.0 {
+                            continue;
+                        }
+                        let l = -c.clamp(-MAX_CORRECTION_M, MAX_CORRECTION_M) / k;
+                        if let Some(i) = j.body_a {
+                            let bd = &mut bodies[i];
+                            let (im, ii) = (bd.inv_mass(), bd.inv_inertia());
+                            bd.pos_x -= im * l * dir.0 / cs;
+                            bd.pos_y -= im * l * dir.1 / cs;
+                            bd.angle -= ii * l * s1;
+                        }
+                        let bd = &mut bodies[j.body_b];
+                        let (im, ii) = (bd.inv_mass(), bd.inv_inertia());
+                        bd.pos_x += im * l * dir.0 / cs;
+                        bd.pos_y += im * l * dir.1 / cs;
+                        bd.angle += ii * l * s2;
+                    }
+                }
+            }
+        }
+    }
+
     /// Więz punktowy: kotwice A i B pokrywają się (2 stopnie swobody).
     fn solve_point(j: &mut Joint, bodies: &mut [RotatingBody], h: f32) {
         let a = Self::side(bodies, j.body_a, j.anchor_a);
@@ -280,7 +399,8 @@ impl Grid {
         if det.abs() < 1e-12 {
             return;
         }
-        let rhs = (-(cdot.0 + BAUMGARTE / h * c.0), -(cdot.1 + BAUMGARTE / h * c.1));
+        let _ = (c, h);
+        let rhs = (-cdot.0, -cdot.1);
         let px = (k22 * rhs.0 - k12 * rhs.1) / det;
         let py = (-k12 * rhs.0 + k11 * rhs.1) / det;
         j.impulse[0] += px;
@@ -302,7 +422,11 @@ impl Grid {
             Some(m) => (m.speed_rad_s, m.max_torque * h, 3),
             None => (0.0, friction * h, 4),
         };
+        // Slot nieużywany w tej konfiguracji nie może nieść starego impulsu
+        // (warm start aplikowałby "fantomowy" moment wyłączonego silnika).
+        j.impulse[if slot == 3 { 4 } else { 3 }] = 0.0;
         if max_imp <= 0.0 {
+            j.impulse[slot] = 0.0;
             return;
         }
         let cdot = b.w - a.w - target;
@@ -321,9 +445,9 @@ impl Grid {
         if k <= 0.0 {
             return;
         }
-        let c = b.angle - a.angle - reference;
+        let _ = (reference, h);
         let cdot = b.w - a.w;
-        let lambda = -(cdot + BAUMGARTE / h * c) / k;
+        let lambda = -cdot / k;
         j.impulse[2] += lambda;
         Self::apply_impulse(bodies, j.body_a, a.r, 0.0, 0.0, -lambda);
         Self::apply_impulse(bodies, Some(j.body_b), b.r, 0.0, 0.0, lambda);
@@ -348,8 +472,8 @@ impl Grid {
         let vb = (b.v.0 - b.w * b.r.1, b.v.1 + b.w * b.r.0);
         let va = (a.v.0 - a.w * a.r.1, a.v.1 + a.w * a.r.0);
         let cdot = (vb.0 - va.0) * u.0 + (vb.1 - va.1) * u.1;
-        let c = len - length;
-        let lambda = -(cdot + BAUMGARTE / h * c) / k;
+        let _ = (length, h);
+        let lambda = -cdot / k;
         j.impulse[0] += lambda;
         Self::apply_impulse(bodies, j.body_a, a.r, -lambda * u.0, -lambda * u.1, 0.0);
         Self::apply_impulse(bodies, Some(j.body_b), b.r, lambda * u.0, lambda * u.1, 0.0);
@@ -407,9 +531,8 @@ impl Grid {
         // W poprzek osi.
         let (s1, s2, k) = constraint_1d(perp);
         if k > 0.0 {
-            let c = d.0 * perp.0 + d.1 * perp.1;
             let cdot = rel_vel(bodies, perp, s1, s2);
-            let lambda = -(cdot + BAUMGARTE / h * c) / k;
+            let lambda = -cdot / k;
             j.impulse[0] += lambda;
             apply(bodies, perp, s1, s2, lambda, j.body_a, j.body_b);
         }
@@ -423,10 +546,10 @@ impl Grid {
         if let Some((lo, hi)) = limits {
             let cdot = rel_vel(bodies, axis, s1, s2);
             let old = j.impulse[3];
-            if t < lo {
-                j.impulse[3] = (old - (cdot + BAUMGARTE / h * (t - lo)) / k).max(0.0);
-            } else if t > hi {
-                j.impulse[3] = (old - (cdot + BAUMGARTE / h * (t - hi)) / k).min(0.0);
+            if t <= lo {
+                j.impulse[3] = (old - cdot / k).max(0.0);
+            } else if t >= hi {
+                j.impulse[3] = (old - cdot / k).min(0.0);
             } else {
                 j.impulse[3] = 0.0;
             }

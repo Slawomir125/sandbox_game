@@ -482,7 +482,15 @@ impl Grid {
                         let (mass, comps, nc) = self.liquid_state(below);
                         let mut masses: Vec<(Volatile, f64)> =
                             comps[..nc].iter().map(|(v, wf)| (*v, wf * mass)).collect();
-                        let dm = moving as f64 * combustion::CELL_VOLUME_M3 as f64;
+                        // Tylko do wolnej pojemności komórki cieczy (reszta
+                        // kropel zostaje w gazie — masa zachowana).
+                        let v_cell = combustion::CELL_VOLUME_M3 as f64;
+                        let free_vol = (1.0 - self.fuel_fraction[below] as f64).max(0.0) * v_cell;
+                        let dm = (moving as f64 * v_cell).min(free_vol * volatile_props(vol).liquid_density);
+                        if dm <= 0.0 {
+                            continue;
+                        }
+                        let moving = (dm / v_cell) as f32;
                         if let Some(e) = masses.iter_mut().find(|(v, _)| *v == vol) {
                             e.1 += dm;
                         } else {

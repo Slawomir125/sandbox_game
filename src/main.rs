@@ -1,5 +1,6 @@
 mod materials;
 mod simulation;
+mod scenes;
 mod world;
 mod gpu;
 mod tools;
@@ -99,6 +100,7 @@ fn main() {
             radius: 2,
             power_watts: 6000.0,
         },
+        gate: None,
     });
 
     // Bufor widoku (nie całego świata) — VIEWPORT_W × VIEWPORT_H komórek.
@@ -387,29 +389,7 @@ fn main() {
                         while sim_accumulator >= SIM_DT && ticks_this_frame < MAX_TICKS_PER_FRAME {
                             ticks_this_frame += 1;
                             let tick_start = Instant::now();
-                            grid.begin_tick();
-                            grid.step_heat_and_combustion(SIM_DT as f32);
-                            grid.step_radiation(SIM_DT as f32);
-                            grid.step_pressure(SIM_DT as f32);
-                            grid.step_phase_transitions(SIM_DT as f32);
-                            grid.step_destruction();
-                            // Faza 1 (TODO obiektów grawitacyjnych): PRZED gravity_liquid/
-                            // gravity_solid — patrz komentarz przy Grid::step_falling_bodies
-                            // w grid.rs (falling_body_mask musi być świeży dla tamtych kroków,
-                            // a woda wyparta w tym ticku ma szansę zacząć się rozchodzić od razu).
-                            grid.step_falling_bodies(SIM_DT as f32);
-                            // Faza 2 (TODO): RotatingBody. Kolejność względem
-                            // step_falling_bodies nie jest krytyczna (nie ma
-                            // jeszcze kolizji między nimi nawzajem), ale
-                            // stawiamy zaraz obok dla czytelności — oba to
-                            // "obiekty grawitacyjne" z tego samego planu.
-                            grid.step_rotating_bodies(SIM_DT as f32);
-                            for _ in 0..3 { grid.step_gravity_liquid(); }
-                            grid.step_liquid_pressure_equalize();
-                            grid.step_gravity_solid();
-                            grid.step_pumps();
-                            grid.step_automation(SIM_DT as f32);
-                            grid.end_tick();
+                            grid.step(SIM_DT as f32);
                             sim_accumulator -= SIM_DT;
 
                             // Diagnostyka dirty-chunk trackingu (krok 9 roadmapy) —

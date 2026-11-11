@@ -13,7 +13,7 @@
 //! - **Weld** — sztywne spojenie dwóch brył (wał + koło zamachowe).
 
 /// Silnik przegubu obrotowego.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Motor {
     /// Prędkość docelowa [rad/s] (bryła B względem A).
     pub speed_rad_s: f32,
@@ -21,7 +21,7 @@ pub struct Motor {
     pub max_torque: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum JointKind {
     Revolute {
         motor: Option<Motor>,
@@ -49,7 +49,7 @@ pub enum JointKind {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Joint {
     /// Bryła A (None = nieruchomy świat).
     pub body_a: Option<usize>,

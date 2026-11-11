@@ -28,6 +28,7 @@ mod joint_solver;
 mod pumps;
 mod automation_step;
 mod render;
+mod scene_io;
 #[cfg(test)]
 mod tests;
 
@@ -313,7 +314,7 @@ impl Grid {
         const PRESSURE_EPS: f32 = 1.0;
         /// Gęstość gatunku spoza powietrza, powyżej której gaz uznajemy za
         /// "jeszcze mieszający się" [kg/m³].
-        const FOREIGN_SPECIES_EPS: f32 = 1e-6;
+        const FOREIGN_SPECIES_EPS: f32 = 1e-4;
         /// Odchylenie udziału masowego O₂ od składu powietrza.
         const O2_FRACTION_EPS: f64 = 1e-4;
         let (x, y) = (i % self.width, i / self.width);
@@ -426,6 +427,26 @@ impl Grid {
                 self.chunk_active[c] = active || self.liquid_pending_chunks[c];
             }
         }
+    }
+
+    /// Pełny tick symulacji (kolejność kroków jak w grze).
+    pub fn step(&mut self, dt: f32) {
+        self.begin_tick();
+        self.step_heat_and_combustion(dt);
+        self.step_radiation(dt);
+        self.step_pressure(dt);
+        self.step_phase_transitions(dt);
+        self.step_destruction();
+        self.step_falling_bodies(dt);
+        self.step_rotating_bodies(dt);
+        for _ in 0..3 {
+            self.step_gravity_liquid();
+        }
+        self.step_liquid_pressure_equalize();
+        self.step_gravity_solid();
+        self.step_pumps();
+        self.step_automation(dt);
+        self.end_tick();
     }
 
     /// Diagnostyka dla pętli gry: (liczba aktywnych chunków, liczba
