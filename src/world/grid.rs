@@ -152,6 +152,11 @@ pub struct Grid {
     joints: Vec<Joint>,
     /// Ułamek zajęcia komórki przez bryły (0..1, rasteryzacja z nadpróbkowaniem).
     body_fraction: Vec<f32>,
+    /// Objętość otwarta, którą gaz komórki zajmuje po ostatnim kroku gazu
+    /// (φ sprzed ruchu brył w tym ticku). Ruch bryły zmienia geometrię (φ),
+    /// a różnica φ − φ_prev wchodzi do równania ciśnienia jako źródło
+    /// dywergencji — sprężanie rozkłada solver, a nie lokalne skoki.
+    phi_prev: Vec<f32>,
     /// Bryła o największym udziale w komórce (−1 = brak).
     body_owner: Vec<i16>,
     /// Komórki zajęte w ostatniej rasteryzacji (do szybkiego czyszczenia).
@@ -205,6 +210,7 @@ impl Grid {
             joints: Vec::new(),
             body_fraction: vec![0.0; width * height],
             body_owner: vec![-1; width * height],
+            phi_prev: vec![1.0; width * height],
             body_cells_touched: Vec::new(),
         };
         grid.rebuild_ambient_profile();
@@ -430,23 +436,49 @@ impl Grid {
     }
 
     /// Pełny tick symulacji (kolejność kroków jak w grze).
+    ///
+    /// Gdy bryły poruszają się szybko, tick jest dzielony na podkroki tak,
+    /// żeby żadna powierzchnia bryły nie przesunęła się o więcej niż pół
+    /// komórki na jeden krok gazu (tłok silnika przy 150 obr/min to ~3
+    /// komórki na tick) — w każdym podkroku ciepło/spalanie, gaz, bryły i
+    /// automatyka (rozdzielczość czasowa zaworów i iskry też rośnie).
     pub fn step(&mut self, dt: f32) {
+        let n = self.body_substeps_needed(dt);
+        let h = dt / n as f32;
         self.begin_tick();
-        self.step_heat_and_combustion(dt);
+        for _ in 0..n {
+            self.step_heat_and_combustion(h);
+            self.step_pressure(h);
+            self.step_rotating_bodies(h);
+            self.step_automation(h);
+        }
         self.step_radiation(dt);
-        self.step_pressure(dt);
         self.step_phase_transitions(dt);
         self.step_destruction();
         self.step_falling_bodies(dt);
-        self.step_rotating_bodies(dt);
         for _ in 0..3 {
             self.step_gravity_liquid();
         }
         self.step_liquid_pressure_equalize();
         self.step_gravity_solid();
         self.step_pumps();
-        self.step_automation(dt);
         self.end_tick();
+    }
+
+    /// Liczba podkroków ticku wynikająca z najszybszej powierzchni bryły.
+    fn body_substeps_needed(&self, dt: f32) -> usize {
+        const MAX_SUBSTEPS: usize = 8;
+        let cs = heat::CELL_SIZE_M;
+        let mut v_max = 0.0f32;
+        for b in &self.rotating_bodies {
+            if b.sleeping || b.fixed {
+                continue;
+            }
+            let v = (b.vel_x * b.vel_x + b.vel_y * b.vel_y).sqrt()
+                + b.angular_vel.abs() * b.bounding_radius_cells * cs;
+            v_max = v_max.max(v);
+        }
+        ((v_max * dt / (0.5 * cs)).ceil() as usize).clamp(1, MAX_SUBSTEPS)
     }
 
     /// Diagnostyka dla pętli gry: (liczba aktywnych chunków, liczba

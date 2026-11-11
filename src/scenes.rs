@@ -146,7 +146,10 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         }
     }
     if ignition == Ignition::Spark {
-        g.set_material(supply_x, supply_y + 1, steel);
+        // Dno przewodu na całej szerokości (ciecz spływa też po skosie).
+        for x in supply_x - 1..=supply_x {
+            g.set_material(x, supply_y + 1, steel);
+        }
     }
     // Zbiornik 8×10 z odpowietrzeniem w pokrywie.
     let (tx0, tx1, ty0, ty1) = (supply_x - 7, supply_x, 70usize, 79usize);

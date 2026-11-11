@@ -721,6 +721,13 @@ impl Grid {
         }
         self.body_cells_touched = touched;
         if !react {
+            for &(i, _) in &prev {
+                self.phi_prev[i] = 1.0 - self.body_fraction[i];
+            }
+            for k in 0..self.body_cells_touched.len() {
+                let i = self.body_cells_touched[k];
+                self.phi_prev[i] = 1.0 - self.body_fraction[i];
+            }
             return;
         }
         for (i, f_old, f_new) in changed {
@@ -744,70 +751,141 @@ impl Grid {
         let phi_new = (1.0 - f_new).clamp(0.0, 1.0);
         let open_old = phi_old >= fluid::PHI_MIN;
         let open_new = phi_new >= fluid::PHI_MIN;
-        if open_old && open_new && displace && phi_new < phi_old {
-            // Utworzenie bryły: część gazu (proporcjonalna do zajętej
-            // objętości) przechodzi do otwartych sąsiadów.
-            let frac = (phi_old - phi_new) / phi_old;
-            let nbs = self.open_gas_neighbors(i);
-            if !nbs.is_empty() {
-                let per = frac / nbs.len() as f32;
-                for n in nbs {
-                    // Ułamek liczony od stanu bieżącego, który maleje.
-                    let rem = species::total_density(&self.gas[i]) as f32;
-                    if rem <= 0.0 {
-                        break;
-                    }
-                    self.move_gas(i, n, per.min(1.0));
+        if displace {
+            // Postawienie bryły (jak postawienie ściany): gaz z zajętej
+            // objętości znika, ciśnienie w pozostałej części komórki bez zmian.
+            if phi_new < phi_old {
+                let keep = if open_new { phi_new / phi_old } else { 0.0 };
+                for v in self.gas[i].iter_mut() {
+                    *v *= keep;
                 }
             }
+            if !open_new {
+                self.gas[i] = species::NO_GAS;
+            }
+            self.phi_prev[i] = phi_new;
         } else if open_old && open_new {
-            // Praca sprężania/rozprężania: dE = −p·dV (energia na pełną
-            // objętość komórki: −p·Δφ).
-            let t = self.temperature[i] as f64;
-            let p = species::pressure(&self.gas[i], t) / phi_old as f64;
-            let e = species::internal_energy(&self.gas[i], t) - p * (phi_new - phi_old) as f64;
-            let tn = species::temperature_from_energy(&self.gas[i], e);
-            if tn > 0.0 {
-                self.temperature[i] = tn as f32;
-            }
+            // Zwykły ruch bryły: masa zostaje, zmiana objętości (φ − φ_prev)
+            // wchodzi do równania ciśnienia w najbliższym kroku gazu jako
+            // źródło dywergencji (solver rozkłada sprężenie na odpływ i wzrost
+            // ciśnienia, praca −p·ΔV trafia do energii w transporcie).
         } else if open_old && !open_new {
-            // Komórka się zamyka: gaz dostaje pracę sprężania pozostałej
-            // objętości (p·φ_old·V) i jest wypychany do otwartych sąsiadów.
+            // Komórka się zamyka (zostało < 5% objętości): resztka gazu z
+            // pracą sprężania odpływa do sąsiadów.
             let t = self.temperature[i] as f64;
-            let p = species::pressure(&self.gas[i], t) / phi_old as f64;
-            let e = species::internal_energy(&self.gas[i], t) + p * phi_old as f64;
-            let tn = species::temperature_from_energy(&self.gas[i], e);
-            if tn > 0.0 {
-                self.temperature[i] = tn as f32;
+            let p = species::pressure(&self.gas[i], t) / self.phi_prev[i].max(fluid::PHI_MIN) as f64;
+            let work = p * self.phi_prev[i] as f64 * combustion::CELL_VOLUME_M3 as f64;
+            let have = species::total_density(&self.gas[i]);
+            let used = self.exchange_with_open_neighbors(i, -have);
+            let total: f64 = used.iter().map(|&c| species::total_density(&self.gas[c])).sum();
+            if total > 0.0 {
+                for c in used {
+                    let share = species::total_density(&self.gas[c]) / total;
+                    self.add_gas_energy(c, work * share);
+                }
             }
-            let nbs = self.open_gas_neighbors(i);
-            let k = nbs.len();
-            for (c, n) in nbs.into_iter().enumerate() {
-                self.move_gas(i, n, 1.0 / (k - c) as f32);
-            }
+            self.phi_prev[i] = phi_new;
         } else if !open_old && open_new {
-            // Komórka się otwiera: wypełnia ją gaz od sąsiadów.
-            let nbs = self.open_gas_neighbors(i);
-            if !nbs.is_empty() {
-                let share = 1.0 / (nbs.len() as f32 + 1.0);
-                let had_gas = species::total_density(&self.gas[i]) > 0.0;
-                if !had_gas {
-                    self.temperature[i] = self.temperature[nbs[0]];
+            // Komórka się otwiera: wypełnia ją gaz od sąsiadów (gęstość dużych
+            // sąsiadów × nowa objętość), z pracą rozprężania pobraną od nich.
+            let refs = self.exchange_targets(i);
+            if !refs.is_empty() {
+                if species::total_density(&self.gas[i]) <= 0.0 {
+                    self.temperature[i] = self.temperature[refs[0]];
                 }
-                let p_before = self.cell_gas_pressure(nbs[0]);
-                for n in nbs {
-                    self.move_gas(n, i, share);
+                let n = refs.len() as f64;
+                let rho_ref = refs.iter().map(|&k| self.cell_gas_density(k)).sum::<f64>() / n;
+                let p_ref = refs.iter().map(|&k| self.cell_gas_pressure(k)).sum::<f64>() / n;
+                let have = species::total_density(&self.gas[i]);
+                let mut used = self.exchange_with_open_neighbors(i, rho_ref * phi_new as f64 - have);
+                used.push(i);
+                let work = -p_ref * phi_new as f64 * combustion::CELL_VOLUME_M3 as f64;
+                let total: f64 = used.iter().map(|&c| species::total_density(&self.gas[c])).sum();
+                if total > 0.0 {
+                    for c in used {
+                        let share = species::total_density(&self.gas[c]) / total;
+                        self.add_gas_energy(c, work * share);
+                    }
                 }
-                // Gaz rozpręża się w nową objętość φ_new·V — praca −p·dV.
-                let t = self.temperature[i] as f64;
-                let e = species::internal_energy(&self.gas[i], t) - p_before * phi_new as f64;
-                let tn = species::temperature_from_energy(&self.gas[i], e.max(0.0));
-                if tn > 0.0 {
-                    self.temperature[i] = tn as f32;
+            }
+            self.phi_prev[i] = phi_new;
+        } else {
+            self.phi_prev[i] = phi_new;
+        }
+        self.pressure[i] = if open_new { self.cell_gas_pressure(i) as f32 } else { 0.0 };
+    }
+
+    /// Komórki gazu, z którymi komórka przy brzegu bryły wymienia gaz:
+    /// sąsiedzi o dużej objętości otwartej, a gdy ich brak — najbliższe
+    /// duże komórki w promieniu 3 (szczelina), w ostateczności dowolni
+    /// otwarci sąsiedzi.
+    fn exchange_targets(&self, i: usize) -> Vec<usize> {
+        let all = self.open_gas_neighbors(i);
+        let mut nbs: Vec<usize> = all.iter().copied().filter(|&n| self.cell_phi(n) >= 0.5).collect();
+        if nbs.is_empty() {
+            // Szczelina przy brzegu bryły: najbliższe duże komórki gazu w
+            // promieniu 3 (gaz przepływa wzdłuż szczeliny).
+            let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
+            'search: for r in 2..=3isize {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                            continue;
+                        }
+                        let n = ny as usize * self.width + nx as usize;
+                        if self.gas_open(n) && self.cell_phi(n) >= 0.5 {
+                            nbs.push(n);
+                        }
+                    }
+                }
+                if !nbs.is_empty() {
+                    break 'search;
                 }
             }
         }
-        self.pressure[i] = if open_new { self.cell_gas_pressure(i) as f32 } else { 0.0 };
+        if nbs.is_empty() {
+            nbs = all;
+        }
+        nbs
+    }
+
+    /// Wymiana masy gazu komórki z sąsiadami o dużej objętości otwartej:
+    /// `delta` > 0 — pobierz tyle [kg/m³ pełnej komórki], < 0 — oddaj.
+    fn exchange_with_open_neighbors(&mut self, i: usize, delta: f64) -> Vec<usize> {
+        if delta.abs() < 1e-12 {
+            return Vec::new();
+        }
+        let nbs = self.exchange_targets(i);
+        if nbs.is_empty() {
+            return Vec::new();
+        }
+        let used = nbs.clone();
+        if delta < 0.0 {
+            let have = species::total_density(&self.gas[i]);
+            if have <= 0.0 {
+                return Vec::new();
+            }
+            let frac = ((-delta) / have).min(1.0) as f32;
+            let k = nbs.len();
+            for (c, n) in nbs.into_iter().enumerate() {
+                let rem = 1.0 - frac * c as f32 / k as f32;
+                self.move_gas(i, n, (frac / k as f32 / rem.max(1e-6)).min(1.0));
+            }
+        } else {
+            let stored: f64 = nbs.iter().map(|&n| species::total_density(&self.gas[n])).sum();
+            if stored <= 0.0 {
+                return Vec::new();
+            }
+            let frac = (delta / stored).min(0.5) as f32;
+            for n in nbs {
+                self.move_gas(n, i, frac);
+            }
+        }
+        used
     }
 
     pub(super) fn open_gas_neighbors_pub(&self, i: usize) -> Vec<usize> {
@@ -904,7 +982,7 @@ impl Grid {
                 let rho = if is_liquid(self.material[i]) {
                     properties(self.material[i]).density
                 } else if self.gas_open(i) {
-                    (species::total_density(&self.gas[i]) / self.cell_phi(i).max(fluid::PHI_MIN) as f64) as f32
+                    self.cell_gas_density(i) as f32
                 } else {
                     0.0
                 };

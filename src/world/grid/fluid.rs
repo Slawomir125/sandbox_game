@@ -82,8 +82,11 @@ pub(crate) struct PressureScratch {
     /// Ogranicznik wypływu per komórka i składnik (≤ 1): strumienie
     /// wypływające z komórki skalowane tak, żeby nie oddała więcej, niż ma.
     lim: Vec<Q>,
-    /// Ułamek otwartej objętości φ (1 − zajęcie przez bryły).
+    /// Ułamek otwartej objętości φ (1 − zajęcie przez bryły), geometria
+    /// po ruchu brył.
     pub(super) phi: Vec<f32>,
+    /// φ zajmowane przez gaz przed ruchem brył w tym ticku.
+    pub(super) phi_old: Vec<f32>,
     flux_u: Vec<Q>,
     flux_v: Vec<Q>,
     pub(super) last_iterations: usize,
@@ -113,6 +116,7 @@ impl PressureScratch {
             phys: vec![[0.0; NQ]; n],
             lim: vec![[1.0; NQ]; n],
             phi: vec![1.0; n],
+            phi_old: vec![1.0; n],
             flux_u: Vec::new(),
             flux_v: Vec::new(),
             last_iterations: 0,
@@ -149,6 +153,12 @@ impl Grid {
     #[inline]
     pub(super) fn v_idx(&self, x: usize, y: usize) -> usize {
         y * self.width + x
+    }
+
+    /// Gęstość fizyczna gazu w komórce [kg/m³] (masa / zajmowana objętość).
+    #[inline]
+    pub(super) fn cell_gas_density(&self, i: usize) -> f64 {
+        species::total_density(&self.gas[i]) / self.phi_prev[i].max(PHI_MIN) as f64
     }
 
     /// Ułamek objętości komórki niezajęty przez bryły.
@@ -215,7 +225,7 @@ impl Grid {
     #[inline]
     pub(super) fn cell_gas_pressure(&self, i: usize) -> f64 {
         // `gas` to masa na PEŁNĄ objętość komórki; gaz zajmuje φ·V.
-        species::pressure(&self.gas[i], self.temperature[i] as f64) / self.cell_phi(i).max(PHI_MIN) as f64
+        species::pressure(&self.gas[i], self.temperature[i] as f64) / self.phi_prev[i].max(PHI_MIN) as f64
     }
 
     /// Ciśnienie "nagłowia" nad/obok cieczy — średnia z sąsiednich komórek
@@ -352,7 +362,10 @@ impl Grid {
     /// Dodaje energię [J] do komórki gazowej (podnosi T przy stałej masie).
     pub(super) fn add_gas_energy(&mut self, i: usize, joules: f64) {
         let v = combustion::CELL_VOLUME_M3 as f64;
-        let e = species::internal_energy(&self.gas[i], self.temperature[i] as f64) + joules / v;
+        let e0 = species::internal_energy(&self.gas[i], self.temperature[i] as f64);
+        // Nie odbieramy więcej niż połowę energii komórki naraz (ochrona
+        // przed zerem bezwzględnym przy skrajnie małej masie).
+        let e = (e0 + joules / v).max(0.5 * e0);
         let t = species::temperature_from_energy(&self.gas[i], e);
         if t > 0.0 {
             self.temperature[i] = t as f32;
@@ -403,6 +416,7 @@ impl Grid {
             ps.phi[r0..r1].par_iter_mut().enumerate().for_each(|(k, f)| {
                 *f = (1.0 - body_fraction[r0 + k]).clamp(0.0, 1.0);
             });
+            ps.phi_old[r0..r1].copy_from_slice(&self.phi_prev[r0..r1]);
         }
         let phi = &self.pressure_scratch.phi;
         self.open_gas_scratch[r0..r1]
@@ -416,7 +430,7 @@ impl Grid {
         let gas = &self.gas;
         let temperature = &self.temperature;
         let ps = &mut self.pressure_scratch;
-        let phi = &ps.phi;
+        let phi = &ps.phi_old;
         ps.p_star[r0..r1]
             .par_iter_mut()
             .zip(ps.rho_tot[r0..r1].par_iter_mut())
@@ -763,7 +777,8 @@ impl Grid {
             + ad * self.face_v[self.v_idx(x, y + 1)]
             - au * self.face_v[self.v_idx(x, y)]) as f64
             / dx;
-        let mut b = -div;
+        // Ruch brył zmienił objętość gazu w komórce: źródło dywergencji.
+        let mut b = -div - (phi[i] - ps.phi_old[i]) as f64 / dtd;
         let apertures = [al, ar, au, ad];
         let open = &self.open_gas_scratch;
         let faces: [(bool, f32, Side, u8); 4] = [
@@ -1154,7 +1169,9 @@ impl Grid {
             // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.
             {
                 let ps = &mut self.pressure_scratch;
-                let (state_ref, phi_ref) = (&ps.state, &ps.phi);
+                // Gęstość fizyczna w objętości zajmowanej na początku kroku
+                // (φ sprzed ruchu brył) — spójnie z linearyzacją solvera.
+                let (state_ref, phi_ref) = (&ps.state, &ps.phi_old);
                 ps.phys[ys * w..ye * w].par_iter_mut().enumerate().for_each(|(k, out)| {
                     let i = ys * w + k;
                     let f = phi_ref[i].max(PHI_MIN);
@@ -1348,7 +1365,7 @@ impl Grid {
                     let ur = face_vel(Self::u_face_active(pm, w, x + 1, y), fu[y * (w + 1) + x + 1], Self::u_aperture(phi, w, x + 1, y));
                     let vu = face_vel(Self::v_face_active(pm, w, h, x, y), fv[y * w + x], Self::v_aperture(phi, w, h, x, y));
                     let vd = face_vel(Self::v_face_active(pm, w, h, x, y + 1), fv[(y + 1) * w + x], Self::v_aperture(phi, w, h, x, y + 1));
-                    let div = ((ur - ul + vd - vu) / dx) as f64;
+                    let div = ((ur - ul + vd - vu) / dx) as f64 + (phi[i] - ps.phi_old[i]) as f64 / dt as f64;
                     let p_new = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
                     let e = q[NS] as f64 - p_new * div * dt as f64;
                     let t = species::temperature_from_energy(&g, e).max(1.0);
@@ -1373,6 +1390,8 @@ impl Grid {
                 self.gas[i] = new_gas[k];
                 self.temperature[i] = new_t[k];
                 self.pressure[i] = new_p[k];
+                // Gaz zajmuje teraz geometrię po ruchu brył.
+                self.phi_prev[i] = self.pressure_scratch.phi[i];
                 let ps = &self.pressure_scratch;
                 let p_solved = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
                 // Szczyt (kumulowany do odczytu przez `step_destruction`) =

@@ -2269,3 +2269,212 @@ fn debug_engine_activity() {
     println!("{reasons:?}");
     for s in far_samples { println!("{s:?}"); }
 }
+
+#[test]
+#[ignore]
+fn debug_global_drift() {
+    for variant in 0..3 {
+        let mut g = Grid::new(480, 270);
+        for x in 0..480 { g.set_material(x, 269, Material::Wall); }
+        if variant >= 1 {
+            for y in 100..200 { g.set_material(110, y, Material::SteelPipe); g.set_material(131, y, Material::SteelPipe); }
+        }
+        if variant >= 2 {
+            let mut cells = Vec::new();
+            for dx in 0..20 { for dy in 0..20 { cells.push(iron_cell(dx, dy)); } }
+            let b = g.spawn_rotating_body(200.0, 150.0, cells).unwrap();
+            g.set_body_fixed(b, true);
+        }
+        for _ in 0..90 { g.step(1.0 / 60.0); }
+        let (vx, vy) = g.velocity_at(400, 120);
+        let (a, t) = g.active_chunk_stats();
+        println!("variant {variant}: v(400,120)=({vx:.3},{vy:.3}) dp={:.2} active {a}/{t}", g.pressure_at(400, 240));
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_engine_drift_stages() {
+    for variant in 0..3 {
+        let mut sc = crate::scenes::engine_otto();
+        let g = &mut sc.grid;
+        if variant == 0 { g.automation_rules.clear(); g.automation_prev.clear(); }
+        if variant == 1 { g.automation_rules.truncate(1); g.automation_prev.truncate(1); }
+        for _ in 0..90 { g.step(1.0 / 60.0); }
+        let (vx, vy) = g.velocity_at(400, 120);
+        let (a, t) = g.active_chunk_stats();
+        println!("variant {variant}: v(400,120)=({vx:.3},{vy:.3}) dp240={:.2} active {a}/{t}", g.pressure_at(400, 240));
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_tank_drift() {
+    for liquid in [Material::Gasoline, Material::Water] {
+        let mut g = Grid::new(480, 270);
+        for x in 0..480 { g.set_material(x, 269, Material::Wall); }
+        for y in 70..80 { for x in 104..112 { g.set_material(x, y, liquid); } }
+        for x in 103..113 { g.set_material(x, 80, Material::SteelPipe); }
+        for y in 69..81 { g.set_material(103, y, Material::SteelPipe); g.set_material(112, y, Material::SteelPipe); }
+        for t in 0..90 {
+            g.step(1.0 / 60.0);
+            if t % 30 == 29 {
+                let (vx, vy) = g.velocity_at(400, 120);
+                let fuel: f32 = g.gas.iter().map(|s| s[Species::Gasoline as usize] + s[Species::H2O as usize]).sum::<f32>() * 1.25e-4;
+                println!("{liquid:?} t={t}: v=({vx:.3},{vy:.3}) dp240={:.2} vapor={fuel:.5}kg maxv={:.2}", g.pressure_at(400, 240),
+                    (0..480).flat_map(|x| (0..269).map(move |y| (x,y))).map(|(x,y)| { let (a,b)=g.velocity_at(x,y); a.abs().max(b.abs()) }).fold(0.0f32, f32::max));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_engine_first_ticks() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    g.automation_rules.clear(); g.automation_prev.clear();
+    for t in 0..90 {
+        g.step(1.0 / 60.0);
+        if t % 6 != 5 { continue; }
+        let mut best = (0.0f32, 0usize, 0usize);
+        for y in 0..270 { for x in 0..480 { let (a,b) = g.velocity_at(x,y); let m = a.abs().max(b.abs()); if m > best.0 { best = (m, x, y); } } }
+        let (_, _, ang, w) = g.body_kinematics(sc.flywheel).unwrap();
+        println!("t={t} maxv={:.2} at ({},{}) p_there={:.0} dp240={:.2} fly w={w:.3} ang={ang:.3} piston y={:.3}", best.0, best.1, best.2, g.pressure_at(best.1, best.2), g.pressure_at(400,240), g.rotating_bodies[sc.piston].pos_y);
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_engine_first_spike() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    g.automation_rules.truncate(1); g.automation_prev.truncate(1);
+    let dt = 1.0 / 60.0;
+    for t in 0..120 {
+        let steps: [(&str, fn(&mut Grid, f32)); 6] = [
+            ("heat", |g, dt| g.step_heat_and_combustion(dt)),
+            ("rad", |g, dt| g.step_radiation(dt)),
+            ("pressure", |g, dt| g.step_pressure(dt)),
+            ("phase", |g, dt| g.step_phase_transitions(dt)),
+            ("bodies", |g, dt| g.step_rotating_bodies(dt)),
+            ("rest", |g, dt| { g.step_destruction(); g.step_falling_bodies(dt); for _ in 0..3 { g.step_gravity_liquid(); } g.step_liquid_pressure_equalize(); g.step_gravity_solid(); g.step_pumps(); g.step_automation(dt); }),
+        ];
+        g.begin_tick();
+        for (name, f) in steps {
+            f(g, dt);
+            let mut best = (0.0f32, 0, 0);
+            for y in 0..270 { for x in 0..480 { let i = g.idx(x, y); if g.gas_open(i) { let p = g.pressure_at(x, y).abs(); if p > best.0 { best = (p, x, y); } } } }
+            if best.0 > 100000.0 && t > 3 {
+                let (x, y) = (best.1, best.2);
+                println!("t={t} after {name}: |dp|={:.0} at ({x},{y}) T={} phi={} gas={:?}", best.0, g.temperature_at(x, y), g.cell_phi(g.idx(x,y)), g.gas[g.idx(x,y)]);
+                for yy in y.saturating_sub(1)..=y+1 { let row: Vec<String> = (x.saturating_sub(2)..=x+2).map(|xx| format!("{:?}/{:.2}", g.material_at(xx,yy), g.cell_phi(g.idx(xx,yy)))).collect(); println!("   {row:?}"); }
+                return;
+            }
+        }
+        g.end_tick();
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_gasoline_leak() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    g.automation_rules.clear(); g.automation_prev.clear();
+    let inside = |x: usize, y: usize| (104..=111).contains(&x) && (70..=79).contains(&y) || (x == 111 && (80..=125).contains(&y));
+    let snapshot = |g: &Grid| -> Vec<(usize, usize)> {
+        let mut v = vec![]; for y in 0..270 { for x in 0..480 { if g.material_at(x, y) == Material::Gasoline && !inside(x, y) { v.push((x, y)); } } } v
+    };
+    println!("start outside: {:?}", snapshot(g));
+    let dt = 1.0 / 60.0;
+    for t in 0..24 {
+        g.begin_tick();
+        g.step_heat_and_combustion(dt); g.step_radiation(dt); g.step_pressure(dt); g.step_phase_transitions(dt);
+        let a = snapshot(g).len();
+        g.step_destruction(); g.step_falling_bodies(dt); g.step_rotating_bodies(dt);
+        let b = snapshot(g).len();
+        for _ in 0..3 { g.step_gravity_liquid(); }
+        let c = snapshot(g).len();
+        g.step_liquid_pressure_equalize(); g.step_gravity_solid(); g.step_pumps(); g.step_automation(dt);
+        g.end_tick();
+        let s = snapshot(g);
+        if !s.is_empty() { println!("t={t} after phase {a} bodies {b} liquid {c} end {} first {:?}", s.len(), &s[..s.len().min(6)]); }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_starter_mass() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    g.automation_rules.truncate(1); g.automation_prev.truncate(1);
+    let mass = |g: &Grid| -> f64 { g.gas.iter().map(|s| species::total_density(s)).sum::<f64>() * 1.25e-4 };
+    for t in 0..120 {
+        let m0 = mass(g);
+        g.begin_tick();
+        g.step_heat_and_combustion(1.0/60.0); g.step_radiation(1.0/60.0);
+        let m1 = mass(g);
+        g.step_pressure(1.0/60.0);
+        let m2 = mass(g);
+        g.step_phase_transitions(1.0/60.0); g.step_destruction(); g.step_falling_bodies(1.0/60.0);
+        let m3 = mass(g);
+        g.step_rotating_bodies(1.0/60.0);
+        let m4 = mass(g);
+        for _ in 0..3 { g.step_gravity_liquid(); } g.step_liquid_pressure_equalize(); g.step_gravity_solid(); g.step_pumps(); g.step_automation(1.0/60.0);
+        g.end_tick();
+        let m5 = mass(g);
+        if t >= 50 && t <= 62 { println!("iters={} t={t} total={m0:.5} heat {:+.2e} pressure {:+.2e} phase {:+.2e} bodies {:+.2e} rest {:+.2e} dp240={:.1}", g.last_pressure_iterations(), m1-m0, m2-m1, m3-m2, m4-m3, m5-m4, g.pressure_at(400,240)); }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_starter_extremes() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    g.automation_rules.truncate(1); g.automation_prev.truncate(1);
+    for t in 0..60 {
+        g.step(1.0/60.0);
+        if t >= 52 {
+            let mut tmin = (1e9f32, 0, 0); let mut tmax = (0.0f32, 0, 0); let mut pmin = (1e9f32,0,0); let mut vmax=(0.0f32,0,0);
+            for y in 0..270 { for x in 0..480 { let i = g.idx(x,y); if !g.gas_open(i) { continue; }
+                let tt = g.temperature[i]; if tt < tmin.0 { tmin = (tt,x,y); } if tt > tmax.0 { tmax = (tt,x,y); }
+                let p = g.pressure_at(x,y); if p < pmin.0 { pmin = (p,x,y); }
+                let (a,b)=g.velocity_at(x,y); let m=a.abs().max(b.abs()); if m>vmax.0 { vmax=(m,x,y); } } }
+            let (_,_,ang,w)=g.body_kinematics(sc.flywheel).unwrap();
+            println!("t={t} Tmin={tmin:?} Tmax={tmax:?} pmin={pmin:?} vmax={vmax:?} fly w={w:.2} piston_y={:.2}", g.rotating_bodies[sc.piston].pos_y);
+            let _ = ang;
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_corner_cell() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    g.automation_rules.truncate(1); g.automation_prev.truncate(1);
+    let show = |g: &Grid, label: &str| {
+        print!("{label}: ");
+        for y in 165..=170 {
+            let i = g.idx(111, y);
+            print!("[y{y} {:?} phi={:.2} prev={:.2} m={:.3} T={:.0} p={:.0}] ", g.material_at(111,y), g.cell_phi(i), g.phi_prev[i], species::total_density(&g.gas[i]), g.temperature[i], g.pressure_at(111,y));
+        }
+        println!();
+    };
+    let dt = 1.0/60.0;
+    for t in 0..56 {
+        if t < 53 { g.step(dt); continue; }
+        g.begin_tick();
+        g.step_heat_and_combustion(dt); g.step_radiation(dt);
+        show(g, &format!("t{t} pre-pressure"));
+        g.step_pressure(dt);
+        show(g, &format!("t{t} post-pressure"));
+        g.step_phase_transitions(dt); g.step_destruction(); g.step_falling_bodies(dt);
+        g.step_rotating_bodies(dt);
+        show(g, &format!("t{t} post-bodies piston_y={:.2}", g.rotating_bodies[sc.piston].pos_y));
+        for _ in 0..3 { g.step_gravity_liquid(); } g.step_liquid_pressure_equalize(); g.step_gravity_solid(); g.step_pumps(); g.step_automation(dt);
+        g.end_tick();
+    }
+}
