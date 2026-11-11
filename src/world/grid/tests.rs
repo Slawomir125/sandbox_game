@@ -2240,6 +2240,15 @@ fn profile_engine() {
         g.step_automation(dt); lap(11, &mut acc);
         g.end_tick();
     }
+    use std::sync::atomic::Ordering;
+    for s in super::fluid::STAGE_NS.iter() { s.store(0, Ordering::Relaxed); }
+    let t = Instant::now();
+    let mut subs = 0;
+    for _ in 0..n { subs += g.body_substeps_needed(dt); g.step(dt); }
+    println!("full step: {:.2} ms/tick, avg substeps {:.2}", t.elapsed().as_secs_f64() * 1000.0 / n as f64, subs as f64 / n as f64);
+    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  mg apply"].iter().enumerate() {
+        println!("  gas {name:>10}: {:8.2} ms/tick", super::fluid::STAGE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
+    }
     let (a, tot) = g.active_chunk_stats();
     println!("active chunks {a}/{tot}, iters={}", g.last_pressure_iterations());
     for k in 0..12 { println!("{:>10}: {:8.2} ms", names[k], acc[k].as_secs_f64() * 1000.0 / n as f64); }
@@ -2269,6 +2278,18 @@ fn debug_engine_activity() {
     println!("{reasons:?} active={:?}", g.active_chunk_stats());
     for cy in 0..g.chunks_y { let row: String = (0..g.chunks_x).map(|cx| if g.chunk_active[cy*g.chunks_x+cx] {'#'} else {'.'}).collect(); println!("{row}"); }
     for s in far_samples { println!("{s:?}"); }
+    // Mapa: maks. |u| na chunk (cyfra = m/s, zaokrąglone; '.' < 0.3).
+    let cs = g.width / g.chunks_x;
+    for cy in 0..g.chunks_y {
+        let row: String = (0..g.chunks_x).map(|cx| {
+            let mut m = 0.0f32;
+            for y in cy*cs..((cy+1)*cs).min(g.height) { for x in cx*cs..((cx+1)*cs).min(g.width) {
+                let (vx, vy) = g.velocity_at(x, y); m = m.max(vx.abs().max(vy.abs()));
+            }}
+            if m < 0.3 { '.' } else if m < 1.0 { 'o' } else if m < 9.5 { char::from_digit(m.round() as u32, 10).unwrap() } else { '#' }
+        }).collect();
+        println!("{row}");
+    }
 }
 
 #[test]
@@ -2477,5 +2498,19 @@ fn debug_corner_cell() {
         show(g, &format!("t{t} post-bodies piston_y={:.2}", g.rotating_bodies[sc.piston].pos_y));
         for _ in 0..3 { g.step_gravity_liquid(); } g.step_liquid_pressure_equalize(); g.step_gravity_solid(); g.step_pumps(); g.step_automation(dt);
         g.end_tick();
+    }
+}
+
+#[test]
+#[ignore]
+fn debug_body_speeds() {
+    let mut sc = crate::scenes::engine_otto();
+    let g = &mut sc.grid;
+    for t in 0..120 {
+        g.step(1.0 / 60.0);
+        if t % 10 == 0 {
+            let s: Vec<String> = g.rotating_bodies.iter().map(|b| format!("v=({:.2},{:.2}) w={:.2} pts={}", b.vel_x, b.vel_y, b.angular_vel, b.surface_points.len())).collect();
+            println!("t={t} subs={} {:?}", g.body_substeps_needed(1.0 / 60.0), s);
+        }
     }
 }

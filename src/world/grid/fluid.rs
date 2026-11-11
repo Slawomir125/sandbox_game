@@ -50,7 +50,10 @@ const MAX_TRANSPORT_SUBSTEPS: usize = 1024;
 /// przez bryłę) jest dla gazu zamknięta.
 pub(super) const PHI_MIN: f32 = 0.05;
 /// Tolerancja solvera ciśnienia — maks. residuum dywergencji [1/s].
-const PRESSURE_TOLERANCE: f64 = 1e-5;
+/// Dopuszczalny błąd ciśnienia po rozwiązaniu [Pa]. Resztę równania
+/// (jednostki dywergencji, 1/s) przelicza się na błąd ciśnienia przez
+/// δp ≈ r·γ·p·Δt — próg ≪ PRESSURE_EPS aktywności i skal fizycznych.
+const PRESSURE_ERROR_PA: f64 = 0.05;
 const PRESSURE_MAX_ITERATIONS: usize = 600;
 
 /// Bufory robocze solvera ciśnienia (f64) — trzymane w `Grid`, żeby nie
@@ -90,6 +93,10 @@ pub(crate) struct PressureScratch {
     flux_u: Vec<Q>,
     flux_v: Vec<Q>,
     pub(super) last_iterations: usize,
+    /// Rozgrzewka PCG: zakres wierszy [r0, r1) i krok, z którym policzono
+    /// obecne `q` (korekta ciśnienia ~ ∝ Δt).
+    pub(super) q_range: (usize, usize),
+    pub(super) q_dt: f64,
 }
 
 impl PressureScratch {
@@ -120,6 +127,8 @@ impl PressureScratch {
             flux_u: Vec::new(),
             flux_v: Vec::new(),
             last_iterations: 0,
+            q_range: (0, 0),
+            q_dt: 0.0,
         }
     }
 }
@@ -142,6 +151,14 @@ fn minmod(a: f32, b: f32) -> f32 {
     } else {
         b
     }
+}
+
+/// Profilowanie etapów kroku gazu [ns]: thermo, advect, visc, solve, transport, diffuse.
+pub(crate) static STAGE_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+fn stage_add(k: usize, t: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    STAGE_NS[k].fetch_add((now - *t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    *t = now;
 }
 
 impl Grid {
@@ -385,14 +402,26 @@ impl Grid {
         let ya = y0.saturating_sub(2);
         let yb = (y1 + 2).min(h);
 
+        let mut t = std::time::Instant::now();
+        let mut lap = |k: usize| {
+            let now = std::time::Instant::now();
+            STAGE_NS[k].fetch_add((now - t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            t = now;
+        };
         self.compute_open_and_thermo(ya, yb);
+        lap(0);
         self.advect_face_velocities(dt, y0, y1);
+        lap(1);
         self.apply_gravity_and_viscosity(dt, y0, y1);
         self.enforce_wall_faces(y0, y1);
+        lap(2);
         self.solve_pressure(dt, y0, y1);
+        lap(3);
         self.correct_face_velocities(dt, y0, y1);
         self.transport_conserved(dt, y0, y1, ya, yb);
+        lap(4);
         self.diffuse_species(dt, y0, y1, ya, yb);
+        lap(5);
         let _ = (w, h);
     }
 
@@ -836,6 +865,7 @@ impl Grid {
         let dtd = dt as f64;
         let (r0, r1) = (y0 * w, y1 * w);
 
+        let mut tt = std::time::Instant::now();
         // Niewiadome = przepuszczające komórki przetwarzane w tym ticku.
         for i in r0..r1 {
             self.pressure_scratch.unknown[i] = self.open_gas_scratch[i] && self.process_mask[i];
@@ -872,13 +902,35 @@ impl Grid {
             ps.r = rv;
         }
 
+        stage_add(6, &mut tt);
         // PCG z MIC(0) (Bridson, "Fluid Simulation for Computer Graphics").
         let ps = &mut self.pressure_scratch;
+        // Rozgrzewka: q z poprzedniego rozwiązania (przeskalowane o Δt/Δt_poprz),
+        // r ← b − A·q. Między podkrokami przepływ zmienia się niewiele.
+        let (qr0, qr1) = ps.q_range;
+        let scale = if ps.q_dt > 0.0 { dtd / ps.q_dt } else { 0.0 };
+        let mut warm = false;
         for i in r0..r1 {
-            ps.q[i] = 0.0;
+            if ps.unknown[i] && i >= qr0 && i < qr1 && scale > 0.0 {
+                ps.q[i] *= scale;
+                warm |= ps.q[i] != 0.0;
+            } else {
+                ps.q[i] = 0.0;
+            }
         }
+        if warm {
+            let PressureScratch { adiag, ax, ay, q, unknown, as_, r, .. } = &mut *ps;
+            Self::matvec(adiag, ax, ay, unknown, q, as_, r0, r1, w);
+            r[r0..r1].par_iter_mut().zip(as_[r0..r1].par_iter()).for_each(|(rv, av)| *rv -= av);
+        }
+        ps.q_range = (r0, r1);
+        ps.q_dt = dtd;
+        let tolerance = PRESSURE_ERROR_PA / (1.4 * crate::simulation::pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64 * dtd);
         let max_r = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
-        if max_r <= PRESSURE_TOLERANCE {
+        // Zawsze co najmniej 20× redukcji reszty (spokojne sceny zostają
+        // dokładne), ale nie ponad fizyczną potrzebę w scenach gwałtownych.
+        let tolerance = tolerance.min(0.05 * max_r).max(1e-9);
+        if max_r <= 1e-9 {
             ps.last_iterations = 0;
             return;
         }
@@ -914,9 +966,12 @@ impl Grid {
             let (unk, ex, kx, ky) = (&ps.unknown[r0..r1], &ps.mg_extra[..n], &ps.mg_kx[..n], &ps.mg_ky[..n]);
             ps.mg.build(w, rows, unk, ex, kx, ky);
         }
+        stage_add(7, &mut tt);
         let apply_precond = |ps: &mut PressureScratch| {
+            let mut t = std::time::Instant::now();
             let PressureScratch { r, z, mg, .. } = ps;
             mg.apply(&r[r0..r1], &mut z[r0..r1]);
+            stage_add(9, &mut t);
         };
 
         apply_precond(ps);
@@ -929,29 +984,8 @@ impl Grid {
             iters = it + 1;
             // as = A s
             {
-                let (adiag, ax, ay, s, unk) = (&ps.adiag, &ps.ax, &ps.ay, &ps.s, &ps.unknown);
-                ps.as_[r0..r1].par_iter_mut().enumerate().for_each(|(k, out)| {
-                    let i = r0 + k;
-                    if !unk[i] {
-                        *out = 0.0;
-                        return;
-                    }
-                    let x = i % w;
-                    let mut v = adiag[i] * s[i];
-                    if x + 1 < w {
-                        v += ax[i] * s[i + 1];
-                    }
-                    if x > 0 {
-                        v += ax[i - 1] * s[i - 1];
-                    }
-                    if i + w < r1 {
-                        v += ay[i] * s[i + w];
-                    }
-                    if i >= r0 + w {
-                        v += ay[i - w] * s[i - w];
-                    }
-                    *out = v;
-                });
+                let PressureScratch { adiag, ax, ay, s, unknown, as_, .. } = &mut *ps;
+                Self::matvec(adiag, ax, ay, unknown, s, as_, r0, r1, w);
             }
             let denom: f64 = det_dot(&ps.s[r0..r1], &ps.as_[r0..r1], w);
             if denom.abs() < 1e-300 {
@@ -976,7 +1010,7 @@ impl Grid {
                     })
                     .reduce(|| 0.0, f64::max)
             };
-            if max_res <= PRESSURE_TOLERANCE {
+            if max_res <= tolerance {
                 break;
             }
             apply_precond(ps);
@@ -991,6 +1025,34 @@ impl Grid {
             sigma = sigma_new;
         }
         ps.last_iterations = iters;
+        stage_add(8, &mut tt);
+    }
+
+    /// out = A·src w wierszach [r0, r1) (5-punktowy, symetryczny).
+    #[allow(clippy::too_many_arguments)]
+    fn matvec(adiag: &[f64], ax: &[f64], ay: &[f64], unk: &[bool], src: &[f64], out: &mut [f64], r0: usize, r1: usize, w: usize) {
+        out[r0..r1].par_iter_mut().enumerate().for_each(|(k, out)| {
+            let i = r0 + k;
+            if !unk[i] {
+                *out = 0.0;
+                return;
+            }
+            let x = i % w;
+            let mut v = adiag[i] * src[i];
+            if x + 1 < w {
+                v += ax[i] * src[i + 1];
+            }
+            if x > 0 {
+                v += ax[i - 1] * src[i - 1];
+            }
+            if i + w < r1 {
+                v += ay[i] * src[i + w];
+            }
+            if i >= r0 + w {
+                v += ay[i - w] * src[i - w];
+            }
+            *out = v;
+        });
     }
 
     /// Ciśnienie po rozwiązaniu (niewiadome: p*+q, reszta: warunek brzegowy).

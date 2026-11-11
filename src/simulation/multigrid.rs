@@ -20,6 +20,8 @@ use rayon::prelude::*;
 
 /// Poziomy mniejsze od tego liczone sekwencyjnie (narzut rayon > zysk).
 const PARALLEL_MIN_CELLS: usize = 16_384;
+/// Wierszy na zadanie rayon w równoległych przejściach.
+const ROWS_PER_TASK: usize = 8;
 
 /// Surowy wskaźnik do zapisu w miejscu z wielu wątków w półkroku red-black.
 /// Bezpieczeństwo: w półkroku koloru c każda komórka koloru c jest pisana
@@ -36,6 +38,8 @@ const COARSEST_SWEEPS: usize = 40;
 const COARSEST_MAX_CELLS: usize = 64;
 /// Mnożnik korekty z grubej siatki (kompensacja agregacji stałej po kawałkach).
 const COARSE_CORRECTION_SCALE: f32 = 1.6;
+/// Liczba wywołań grubszego poziomu na poziom (1 = V-cykl, 2 = W-cykl).
+const CYCLE_GAMMA: usize = 2;
 
 #[derive(Default)]
 struct Level {
@@ -90,11 +94,10 @@ impl Level {
         }
     }
 
-    /// Σ k·x sąsiadów komórki i.
-    #[inline]
-    fn neighbor_sum(&self, xs: &[f32], i: usize) -> f32 {
+    /// Σ k·x sąsiadów komórki i = (x, y) (bez dzielenia — x, y podane).
+    #[inline(always)]
+    fn neighbor_sum(&self, xs: &[f32], i: usize, x: usize, y: usize) -> f32 {
         let (w, h) = (self.w, self.h);
-        let (x, y) = (i % w, i / w);
         let mut s = 0.0;
         if x + 1 < w {
             s += self.kx[i] * xs[i + 1];
@@ -111,40 +114,36 @@ impl Level {
         s
     }
 
-    /// Półkrok GS dla jednego koloru (komórki danego koloru zależą tylko od
-    /// sąsiadów drugiego koloru → równolegle).
-    /// Półkrok Gaussa-Seidla dla jednego koloru, w miejscu.
+    /// Półkrok Gaussa-Seidla dla jednego koloru, w miejscu (komórki danego
+    /// koloru zależą tylko od sąsiadów drugiego koloru → równolegle, bloki
+    /// po ROWS_PER_TASK wierszy, żeby narzut rayon nie dominował).
     fn gs_color(&mut self, color: usize) {
         let (w, h) = (self.w, self.h);
-        if w * h < PARALLEL_MIN_CELLS {
-            for y in 0..h {
-                let start = (color + y) % 2;
-                let mut x = start;
-                while x < w {
-                    let i = y * w + x;
-                    if self.unk[i] {
-                        self.x[i] = (self.b[i] + self.neighbor_sum(&self.x, i)) / self.diag[i];
-                    }
-                    x += 2;
-                }
-            }
-            return;
-        }
-        let ptr = SyncPtr(self.x.as_mut_ptr());
-        let this = &*self;
-        (0..h).into_par_iter().for_each(|y| {
-            let p = ptr;
-            let start = (color + y) % 2;
-            let mut x = start;
+        let row = |this: &Level, xs: *mut f32, y: usize| {
+            let mut x = (color + y) % 2;
             while x < w {
                 let i = y * w + x;
                 if this.unk[i] {
                     // SAFETY: patrz `SyncPtr` — sąsiedzi są innego koloru.
-                    let xs = unsafe { std::slice::from_raw_parts(p.0, w * h) };
-                    let v = (this.b[i] + this.neighbor_sum(xs, i)) / this.diag[i];
-                    unsafe { *p.0.add(i) = v };
+                    let xr = unsafe { std::slice::from_raw_parts(xs, w * h) };
+                    let v = (this.b[i] + this.neighbor_sum(xr, i, x, y)) / this.diag[i];
+                    unsafe { *xs.add(i) = v };
                 }
                 x += 2;
+            }
+        };
+        let ptr = SyncPtr(self.x.as_mut_ptr());
+        let this = &*self;
+        if w * h < PARALLEL_MIN_CELLS {
+            for y in 0..h {
+                row(this, ptr.0, y);
+            }
+            return;
+        }
+        (0..h.div_ceil(ROWS_PER_TASK)).into_par_iter().for_each(|blk| {
+            let p = ptr;
+            for y in blk * ROWS_PER_TASK..((blk + 1) * ROWS_PER_TASK).min(h) {
+                row(this, p.0, y);
             }
         });
     }
@@ -157,7 +156,7 @@ impl Level {
             for (x, o) in row.iter_mut().enumerate() {
                 let i = y * w + x;
                 *o = if this.unk[i] {
-                    this.b[i] - (this.diag[i] * this.x[i] - this.neighbor_sum(&this.x, i))
+                    this.b[i] - (this.diag[i] * this.x[i] - this.neighbor_sum(&this.x, i, x, y))
                 } else {
                     0.0
                 };
@@ -166,7 +165,11 @@ impl Level {
         if w * self.h < PARALLEL_MIN_CELLS {
             r.chunks_mut(w).enumerate().for_each(compute_row);
         } else {
-            r.par_chunks_mut(w).enumerate().for_each(compute_row);
+            r.par_chunks_mut(w * ROWS_PER_TASK).enumerate().for_each(|(blk, rows)| {
+                for (k, row) in rows.chunks_mut(w).enumerate() {
+                    compute_row((blk * ROWS_PER_TASK + k, row));
+                }
+            });
         }
         self.r = r;
     }
@@ -235,6 +238,10 @@ impl Multigrid {
 
     /// z = M⁻¹·r (jeden V-cykl od zera).
     pub fn apply(&mut self, r: &[f64], z: &mut [f64]) {
+        self.apply_with(r, z, CYCLE_GAMMA, COARSE_CORRECTION_SCALE);
+    }
+
+    pub(crate) fn apply_with(&mut self, r: &[f64], z: &mut [f64], gamma: usize, scale: f32) {
         {
             let l0 = &mut self.levels[0];
             let n = l0.w * l0.h;
@@ -242,7 +249,7 @@ impl Multigrid {
                 *b = rv as f32;
             }
         }
-        self.vcycle(0);
+        self.cycle(0, true, gamma, scale);
         let l0 = &self.levels[0];
         let n = l0.w * l0.h;
         for ((zv, &u), &xv) in z[..n].iter_mut().zip(&l0.unk).zip(&l0.x) {
@@ -250,9 +257,11 @@ impl Multigrid {
         }
     }
 
-    fn vcycle(&mut self, li: usize) {
+    /// Cykl wielosiatkowy na poziomie `li` (γ=1: V, γ=2: W). `zero`: start
+    /// od x=0 (inaczej kontynuacja od bieżącego x — drugi przebieg W-cyklu).
+    fn cycle(&mut self, li: usize, zero: bool, gamma: usize, scale: f32) {
         let last = self.levels.len() - 1;
-        {
+        if zero {
             let l = &mut self.levels[li];
             for v in l.x.iter_mut() {
                 *v = 0.0;
@@ -304,7 +313,10 @@ impl Multigrid {
                 c.b.par_chunks_mut(cw).enumerate().for_each(restrict_row);
             }
         }
-        self.vcycle(li + 1);
+        let g = if li + 1 == last { 1 } else { gamma };
+        for k in 0..g {
+            self.cycle(li + 1, k == 0, gamma, scale);
+        }
         // Przedłużenie (wstrzyknięcie) + korekta.
         {
             let (fine, coarse) = self.levels.split_at_mut(li + 1);
@@ -316,7 +328,7 @@ impl Multigrid {
             let prolong_row = |(fy, row): (usize, &mut [f32])| {
                 for (fx, v) in row.iter_mut().enumerate() {
                     if unk[fy * fw + fx] {
-                        *v += COARSE_CORRECTION_SCALE * c.x[(fy / 2) * c.w + fx / 2];
+                        *v += scale * c.x[(fy / 2) * c.w + fx / 2];
                     }
                 }
             };
@@ -330,6 +342,91 @@ impl Multigrid {
         for _ in 0..POST_SWEEPS {
             l.gs_color(1);
             l.gs_color(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_pcg_cycles() {
+        let (w, h) = (480usize, 146usize);
+        let n = w * h;
+        // Ściany: kilka prostokątów (jak cylinder) — dziury w obszarze.
+        let unk: Vec<bool> = (0..n).map(|i| { let (x, y) = (i % w, i / w); !((100..104).contains(&x) && (20..120).contains(&y)) && !((130..134).contains(&x) && (20..120).contains(&y)) }).collect();
+        let extra: Vec<f64> = (0..n).map(|i| if unk[i] { 0.0046 } else { 0.0 } + if i / w == 0 { 1.0 } else { 0.0 }).collect();
+        let kx: Vec<f64> = (0..n).map(|i| if i % w + 1 < w && unk[i] && unk[i + 1] { 1.0 } else { 0.0 }).collect();
+        let ky: Vec<f64> = (0..n).map(|i| if i / w + 1 < h && unk[i] && unk[i + w] { 1.0 } else { 0.0 }).collect();
+        let matvec = |s: &[f64], out: &mut [f64]| {
+            for i in 0..n {
+                if !unk[i] { out[i] = 0.0; continue; }
+                let (x, y) = (i % w, i / w);
+                let mut d = extra[i] + kx[i] + ky[i];
+                let mut v = 0.0;
+                if x > 0 { d += kx[i - 1]; v += kx[i - 1] * s[i - 1]; }
+                if y > 0 { d += ky[i - w]; v += ky[i - w] * s[i - w]; }
+                if x + 1 < w { v += kx[i] * s[i + 1]; }
+                if y + 1 < h { v += ky[i] * s[i + w]; }
+                out[i] = d * s[i] - v;
+            }
+        };
+        let mut mg = Multigrid::default();
+        mg.build(w, h, &unk, &extra, &kx, &ky);
+        for (gamma, scale) in [(1, 1.6f32), (2, 1.6), (2, 1.8), (2, 2.0), (3, 1.6), (3, 1.8)] {
+            let b: Vec<f64> = (0..n).map(|i| if unk[i] { (((i * 7919) % 1000) as f64 / 1000.0 - 0.5) + if (200..230).contains(&(i % w)) && (60..80).contains(&(i / w)) { 50.0 } else { 0.0 } } else { 0.0 }).collect();
+            let mut r = b.clone();
+            let mut q = vec![0.0; n];
+            let mut z = vec![0.0; n];
+            let mut as_ = vec![0.0; n];
+            let r0 = r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+            let t = std::time::Instant::now();
+            mg.apply_with(&r, &mut z, gamma, scale);
+            let mut s = z.clone();
+            let mut sigma: f64 = z.iter().zip(&r).map(|(a, b)| a * b).sum();
+            let mut it = 0;
+            while it < 200 {
+                it += 1;
+                matvec(&s, &mut as_);
+                let alpha = sigma / s.iter().zip(&as_).map(|(a, b)| a * b).sum::<f64>();
+                for i in 0..n { q[i] += alpha * s[i]; r[i] -= alpha * as_[i]; }
+                if r.iter().fold(0.0f64, |m, v| m.max(v.abs())) < 1e-6 * r0 { break; }
+                mg.apply_with(&r, &mut z, gamma, scale);
+                let sn: f64 = z.iter().zip(&r).map(|(a, b)| a * b).sum();
+                let beta = sn / sigma;
+                for i in 0..n { s[i] = z[i] + beta * s[i]; }
+                sigma = sn;
+            }
+            println!("gamma={gamma} scale={scale}: {it} iters, {:?}", t.elapsed());
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_vcycle() {
+        let (w, h) = (480usize, 146usize);
+        let n = w * h;
+        let unk = vec![true; n];
+        let extra = vec![1e-3f64; n];
+        let kx: Vec<f64> = (0..n).map(|i| if i % w + 1 < w { 1.0 } else { 0.0 }).collect();
+        let ky: Vec<f64> = (0..n).map(|i| if i / w + 1 < h { 1.0 } else { 0.0 }).collect();
+        let mut mg = Multigrid::default();
+        let t = std::time::Instant::now();
+        mg.build(w, h, &unk, &extra, &kx, &ky);
+        println!("build {:?}, levels {}", t.elapsed(), mg.levels.len());
+        let r: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 / 1000.0 - 0.5).collect();
+        let mut z = vec![0.0; n];
+        for _ in 0..10 { mg.apply(&r, &mut z); }
+        let t = std::time::Instant::now();
+        for _ in 0..100 { mg.apply(&r, &mut z); }
+        println!("apply {:?}", t.elapsed() / 100);
+        for (k, l) in mg.levels.iter().enumerate() {
+            let t = std::time::Instant::now();
+            let mut l2 = Level { w: l.w, h: l.h, unk: l.unk.clone(), extra: l.extra.clone(), kx: l.kx.clone(), ky: l.ky.clone(), diag: l.diag.clone(), x: l.x.clone(), b: l.b.clone(), r: l.r.clone(), tmp: l.tmp.clone() };
+            for _ in 0..100 { l2.gs_color(0); }
+            println!("level {k} {}x{} half-sweep {:?}", l.w, l.h, t.elapsed() / 100);
         }
     }
 }

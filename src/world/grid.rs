@@ -317,7 +317,7 @@ impl Grid {
         // pierwsza rzecz do przykręcenia z powrotem w dół.
         const VEL_EPS: f32 = 0.3;
         const TEMP_EPS: f32 = 0.25;
-        const PRESSURE_EPS: f32 = 5.0;
+        const PRESSURE_EPS: f32 = 1.0;
         /// Gęstość gatunku spoza powietrza, powyżej której gaz uznajemy za
         /// "jeszcze mieszający się" [kg/m³].
         const FOREIGN_SPECIES_EPS: f32 = 1e-4;
@@ -340,9 +340,28 @@ impl Grid {
         }
         let m = self.material[i];
         if properties(m).is_gas {
-            let p_amb = self.ambient_pressure_row(y as isize) as f32;
-            if (self.pressure[i] - p_amb).abs() > PRESSURE_EPS {
-                return true;
+            // Ruch wymusza tylko RÓŻNICA ciśnień między sąsiadami (ponad
+            // hydrostatyczną), nie stałe przesunięcie poziomu — spoczywający
+            // gaz w szczelnym zbiorniku albo płaska "górka" ciśnienia daleko
+            // od silnika nie wymaga liczenia. PRESSURE_EPS ≈ różnica, która
+            // przez jeden tick rozpędziłaby powietrze o ~VEL_EPS:
+            // Δp = VEL_EPS·ρ·Δx/Δt ≈ 0,3·1,2·0,05·60 ≈ 1 Pa.
+            let dev = self.pressure[i] - self.ambient_pressure_row(y as isize) as f32;
+            let (w, h) = (self.width, self.height);
+            let neighbours = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < w).then(|| i + 1),
+                (y > 0).then(|| i - w),
+                (y + 1 < h).then(|| i + w),
+            ];
+            for n in neighbours.into_iter().flatten() {
+                if !properties(self.material[n]).is_gas {
+                    continue;
+                }
+                let dev_n = self.pressure[n] - self.ambient_pressure_row((n / w) as isize) as f32;
+                if (dev - dev_n).abs() > PRESSURE_EPS {
+                    return true;
+                }
             }
             let g = &self.gas[i];
             // Wszystko poza N₂/O₂ (produkty, opary, sadza, mgła) jeszcze
@@ -466,19 +485,44 @@ impl Grid {
     }
 
     /// Liczba podkroków ticku wynikająca z najszybszej powierzchni bryły.
-    fn body_substeps_needed(&self, dt: f32) -> usize {
+    /// Liczba podkroków ticku: powierzchnia bryły ma przesunąć się wzdłuż
+    /// normalnej o ≤ 0,5 komórki na podkrok. Liczy się tylko składowa
+    /// normalna (ona wypycha gaz) — obracająca się tarcza prawie nie zmienia
+    /// zajęcia komórek. Normalne wygładzone po sąsiednich punktach brzegu
+    /// (promień ~2 komórek), żeby schodki rastra nie udawały ruchomych ścianek.
+    pub(crate) fn body_substeps_needed(&self, dt: f32) -> usize {
         const MAX_SUBSTEPS: usize = 8;
+        /// Maks. przesunięcie powierzchni (wzdłuż normalnej) na podkrok [komórki].
+        const BODY_MAX_SHIFT_CELLS: f32 = 1.0;
+        const SMOOTH_R2: f32 = 2.5 * 2.5;
         let cs = heat::CELL_SIZE_M;
         let mut v_max = 0.0f32;
         for b in &self.rotating_bodies {
             if b.sleeping || b.fixed {
                 continue;
             }
-            let v = (b.vel_x * b.vel_x + b.vel_y * b.vel_y).sqrt()
-                + b.angular_vel.abs() * b.bounding_radius_cells * cs;
-            v_max = v_max.max(v);
+            let pts = &b.surface_points;
+            let r2 = SMOOTH_R2 * cs * cs;
+            for &(lx, ly, _, _) in pts {
+                let (mut nx, mut ny) = (0.0f32, 0.0f32);
+                for &(qx, qy, qnx, qny) in pts {
+                    let (dx, dy) = (qx - lx, qy - ly);
+                    if dx * dx + dy * dy <= r2 {
+                        nx += qnx;
+                        ny += qny;
+                    }
+                }
+                let len = (nx * nx + ny * ny).sqrt();
+                if len < 1e-6 {
+                    continue;
+                }
+                let (wnx, wny) = b.rotate(nx / len, ny / len);
+                let (rx, ry) = b.rotate(lx, ly);
+                let (vx, vy) = b.point_velocity(rx, ry);
+                v_max = v_max.max((vx * wnx + vy * wny).abs());
+            }
         }
-        ((v_max * dt / (0.5 * cs)).ceil() as usize).clamp(1, MAX_SUBSTEPS)
+        ((v_max * dt / (BODY_MAX_SHIFT_CELLS * cs)).ceil() as usize).clamp(1, MAX_SUBSTEPS)
     }
 
     /// Diagnostyka dla pętli gry: (liczba aktywnych chunków, liczba
