@@ -2256,9 +2256,9 @@ fn debug_engine_activity() {
     for y in 0..g.height { for x in 0..g.width {
         let i = g.idx(x, y);
         let (vx, vy) = g.velocity_at(x, y);
-        let r = if vx.abs().max(vy.abs()) > 0.1 { "vel" }
+        let r = if vx.abs().max(vy.abs()) > 0.3 { "vel" }
             else if (g.temperature[i] - AMBIENT_TEMPERATURE).abs() > 0.25 { "temp" }
-            else if g.gas_open(i) && g.pressure_at(x, y).abs() > 1.0 { "pressure" }
+            else if g.gas_open(i) && g.pressure_at(x, y).abs() > 5.0 { "pressure" }
             else if g.gas_open(i) && g.gas[i][Species::H2O as usize..].iter().any(|&v| v > 1e-4) { "species" }
             else if g.gas_open(i) && (species::mass_fraction(&g.gas[i], Species::O2) - species::AIR_MASS_FRACTION_O2).abs() > 1e-4 { "o2" }
             else if g.heat_release[i] > 0.0 || g.ignition_progress[i] > 0.0 { "comb" }
@@ -2266,7 +2266,8 @@ fn debug_engine_activity() {
         *reasons.entry(r).or_insert(0) += 1;
         if x == 400 && y % 40 == 0 { far_samples.push((y, r, vx, vy, g.pressure_at(x, y), g.temperature[i])); }
     }}
-    println!("{reasons:?}");
+    println!("{reasons:?} active={:?}", g.active_chunk_stats());
+    for cy in 0..g.chunks_y { let row: String = (0..g.chunks_x).map(|cx| if g.chunk_active[cy*g.chunks_x+cx] {'#'} else {'.'}).collect(); println!("{row}"); }
     for s in far_samples { println!("{s:?}"); }
 }
 

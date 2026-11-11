@@ -315,9 +315,9 @@ impl Grid {
         // 82.6ms→53.1ms/tick. Jeśli w praktyce okaże się zbyt agresywne
         // (widoczne "zamarzanie" dalekiego zasięgu smug dymu/ciepła),
         // pierwsza rzecz do przykręcenia z powrotem w dół.
-        const VEL_EPS: f32 = 0.1;
+        const VEL_EPS: f32 = 0.3;
         const TEMP_EPS: f32 = 0.25;
-        const PRESSURE_EPS: f32 = 1.0;
+        const PRESSURE_EPS: f32 = 5.0;
         /// Gęstość gatunku spoza powietrza, powyżej której gaz uznajemy za
         /// "jeszcze mieszający się" [kg/m³].
         const FOREIGN_SPECIES_EPS: f32 = 1e-4;

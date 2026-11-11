@@ -1165,15 +1165,48 @@ impl Grid {
         let mut flux_v = std::mem::take(&mut self.pressure_scratch.flux_v);
         flux_u.resize((w + 1) * h, [0.0; NQ]);
         flux_v.resize(w * (h + 1), [0.0; NQ]);
-        for _ in 0..n_sub {
+        // Transport dwutempowy: ścianki "wolne" (CFL ≤ TRANSPORT_CFL dla
+        // pełnego kroku) dostają strumień raz, na cały krok (w podkroku 0);
+        // ścianki "szybkie" (strugi w zaworach) — w każdym podkroku, a
+        // kolejne podkroki liczą się tylko w pasie wierszy wokół nich.
+        // Każdy strumień trafia do obu komórek przy ściance — masa zachowana.
+        let slow_vel = TRANSPORT_CFL * dx / dt;
+        let (mut fast_lo, mut fast_hi) = (usize::MAX, 0usize);
+        for y in y0..y1 {
+            for x in 0..=w {
+                if Self::u_face_active(&self.process_mask, w, x, y) && self.face_u[self.u_idx(x, y)].abs() > slow_vel {
+                    fast_lo = fast_lo.min(y);
+                    fast_hi = fast_hi.max(y + 1);
+                }
+            }
+        }
+        for y in y0..(y1 + 1).min(h + 1) {
+            for x in 0..w {
+                if Self::v_face_active(&self.process_mask, w, h, x, y) && self.face_v[self.v_idx(x, y)].abs() > slow_vel {
+                    fast_lo = fast_lo.min(y.saturating_sub(1));
+                    fast_hi = fast_hi.max(y + 1);
+                }
+            }
+        }
+        let (fs, fe) = if fast_lo == usize::MAX {
+            (0, 0)
+        } else {
+            (fast_lo.saturating_sub(3).max(ys), (fast_hi + 3).min(ye))
+        };
+        for sub in 0..n_sub {
+            let (rs, re) = if sub == 0 { (ys, ye) } else { (fs, fe) };
+            if rs >= re {
+                break;
+            }
+            let slow_scale = n_sub as f32;
             // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.
             {
                 let ps = &mut self.pressure_scratch;
                 // Gęstość fizyczna w objętości zajmowanej na początku kroku
                 // (φ sprzed ruchu brył) — spójnie z linearyzacją solvera.
                 let (state_ref, phi_ref) = (&ps.state, &ps.phi_old);
-                ps.phys[ys * w..ye * w].par_iter_mut().enumerate().for_each(|(k, out)| {
-                    let i = ys * w + k;
+                ps.phys[rs * w..re * w].par_iter_mut().enumerate().for_each(|(k, out)| {
+                    let i = rs * w + k;
                     let f = phi_ref[i].max(PHI_MIN);
                     for q in 0..NQ {
                         out[q] = state_ref[i][q] / f;
@@ -1202,50 +1235,62 @@ impl Grid {
                 }
             };
             // Strumienie przez każdą ściankę liczone RAZ (wiersze ys..ye).
-            flux_u[ys * (w + 1)..ye * (w + 1)]
+            flux_u[rs * (w + 1)..re * (w + 1)]
                 .par_chunks_mut(w + 1)
                 .enumerate()
                 .for_each(|(ly, row)| {
-                    let y = ys + ly;
+                    let y = rs + ly;
                     for (x, out) in row.iter_mut().enumerate() {
                         if !Self::u_face_active(pm, w, x, y) || !Self::u_face_open(open, w, x, y) {
                             *out = [0.0; NQ];
                             continue;
                         }
                         let vel = fu[y * (w + 1) + x];
+                        let slow = vel.abs() <= slow_vel;
+                        if slow && sub > 0 {
+                            *out = [0.0; NQ];
+                            continue;
+                        }
                         let (xi, yi) = (x as isize, y as isize);
-                        let a = Self::u_aperture(phi, w, x, y);
+                        let a = Self::u_aperture(phi, w, x, y) * if slow { slow_scale } else { 1.0 };
+                        let cfl = vel * ratio * if slow { slow_scale } else { 1.0 };
                         *out = Self::muscl_flux(
                             phys, amb_ref,
                             cell(xi - 2, yi), cell(xi - 1, yi), cell(xi, yi), cell(xi + 1, yi),
-                            vel, vel * ratio, present_ref,
+                            vel, cfl, present_ref,
                         );
-                        if a < 1.0 {
+                        if a != 1.0 {
                             for v in out.iter_mut() {
                                 *v *= a;
                             }
                         }
                     }
                 });
-            flux_v[ys * w..(ye + 1).min(h + 1) * w]
+            flux_v[rs * w..(re + 1).min(h + 1) * w]
                 .par_chunks_mut(w)
                 .enumerate()
                 .for_each(|(ly, row)| {
-                    let y = ys + ly;
+                    let y = rs + ly;
                     for (x, out) in row.iter_mut().enumerate() {
                         if !Self::v_face_active(pm, w, h, x, y) || !Self::v_face_open(open, w, h, x, y) {
                             *out = [0.0; NQ];
                             continue;
                         }
                         let vel = fv[y * w + x];
+                        let slow = vel.abs() <= slow_vel;
+                        if slow && sub > 0 {
+                            *out = [0.0; NQ];
+                            continue;
+                        }
                         let (xi, yi) = (x as isize, y as isize);
-                        let a = Self::v_aperture(phi, w, h, x, y);
+                        let a = Self::v_aperture(phi, w, h, x, y) * if slow { slow_scale } else { 1.0 };
+                        let cfl = vel * ratio * if slow { slow_scale } else { 1.0 };
                         *out = Self::muscl_flux(
                             phys, amb_ref,
                             cell(xi, yi - 2), cell(xi, yi - 1), cell(xi, yi), cell(xi, yi + 1),
-                            vel, vel * ratio, present_ref,
+                            vel, cfl, present_ref,
                         );
-                        if a < 1.0 {
+                        if a != 1.0 {
                             for v in out.iter_mut() {
                                 *v *= a;
                             }
@@ -1259,8 +1304,8 @@ impl Grid {
             // ścianki tego nie gwarantuje.
             {
                 let mut lim = std::mem::take(&mut self.pressure_scratch.lim);
-                lim[ys * w..ye * w].par_chunks_mut(w).enumerate().for_each(|(ly, row)| {
-                    let y = ys + ly;
+                lim[rs * w..re * w].par_chunks_mut(w).enumerate().for_each(|(ly, row)| {
+                    let y = rs + ly;
                     for (x, l) in row.iter_mut().enumerate() {
                         let i = y * w + x;
                         *l = [1.0; NQ];
@@ -1285,11 +1330,11 @@ impl Grid {
                 self.pressure_scratch.lim = lim;
             }
             let lim = &self.pressure_scratch.lim;
-            self.pressure_scratch.state_new[ys * w..ye * w]
+            self.pressure_scratch.state_new[rs * w..re * w]
                 .par_chunks_mut(w)
                 .enumerate()
                 .for_each(|(ly, row)| {
-                    let y = ys + ly;
+                    let y = rs + ly;
                     for (x, out) in row.iter_mut().enumerate() {
                         let i = y * w + x;
                         *out = state[i];
@@ -1327,7 +1372,8 @@ impl Grid {
                     }
                 });
             let ps = &mut self.pressure_scratch;
-            std::mem::swap(&mut ps.state, &mut ps.state_new);
+            let (st, stn) = (&mut ps.state, &ps.state_new);
+            st[rs * w..re * w].copy_from_slice(&stn[rs * w..re * w]);
         }
         self.pressure_scratch.flux_u = flux_u;
         self.pressure_scratch.flux_v = flux_v;
