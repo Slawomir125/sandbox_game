@@ -783,7 +783,7 @@ impl Grid {
                             let px = wx as f32 - 0.5 + (sx as f32 + 0.5) / n;
                             let py = wy as f32 - 0.5 + (sy as f32 + 0.5) / n;
                             let (lx, ly) = body.world_cells_to_local(px, py, cs);
-                            if body.cell_at_local(lx, ly, cs).is_some() {
+                            if body.inside_smooth(lx, ly, cs) {
                                 count += 1;
                             }
                         }

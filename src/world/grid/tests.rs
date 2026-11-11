@@ -2674,3 +2674,39 @@ fn accept_diesel_ignites_by_compression() {
     assert!(max > 80.0, "combustion should drive the crank above starter speed, max {max}");
 }
 
+
+/// Stabilność silnika: brak skoków prędkości gazu (> 700 m/s) i NaN przez
+/// 300 ticków z zapłonami (wolny, --ignored).
+#[test]
+#[ignore]
+fn engine_gas_stays_physical() {
+    let mut sc = crate::scenes::engine_otto();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let mut worst = 0.0f32;
+    let mut subs = 0usize;
+    for t in 0..300 {
+        subs += g.body_substeps_needed(1.0 / 60.0);
+        g.step(1.0 / 60.0);
+        let m = g.face_u.iter().chain(g.face_v.iter()).fold(0.0f32, |a, &v| if v.is_finite() { a.max(v.abs()) } else { f32::INFINITY });
+        worst = worst.max(m);
+        if m > 700.0 && std::env::var_os("SBX_SPIKE_INFO").is_some() {
+            let w = g.width;
+            let (mut bi, mut bv, mut isu) = (0usize, 0.0f32, true);
+            for (k, &v) in g.face_u.iter().enumerate() { if v.abs() > bv { bv = v.abs(); bi = k; isu = true; } }
+            for (k, &v) in g.face_v.iter().enumerate() { if v.abs() > bv { bv = v.abs(); bi = k; isu = false; } }
+            let (x, y) = if isu { (bi % (w + 1), bi / (w + 1)) } else { (bi % w, bi / w) };
+            let (x, y) = (x.min(w - 1), y.min(g.height - 1));
+            let i = g.idx(x, y);
+            println!("tick {t}: {} {bv:.0} at ({x},{y}) mat={:?} phi={:.2} phi_prev={:.2} p={:.0} T={:.0} rho={:.3}", if isu {'u'} else {'v'}, g.material[i], g.cell_phi(i), g.phi_prev[i], g.pressure[i], g.temperature[i], species::total_density(&g.gas[i]));
+            for yy in y.saturating_sub(2)..(y + 3).min(g.height) {
+                let row: Vec<String> = (x.saturating_sub(3)..(x + 4).min(w)).map(|xx| { let j = g.idx(xx, yy); format!("{}{:.2}/{:4.1}", if g.gas_open(j) {'.'} else {'#'}, g.cell_phi(j), g.pressure[j] / 1e5) }).collect();
+                println!("    {}", row.join(" "));
+            }
+            continue;
+        }
+        assert!(m.is_finite() && m < 700.0, "tick {t}: max |u| = {m}");
+        assert!(g.temperature.iter().all(|t| t.is_finite()), "tick {t}: NaN temperature");
+    }
+    println!("worst |u| = {worst:.0} m/s, avg substeps {:.2}", subs as f64 / 300.0);
+}

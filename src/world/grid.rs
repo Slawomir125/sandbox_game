@@ -489,6 +489,8 @@ impl Grid {
     }
 
     /// Liczba podkroków ticku wynikająca z najszybszej powierzchni bryły.
+    /// (Rasteryzacja brył jest gładka — `RotatingBody::inside_smooth` — więc
+    /// ruch styczny brzegu prawie nie zmienia zajęcia komórek.)
     /// Liczba podkroków ticku: powierzchnia bryły ma przesunąć się wzdłuż
     /// normalnej o ≤ 0,5 komórki na podkrok. Liczy się tylko składowa
     /// normalna (ona wypycha gaz) — obracająca się tarcza prawie nie zmienia
@@ -497,7 +499,7 @@ impl Grid {
     pub(crate) fn body_substeps_needed(&self, dt: f32) -> usize {
         const MAX_SUBSTEPS: usize = 8;
         /// Maks. przesunięcie powierzchni (wzdłuż normalnej) na podkrok [komórki].
-        const BODY_MAX_SHIFT_CELLS: f32 = 1.0;
+        const BODY_MAX_SHIFT_CELLS: f32 = 0.5;
         const SMOOTH_R2: f32 = 2.5 * 2.5;
         let cs = heat::CELL_SIZE_M;
         let mut v_max = 0.0f32;
@@ -520,10 +522,10 @@ impl Grid {
                 if len < 1e-6 {
                     continue;
                 }
-                let _ = (nx, ny);
+                let (wnx, wny) = b.rotate(nx / len, ny / len);
                 let (rx, ry) = b.rotate(lx, ly);
                 let (vx, vy) = b.point_velocity(rx, ry);
-                v_max = v_max.max((vx * vx + vy * vy).sqrt());
+                v_max = v_max.max((vx * wnx + vy * wny).abs());
             }
         }
         ((v_max * dt / (BODY_MAX_SHIFT_CELLS * cs)).ceil() as usize).clamp(1, MAX_SUBSTEPS)

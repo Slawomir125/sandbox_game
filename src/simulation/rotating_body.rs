@@ -114,6 +114,32 @@ impl RotatingBody {
         (v >= 0).then_some(v as usize)
     }
 
+    /// Gładki kształt do rasteryzacji: interpolacja dwuliniowa zajętości
+    /// komórek (1 w środku komórki bryły, 0 poza), wnętrze tam, gdzie ≥ 0,5.
+    /// Brzeg to łamana z fazowanymi narożnikami zamiast schodków — obracająca
+    /// się tarcza prawie nie zmienia zajęcia komórek siatki (schodki "zamiatały"
+    /// komórki i wymuszały drobne podkroki).
+    pub(crate) fn inside_smooth(&self, lx: f32, ly: f32, cell_size: f32) -> bool {
+        let gx = self.com_local.0 + lx / cell_size;
+        let gy = self.com_local.1 + ly / cell_size;
+        let (fx, fy) = (gx.floor(), gy.floor());
+        let (tx, ty) = (gx - fx, gy - fy);
+        let occ = |x: i32, y: i32| -> f32 {
+            let ix = x - self.bmp_min.0;
+            let iy = y - self.bmp_min.1;
+            if ix < 0 || iy < 0 || ix >= self.bmp_w || iy >= self.bmp_h {
+                return 0.0;
+            }
+            if self.bmp[(iy * self.bmp_w + ix) as usize] >= 0 { 1.0 } else { 0.0 }
+        };
+        let (x0, y0) = (fx as i32, fy as i32);
+        let v = occ(x0, y0) * (1.0 - tx) * (1.0 - ty)
+            + occ(x0 + 1, y0) * tx * (1.0 - ty)
+            + occ(x0, y0 + 1) * (1.0 - tx) * ty
+            + occ(x0 + 1, y0 + 1) * tx * ty;
+        v >= 0.5
+    }
+
     /// Wektor obrócony z układu bryły do świata.
     pub(crate) fn rotate(&self, x: f32, y: f32) -> (f32, f32) {
         let (s, c) = self.angle.sin_cos();
