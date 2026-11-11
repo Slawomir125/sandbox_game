@@ -24,7 +24,7 @@ impl Grid {
             }
             Material::Empty => {
                 let base = crate::materials::color_for(Material::Empty, self.temperature[i]);
-                crate::materials::database::tint_with_smoke(base, self.smoke[i], visual_smoke_scale)
+                crate::materials::database::tint_with_smoke(base, self.gas[i][Species::CO2 as usize] + self.gas[i][Species::Soot as usize], visual_smoke_scale)
             }
             _ => crate::materials::color_for(self.material[i], self.temperature[i]),
         }

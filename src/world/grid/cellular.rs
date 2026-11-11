@@ -131,13 +131,21 @@ impl Grid {
                         continue;
                     }
                     let n_i = self.idx(nx as usize, ny as usize);
-                    if self.liquid_equalize_scratch[n_i] || !self.process_mask[n_i] {
+                    if self.liquid_equalize_scratch[n_i] {
                         continue;
                     }
                     if self.material[n_i] != Material::Water { continue; }
+                    if !self.process_mask[n_i] {
+                        // Zbiornik sięga w uśpiony obszar — nie znamy jego
+                        // pełnego kształtu, więc w tym ticku bez transferów
+                        // (granica przetwarzania to NIE ściana naczynia).
+                        too_big = true;
+                        break;
+                    }
                     self.liquid_equalize_scratch[n_i] = true;
                     stack.push(n_i);
                 }
+                if too_big { break; }
             }
 
             // ── FAZA 2: PUSTA przestrzeń, ale tylko DO POZIOMU LUSTRA ─────────
@@ -171,10 +179,14 @@ impl Grid {
                         }
                         if (ny as i64) < water_top_y { continue; } // ponad lustrem — nie dotyczy
                         let n_i = self.idx(nx as usize, ny as usize);
-                        if self.liquid_equalize_scratch[n_i] || !self.process_mask[n_i] {
+                        if self.liquid_equalize_scratch[n_i] {
                             continue;
                         }
                         if self.material[n_i] != Material::Empty { continue; }
+                        if !self.process_mask[n_i] {
+                            too_big = true; // jw. — przestrzeń ciągnie się w uśpiony obszar
+                            break;
+                        }
                         self.liquid_equalize_scratch[n_i] = true;
                         members.push(n_i);
                         if members.len() > MAX_BODY_CELLS { too_big = true; break; }
@@ -391,11 +403,8 @@ impl Grid {
         let i2 = self.idx(x2 as usize, y2 as usize);
         self.material.swap(i1, i2);
         self.temperature.swap(i1, i2);
-        self.oxygen.swap(i1, i2);
-        self.smoke.swap(i1, i2);
+        self.gas.swap(i1, i2);
         self.fuel_fraction.swap(i1, i2);
-        self.velocity_x.swap(i1, i2);
-        self.velocity_y.swap(i1, i2);
         self.pressure.swap(i1, i2);
         self.latent_energy_buffer.swap(i1, i2);
         self.composition.swap(i1, i2);

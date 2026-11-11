@@ -96,8 +96,7 @@ impl Grid {
                         {
                             let i = self.idx(nx as usize, ny as usize);
                             if properties(self.material[i]).is_gas {
-                                self.velocity_x[i] = vx;
-                                self.velocity_y[i] = vy;
+                                self.set_cell_face_velocity(nx as usize, ny as usize, vx, vy);
                             }
                         }
                     }

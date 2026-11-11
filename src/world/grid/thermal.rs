@@ -9,8 +9,6 @@ impl Grid {
 
     pub fn step_heat_and_combustion(&mut self, dt: f32) {
         self.diffuse_temperature(dt);
-        self.diffuse_oxygen(dt);
-        self.diffuse_smoke(dt);
         self.step_combustion(dt);
     }
 
@@ -65,38 +63,6 @@ impl Grid {
         std::mem::swap(&mut self.temperature, &mut self.temp_scratch);
     }
 
-    pub(super) fn diffuse_oxygen(&mut self, dt: f32) {
-        diffuse_gas_in_air(
-            &self.material,
-            &self.oxygen,
-            &mut self.oxy_scratch,
-            &self.process_mask,
-            &self.rotating_body_mask,
-            self.width,
-            self.height,
-            combustion::O2_DIFFUSIVITY_M2_S,
-            dt,
-            ambient_o2_density(),
-        );
-        std::mem::swap(&mut self.oxygen, &mut self.oxy_scratch);
-    }
-
-    pub(super) fn diffuse_smoke(&mut self, dt: f32) {
-        diffuse_gas_in_air(
-            &self.material,
-            &self.smoke,
-            &mut self.smoke_scratch,
-            &self.process_mask,
-            &self.rotating_body_mask,
-            self.width,
-            self.height,
-            combustion::SMOKE_DIFFUSIVITY_M2_S,
-            dt,
-            0.0, // otwarta atmosfera poza siatką jest "czysta" — dym w końcu z niej ucieka
-        );
-        std::mem::swap(&mut self.smoke, &mut self.smoke_scratch);
-    }
-
     /// Reakcja-dyfuzja, per tick, dokładnie jak w sekcji 6 spec.: sprawdź tlen
     /// w sąsiedztwie -> za mało -> gaśnie -> inaczej zużyj paliwo proporcjonalnie
     /// do dostępnego tlenu (i kinetyki) -> wyprodukuj ciepło + dym -> fuel=0 -> popiół.
@@ -106,7 +72,11 @@ impl Grid {
     /// true` w bazie, więc zachowanie się nie zmienia, ale każdy przyszły
     /// łatwopalny materiał zadziała tu bez dotykania tej funkcji.
     pub(super) fn step_combustion(&mut self, dt: f32) {
-        let extinguish_o2 = ambient_o2_density() * combustion::OXYGEN_EXTINGUISH_FRACTION;
+        // Gaśnięcie liczone z UDZIAŁU masowego O₂ (stężenia), nie gęstości:
+        // gorący gaz przy płomieniu jest kilkakrotnie rzadszy, więc jego
+        // gęstość O₂ jest niska mimo normalnego składu.
+        let extinguish_o2_fraction =
+            (species::AIR_MASS_FRACTION_O2 as f32) * combustion::OXYGEN_EXTINGUISH_FRACTION;
         let flame_t = self.flame_target_k;
 
         // ── Faza 1: woda gasi ogień i chłodzi palne komórki ─────────────────────
@@ -128,6 +98,8 @@ impl Grid {
                             self.temperature[n_i] = 373.15;
                             self.latent_energy_buffer[n_i] = 0.0;
                             self.composition[n_i] = crate::materials::composition::pure(SubstanceId::Water);
+                            let p = self.cell_gas_pressure(n_i);
+                            self.gas[n_i] = species::pure_state(Species::H2O, p, 373.15);
                         }
                         m if properties(m).flammable && self.fuel_fraction[n_i] > 0.0 => {
                             // Woda intensywnie chłodzi palące się ciało stałe/ciecz.
@@ -169,7 +141,6 @@ impl Grid {
                     self.fuel_fraction[i] = 0.0;
                     // Temperatura spada do połowy — reszta rozprasza się promieniowaniem
                     self.temperature[i] = (self.temperature[i] * 0.5).max(AMBIENT_TEMPERATURE);
-                    self.oxygen[i] = ambient_o2_density() * 0.3; // dym/brak O2 po wypaleniu
                 }
             }
         }
@@ -178,7 +149,7 @@ impl Grid {
         // Zbieramy nowe komórki ognia do spawnowania po pętli, żeby uniknąć
         // modyfikacji podczas iteracji (spawn może zmienić sąsiadów).
         let mut spawn_fire: Vec<usize> = Vec::new();
-        let mut spawn_shockwave: Vec<(isize, isize)> = Vec::new();
+        let mut spawn_shockwave: Vec<(isize, isize, f32)> = Vec::new();
 
         for y in 0..self.height {
             for x in 0..self.width {
@@ -196,13 +167,14 @@ impl Grid {
                 // Proch: samoizolujący, detonuje w jednym ticku
                 if is_gunpowder {
                     // Zużyj całe paliwo od razu
+                    // Cała energia chemiczna idzie w gaz wokół (fala ciśnienia);
+                    // pozostałość (popiół) jest gorąca, ale nie dostaje
+                    // drugi raz tej samej energii.
                     let energy = self.fuel_fraction[i] * fuel_cell_mass * fuel_props.fuel_energy_density;
-                    let hc = fuel_cell_mass * fuel_props.specific_heat;
-                    self.temperature[i] = (self.temperature[i] + energy / hc.max(1.0)).min(3000.0);
+                    self.temperature[i] = self.temperature[i].max(1500.0);
                     self.fuel_fraction[i] = 0.0;
                     self.material[i] = Material::Ash;
-                    // Zaplanuj falę detonacyjną — wykona się po pętli
-                    spawn_shockwave.push((x as isize, y as isize));
+                    spawn_shockwave.push((x as isize, y as isize, energy));
                     // Spawnimy ogień wokół
                     let (xi, yi) = (x as isize, y as isize);
                     for (nx, ny) in [(xi-1,yi),(xi+1,yi),(xi,yi-1),(xi,yi+1)] {
@@ -243,8 +215,9 @@ impl Grid {
                         let n_i = self.idx(nx as usize, ny as usize);
                         let nm = self.material[n_i];
                         if nm != Material::Empty && nm != Material::Fire { break; } // ściana blokuje dalej w tym kierunku
-                        available_o2_mass += self.oxygen[n_i] * combustion::CELL_VOLUME_M3;
-                        best_o2 = best_o2.max(self.oxygen[n_i]);
+                        let o2 = self.gas[n_i][Species::O2 as usize];
+                        available_o2_mass += o2 * combustion::CELL_VOLUME_M3;
+                        best_o2 = best_o2.max(species::mass_fraction(&self.gas[n_i], Species::O2) as f32);
                         if n_air >= MAX_INTAKE { break 'intake; }
                         air_neighbors[n_air] = n_i;
                         n_air += 1;
@@ -258,7 +231,7 @@ impl Grid {
                 // nie jest "duszony do średniej" przez sąsiednią zadymioną stronę.
                 // Średnia (available_o2_mass) wciąż ogranicza TEMPO spalania (o2_lim
                 // poniżej) — to inne pytanie niż "czy płomień gaśnie".
-                if best_o2 < extinguish_o2 && !is_gasoline { continue; } // benzyna pali się przy niskim O2
+                if best_o2 < extinguish_o2_fraction && !is_gasoline { continue; } // benzyna pali się przy niskim O2
 
                 let o2_lim = if fuel_props.oxygen_required_per_kg_fuel > 0.0 {
                     available_o2_mass / fuel_props.oxygen_required_per_kg_fuel
@@ -270,17 +243,32 @@ impl Grid {
                 if fuel_burned <= 0.0 { continue; }
 
                 // Bilans masy
+                // Produkty (masa paliwa + zużyty O₂) rozdzielone na CO₂ i H₂O
+                // wg stechiometrii paliwa — trafiają do gazu jako realna masa.
                 let o2_consumed = fuel_burned * fuel_props.oxygen_required_per_kg_fuel;
-                let smoke_kg = fuel_burned + o2_consumed;
+                let products_kg = fuel_burned + o2_consumed;
+                let co2_fraction = combustion::co2_mass_fraction_of_products(self.material[i]);
                 let share = 1.0 / n_air as f32;
+                let v = combustion::CELL_VOLUME_M3;
                 for &n_i in &air_neighbors[..n_air] {
-                    self.oxygen[n_i] = (self.oxygen[n_i] - o2_consumed * share / combustion::CELL_VOLUME_M3).max(0.0);
-                    self.smoke[n_i] += smoke_kg * share / combustion::CELL_VOLUME_M3;
+                    let g = &mut self.gas[n_i];
+                    let take = (o2_consumed * share / v).min(g[Species::O2 as usize]);
+                    g[Species::O2 as usize] -= take;
+                    g[Species::CO2 as usize] += products_kg * share * co2_fraction / v;
+                    g[Species::H2O as usize] += products_kg * share * (1.0 - co2_fraction) / v;
                 }
 
-                // Bilans energii
+                // Bilans energii: większość ciepła reakcji wydziela się w
+                // płomieniu, czyli w gazie (gorące produkty unoszą się i
+                // zasysają świeże powietrze); reszta grzeje powierzchnię
+                // paliwa i podtrzymuje pirolizę.
+                let heat_j = fuel_burned * fuel_props.fuel_energy_density;
+                let to_gas = heat_j * combustion::FLAME_HEAT_FRACTION_TO_GAS;
+                for &n_i in &air_neighbors[..n_air] {
+                    self.add_gas_energy(n_i, (to_gas * share) as f64);
+                }
                 let hc = fuel_cell_mass * fuel_props.specific_heat;
-                let delta_t = fuel_burned * fuel_props.fuel_energy_density / hc.max(1.0);
+                let delta_t = (heat_j - to_gas) / hc.max(1.0);
                 self.temperature[i] = heat::apply_combustion_heating(self.temperature[i], delta_t, flame_t);
                 self.fuel_fraction[i] -= fuel_burned / fuel_cell_mass;
 
@@ -314,11 +302,12 @@ impl Grid {
                 self.material[fire_i] = Material::Fire;
                 self.temperature[fire_i] = flame_t * 0.7; // start przy 70% docelowej temp
                 self.fuel_fraction[fire_i] = 0.0;
-                self.oxygen[fire_i] = 0.0; // brak tlenu wewnątrz płomienia
+                // Skład gazu bez zmian: bilans O₂/produktów robi spalanie
+                // paliwa (wyżej); komórka płomienia to znacznik gorącego gazu.
             }
         }
-        for (sx, sy) in spawn_shockwave {
-            self.inject_shockwave(sx, sy, 5, heat::GUNPOWDER_BLAST_V);
+        for (sx, sy, energy) in spawn_shockwave {
+            self.inject_blast(sx, sy, 3, energy);
         }
     }
 

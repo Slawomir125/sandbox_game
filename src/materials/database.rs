@@ -55,7 +55,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 28.97, // realna średnia masa molowa powietrza — spójne z R_SPECIFIC_AIR w pressure.rs
             base_color: [18, 20, 26, 255],
         },
         Material::Sand => MaterialProps {
@@ -69,7 +68,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY, // sypki — nie "pęka", tylko fizycznie się przemieszcza
-            molar_mass_g_per_mol: 60.08, // SiO2
             base_color: [219, 193, 110, 255],
         },
         Material::Water => MaterialProps {
@@ -83,7 +81,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY, // płyn — to samo co wyżej
-            molar_mass_g_per_mol: 18.015,
             base_color: [66, 135, 245, 210],
         },
         Material::Wall => MaterialProps {
@@ -99,8 +96,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             // Wartość dobrana pod skalę ciśnień, jakie ten (uproszczony,
             // niedźwiękowy) solver faktycznie generuje — patrz komentarz
             // przy inject_shockwave w world/grid.rs.
-            destruction_threshold_pa: 1500.0,
-            molar_mass_g_per_mol: 0.0, // mieszanina (kwarc+skaleń+mika) — brak pojedynczej masy molowej
+            destruction_threshold_pa: 70_000.0, // ~70 kPa — mur/kamień (tablice skutków nadciśnienia)
             base_color: [90, 90, 100, 255],
         },
         Material::Wood => MaterialProps {
@@ -113,8 +109,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             ignition_temperature: 600.0,       // ~327°C, uproszczone
             fuel_energy_density: 15_000_000.0, // ~15 MJ/kg — realnie zużywane od tej rewizji (patrz simulation/heat.rs)
             oxygen_required_per_kg_fuel: 1.3,  // rząd wielkości ze spalania celulozy
-            destruction_threshold_pa: 500.0,  // słabsze strukturalnie niż kamień — pęka przy słabszym uderzeniu
-            molar_mass_g_per_mol: 162.0, // masa molowa jednostki powtarzalnej celulozy — orientacyjnie dla mieszaniny
+            destruction_threshold_pa: 20_000.0, // ~20 kPa — deski/konstrukcje drewniane
             base_color: [120, 78, 42, 255],
         },
         Material::Ash => MaterialProps {
@@ -128,7 +123,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY, // sypki, jak piasek — nie "pęka"
-            molar_mass_g_per_mol: 0.0, // mieszanina
             base_color: [60, 58, 55, 255],
         },
         Material::Rubble => MaterialProps {
@@ -142,7 +136,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY, // już zniszczone — nie ma co dalej łamać
-            molar_mass_g_per_mol: 0.0,
             base_color: [110, 105, 100, 255],
         },
         Material::Steam => MaterialProps {
@@ -156,7 +149,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 18.015,
             base_color: [225, 228, 232, 130], // blady, półprzezroczysty — wygląd mgły/pary
         },
         Material::Iron => MaterialProps {
@@ -174,7 +166,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             // powyżej tego, co generuje nasz solver — patrz kalibracja przy
             // Wall) zamiast osobnego modelu odkształceń plastycznych.
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 55.845,
             base_color: [140, 138, 132, 255],
         },
         Material::Copper => MaterialProps {
@@ -188,7 +179,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 63.546,
             base_color: [184, 115, 51, 255],
         },
         Material::Aluminium => MaterialProps {
@@ -202,7 +192,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 26.98,
             base_color: [200, 210, 220, 255],
         },
         Material::SteelPipe => MaterialProps {
@@ -216,7 +205,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 55.845,
             base_color: [75, 80, 90, 255],
         },
         Material::PlasticPipe => MaterialProps {
@@ -229,8 +217,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             ignition_temperature: 570.0,
             fuel_energy_density: 40_000_000.0,
             oxygen_required_per_kg_fuel: 1.5,
-            destruction_threshold_pa: 300.0,
-            molar_mass_g_per_mol: 0.0,
+            destruction_threshold_pa: 10_000.0,
             base_color: [240, 230, 200, 255],
         },
         Material::Ice => MaterialProps {
@@ -243,8 +230,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             ignition_temperature: f32::INFINITY,
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
-            destruction_threshold_pa: 400.0,
-            molar_mass_g_per_mol: 18.015,
+            destruction_threshold_pa: 15_000.0,
             base_color: [185, 225, 250, 220],
         },
         Material::LiquidNitrogen => MaterialProps {
@@ -258,7 +244,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 28.014,
             base_color: [120, 210, 240, 200],
         },
         Material::Pump => MaterialProps {
@@ -272,7 +257,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 0.0,
             base_color: [60, 180, 100, 255],
         },
         Material::Fire => MaterialProps {
@@ -286,7 +270,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 28.97,
             base_color: [255, 120, 20, 255], // jasnopomarańczowy — override w cell_color
         },
         Material::Gunpowder => MaterialProps {
@@ -299,8 +282,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             ignition_temperature: 430.0, // łatwo się zapala (157°C)
             fuel_energy_density: 3_500_000.0, // 3.5 MJ/kg — mniej niż drewno/węgiel ale błyskawiczne
             oxygen_required_per_kg_fuel: 0.0, // samoizolujący — zawiera własny utleniacz
-            destruction_threshold_pa: 400.0,
-            molar_mass_g_per_mol: 0.0,
+            destruction_threshold_pa: 15_000.0,
             base_color: [90, 80, 65, 255], // ciemnobrązowoszary
         },
         Material::Gasoline => MaterialProps {
@@ -314,7 +296,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 44_000_000.0, // 44 MJ/kg — bardzo energia-gęsta
             oxygen_required_per_kg_fuel: 3.5, // C8H18 + ok. 15.1 O2 (masowo ~3.5×)
             destruction_threshold_pa: f32::INFINITY,
-            molar_mass_g_per_mol: 114.0, // C8H18
             base_color: [235, 215, 140, 180], // żółtawoprzezroczysta
         },
         Material::Coal => MaterialProps {
@@ -327,8 +308,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             ignition_temperature: 700.0, // trudniejszy do zapalenia niż drewno
             fuel_energy_density: 30_000_000.0, // 30 MJ/kg — sporo więcej niż drewno 15 MJ
             oxygen_required_per_kg_fuel: 2.67, // C + O2 → CO2; masa: 12+32=44, ale spalamy 12g→32g O2
-            destruction_threshold_pa: 1200.0,
-            molar_mass_g_per_mol: 12.01, // C
+            destruction_threshold_pa: 40_000.0,
             base_color: [30, 28, 25, 255], // niemal czarny
         },
     }

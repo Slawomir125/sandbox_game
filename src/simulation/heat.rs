@@ -48,8 +48,6 @@ pub const FIRE_LIFESPAN_TICKS: u32 = 20;
 /// 0.35 = ~35% per pustą sąsiednią komórkę. Przy 4 sąsiadach i ~2 wolnych:
 /// ≈ 1 - (1-0.35)^2 ≈ 58% szansy że przynajmniej jeden płomień pojawi się w danym ticku.
 pub const FIRE_SPAWN_CHANCE_PER_NEIGHBOR: f32 = 0.35;
-/// Prędkość fali detonacji prochu — skalibrowana do łamania drewna i ściany.
-pub const GUNPOWDER_BLAST_V: f32 = 6000.0;
 
 /// Orientacyjna adiabatyczna temperatura płomienia drewna (realny rząd
 /// wielkości: dyfuzyjny płomień drewna to ok. 1000-1500K, stan ustalony w

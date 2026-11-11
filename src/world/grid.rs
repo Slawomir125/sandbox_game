@@ -1,15 +1,6 @@
-//! Krok 3 roadmapy: pełny (na tym etapie) model spalania paliwo+tlen z bazy
-//! materiałów (specyfikacja, sekcja 6). Zastępuje placeholder z kroku 2
-//! (`BURN_DURATION_TICKS`) prawdziwym bilansem: drewno płonie tylko w
-//! kontakcie z powietrzem, zużywa realny tlen wg stechiometrii, produkuje dym
-//! (zachowanie masy: produkty = paliwo + zużyty utleniacz), a przy zbyt niskim
-//! stężeniu O2 w sąsiedztwie po prostu gaśnie — bez żadnego zewnętrznego stanu
-//! "płonie/nie płonie", warunek liczony na nowo co tick (reakcja-dyfuzja,
-//! zgodnie z opisem w spec.).
-//!
-//! Wciąż BEZ chunków/dirty-tracking (krok 9), BEZ ciśnienia/velocity (krok 4+)
-//! i BEZ entalpii/ciepła utajonego (krok 6) — dym i tlen na razie tylko
-//! dyfundują, prawdziwa konwekcja (unoszenie się) czeka na pole velocity.
+//! Siatka świata: stan wszystkich komórek (SoA) + śledzenie aktywnych chunków.
+//! Fizyka żyje w podmodułach (`thermal`, `fluid`, `phase`, `cellular`, …),
+//! każdy jako osobny blok `impl Grid`.
 
 use crate::materials::composition::{self, Composition, SubstanceId, EMPTY_COMPOSITION};
 use crate::materials::{properties, Material, AMBIENT_TEMPERATURE};
@@ -25,7 +16,8 @@ use crate::simulation::rotating_body::{
     ORIENTATION_BUCKETS, RESTITUTION, SLEEP_ANGULAR_SPEED_RAD_S, SLEEP_LINEAR_SPEED_M_S,
     SLEEP_TICKS, TERMINAL_VELOCITY_M_S as ROTATING_TERMINAL_VELOCITY_M_S,
 };
-use crate::simulation::{combustion, gas, heat, pressure};
+use crate::simulation::species::{self, GasState, Species};
+use crate::simulation::{combustion, heat, pressure};
 use rayon::prelude::*;
 
 mod thermal;
@@ -57,13 +49,6 @@ pub struct Grid {
     material: Vec<Material>,
     temperature: Vec<f32>,
     temp_scratch: Vec<f32>,
-    /// kg O2 / m³ w danej komórce — tylko komórki Empty faktycznie magazynują
-    /// gazowy tlen w tym modelu (ciecze/ciała stałe zawsze mają 0).
-    oxygen: Vec<f32>,
-    oxy_scratch: Vec<f32>,
-    /// kg dymu(+CO2) / m³ — produkt spalania, też tylko w komórkach Empty.
-    smoke: Vec<f32>,
-    smoke_scratch: Vec<f32>,
     /// Ułamek pozostałego paliwa (0..1) — tylko dla Material::Wood.
     fuel_fraction: Vec<f32>,
     /// J/kg — postęp bieżącej przemiany fazowej (krok 6). 0 = całkowicie
@@ -76,26 +61,29 @@ pub struct Grid {
     composition: Vec<Composition>,
     /// Reguły automatyki (krok 8): czujnik -> próg -> siłownik.
     automation_rules: Vec<AutomationRule>,
-    /// m/s, tylko komórki Empty faktycznie "płyną" w tym modelu — ciała stałe
-    /// i woda są dla przepływu nieprzepuszczalne (prędkość zawsze zerowana).
-    velocity_x: Vec<f32>,
-    velocity_y: Vec<f32>,
-    vx_scratch: Vec<f32>,
-    vy_scratch: Vec<f32>,
-    /// Pa — korekta ciśnienia z projekcji Stable Fluids (rozwiązanie ∇²p=(ρ/dt)∇·u).
-    /// To jest mnożnik Lagrange'a bezdywergencyjności, NIE ciśnienie bezwzględne
-    /// gazu — tego dostarcza dopiero `gas_moles` niżej (patrz simulation/gas.rs).
+    /// Skład gazu: gęstości cząstkowe gatunków [kg/m³] (patrz
+    /// `simulation::species`). Niezerowe tylko w komórkach gazowych.
+    gas: Vec<GasState>,
+    /// Prędkość gazu na ściankach pionowych (oś x), (width+1)×height [m/s].
+    face_u: Vec<f32>,
+    /// Prędkość gazu na ściankach poziomych (oś y, +y w dół), width×(height+1).
+    face_v: Vec<f32>,
+    face_u_scratch: Vec<f32>,
+    face_v_scratch: Vec<f32>,
+    /// Ciśnienie bezwzględne komórek gazowych [Pa] (z równania stanu, po
+    /// ostatnim kroku gazu) — diagnostyka/sensory/destrukcja.
     pressure: Vec<f32>,
-    pressure_scratch: Vec<f32>,
-    /// Scratch dla `project`: komórka jest gazem i nie należy do RotatingBody.
+    /// Najwyższe ciśnienie bezwzględne komórki w trakcie ostatniego kroku gazu
+    /// [Pa]. Implicit krok 1/60 s wyrównuje falę wybuchu w jednym ticku
+    /// (realny front przechodzi ~5 m w tym czasie), więc obciążenie ścianek
+    /// liczymy ze szczytu w kroku, nie z jego stanu końcowego.
+    pressure_peak: Vec<f32>,
+    /// Hydrostatyczne ciśnienie otoczenia per wiersz -1..=height (indeks y+1).
+    p_amb_row: Vec<f64>,
+    /// Bufory robocze solvera gazu.
+    pressure_scratch: fluid::PressureScratch,
+    /// Scratch: komórka przepuszcza gaz (gaz i nie zajęta przez bryłę).
     open_gas_scratch: Vec<bool>,
-    divergence: Vec<f32>,
-    /// mol gazu w komórce — dopiero to daje ściśliwość: sprężenie/rozprężenie,
-    /// realne nadciśnienie w zamkniętym zbiorniku, lokalny (nie globalny) punkt
-    /// wrzenia. Sens tylko dla komórek gazowych; gdzie indziej nieużywane.
-    /// Patrz simulation/gas.rs.
-    gas_moles: Vec<f32>,
-    gas_moles_scratch: Vec<f32>,
     /// Parametry globalne solvera, zmienialne w locie (specyfikacja, sekcja 5:
     /// "Ciśnienie otoczenia, grawitacja... zmienialne z poziomu configu/UI").
     pub ambient_pressure_pa: f32,
@@ -162,10 +150,9 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(width: usize, height: usize) -> Self {
-        let o2_ambient = ambient_o2_density();
         let chunks_x = width.div_ceil(CHUNK_SIZE);
         let chunks_y = height.div_ceil(CHUNK_SIZE);
-        Self {
+        let mut grid = Self {
             width,
             height,
             chunks_x,
@@ -179,30 +166,20 @@ impl Grid {
             material: vec![Material::Empty; width * height],
             temperature: vec![AMBIENT_TEMPERATURE; width * height],
             temp_scratch: vec![AMBIENT_TEMPERATURE; width * height],
-            oxygen: vec![o2_ambient; width * height],
-            oxy_scratch: vec![o2_ambient; width * height],
-            smoke: vec![0.0; width * height],
-            smoke_scratch: vec![0.0; width * height],
             fuel_fraction: vec![0.0; width * height],
             latent_energy_buffer: vec![0.0; width * height],
             composition: vec![EMPTY_COMPOSITION; width * height],
             automation_rules: Vec::new(),
-            velocity_x: vec![0.0; width * height],
-            velocity_y: vec![0.0; width * height],
-            vx_scratch: vec![0.0; width * height],
-            vy_scratch: vec![0.0; width * height],
+            gas: vec![species::NO_GAS; width * height],
+            face_u: vec![0.0; (width + 1) * height],
+            face_v: vec![0.0; width * (height + 1)],
+            face_u_scratch: vec![0.0; (width + 1) * height],
+            face_v_scratch: vec![0.0; width * (height + 1)],
             pressure: vec![0.0; width * height],
-            pressure_scratch: vec![0.0; width * height],
+            pressure_peak: vec![0.0; width * height],
+            p_amb_row: Vec::new(),
+            pressure_scratch: fluid::PressureScratch::new(width * height),
             open_gas_scratch: vec![true; width * height],
-            divergence: vec![0.0; width * height],
-            gas_moles: vec![
-                gas::moles_at(pressure::DEFAULT_AMBIENT_PRESSURE_PA, AMBIENT_TEMPERATURE);
-                width * height
-            ],
-            gas_moles_scratch: vec![
-                gas::moles_at(pressure::DEFAULT_AMBIENT_PRESSURE_PA, AMBIENT_TEMPERATURE);
-                width * height
-            ],
             ambient_pressure_pa: pressure::DEFAULT_AMBIENT_PRESSURE_PA,
             gravity_m_s2: pressure::DEFAULT_GRAVITY_M_S2,
             flame_target_k: heat::DEFAULT_FLAME_TARGET_TEMP_K,
@@ -214,7 +191,19 @@ impl Grid {
             pivot_joints: Vec::new(),
             slider_joints: Vec::new(),
             rod_joints: Vec::new(),
+        };
+        grid.rebuild_ambient_profile();
+        for y in 0..height {
+            let air = grid.ambient_gas_row(y as isize);
+            let p = grid.ambient_pressure_row(y as isize) as f32;
+            for x in 0..width {
+                let i = y * width + x;
+                grid.gas[i] = air;
+                grid.pressure[i] = p;
+                grid.pressure_peak[i] = p;
+            }
         }
+        grid
     }
 
     #[inline]
@@ -307,9 +296,18 @@ impl Grid {
         const VEL_EPS: f32 = 0.1;
         const TEMP_EPS: f32 = 0.25;
         const PRESSURE_EPS: f32 = 1.0;
-        const SMOKE_EPS: f32 = 1e-6;
-        const O2_EPS: f32 = 1e-6;
-        if self.velocity_x[i].abs() > VEL_EPS || self.velocity_y[i].abs() > VEL_EPS {
+        /// Gęstość gatunku spoza powietrza, powyżej której gaz uznajemy za
+        /// "jeszcze mieszający się" [kg/m³].
+        const FOREIGN_SPECIES_EPS: f32 = 1e-6;
+        /// Odchylenie udziału masowego O₂ od składu powietrza.
+        const O2_FRACTION_EPS: f64 = 1e-4;
+        let (x, y) = (i % self.width, i / self.width);
+        let face_max = self.face_u[self.u_idx(x, y)]
+            .abs()
+            .max(self.face_u[self.u_idx(x + 1, y)].abs())
+            .max(self.face_v[self.v_idx(x, y)].abs())
+            .max(self.face_v[self.v_idx(x, y + 1)].abs());
+        if face_max > VEL_EPS {
             return true;
         }
         if (self.temperature[i] - AMBIENT_TEMPERATURE).abs() > TEMP_EPS {
@@ -318,10 +316,22 @@ impl Grid {
         if self.latent_energy_buffer[i] != 0.0 {
             return true;
         }
-        if self.pressure[i].abs() > PRESSURE_EPS {
-            return true;
-        }
         let m = self.material[i];
+        if properties(m).is_gas {
+            let p_amb = self.ambient_pressure_row(y as isize) as f32;
+            if (self.pressure[i] - p_amb).abs() > PRESSURE_EPS {
+                return true;
+            }
+            let g = &self.gas[i];
+            for s in [Species::H2O, Species::CO2, Species::Gasoline, Species::Diesel, Species::Ethanol, Species::Soot] {
+                if g[s as usize] > FOREIGN_SPECIES_EPS {
+                    return true;
+                }
+            }
+            if (species::mass_fraction(g, Species::O2) - species::AIR_MASS_FRACTION_O2).abs() > O2_FRACTION_EPS {
+                return true;
+            }
+        }
         if m == Material::Fire {
             return true;
         }
@@ -333,18 +343,8 @@ impl Grid {
         if m == Material::Pump {
             return true;
         }
-        if m == Material::Empty && (self.oxygen[i] - ambient_o2_density()).abs() > O2_EPS {
+        if properties(m).movable && self.cell_has_fall_potential(x, y, m) {
             return true;
-        }
-        if self.smoke[i] > SMOKE_EPS {
-            return true;
-        }
-        if properties(m).movable {
-            let x = i % self.width;
-            let y = i / self.width;
-            if self.cell_has_fall_potential(x, y, m) {
-                return true;
-            }
         }
         false
     }
@@ -432,12 +432,19 @@ impl Grid {
 
     #[allow(dead_code)]
     pub fn oxygen_at(&self, x: usize, y: usize) -> f32 {
-        self.oxygen[self.idx(x, y)]
+        self.gas[self.idx(x, y)][Species::O2 as usize]
     }
 
     #[allow(dead_code)]
     pub fn smoke_at(&self, x: usize, y: usize) -> f32 {
-        self.smoke[self.idx(x, y)]
+        let g = &self.gas[self.idx(x, y)];
+        g[Species::CO2 as usize] + g[Species::Soot as usize]
+    }
+
+    /// Gęstość cząstkowa gatunku w komórce [kg/m³].
+    #[allow(dead_code)]
+    pub fn species_at(&self, x: usize, y: usize, s: Species) -> f32 {
+        self.gas[self.idx(x, y)][s as usize]
     }
 
     #[allow(dead_code)]
@@ -452,26 +459,28 @@ impl Grid {
 
     #[allow(dead_code)]
     pub fn velocity_at(&self, x: usize, y: usize) -> (f32, f32) {
-        let i = self.idx(x, y);
-        (self.velocity_x[i], self.velocity_y[i])
+        self.cell_velocity(x, y)
     }
 
     #[allow(dead_code)]
     pub fn pressure_at(&self, x: usize, y: usize) -> f32 {
-        self.pressure[self.idx(x, y)]
+        // Nadciśnienie względem hydrostatycznego otoczenia w tym wierszu
+        // (różnica liczona w f64 — wartości bezwzględne ~1e5 Pa).
+        let i = self.idx(x, y);
+        let p = if properties(self.material[i]).is_gas {
+            self.cell_gas_pressure(i)
+        } else {
+            self.local_headspace_pressure_pa(i) as f64
+        };
+        (p - self.ambient_pressure_row(y as isize)) as f32
     }
 
-    /// Rzeczywiste ciśnienie bezwzględne (Pa) w tej komórce — to samo, które
-    /// napędza step_phase_transitions/apply_buoyancy, liczone z gas_moles.
-    /// W odróżnieniu od `pressure_at`, które zwraca pole korekcji z projekcji
-    /// Stable Fluids (poprawny mnożnik Lagrange'a do wymuszenia zerowej
-    /// dywergencji prędkości, ale bez związku z rzeczywistym sprężeniem w
-    /// statycznym, szczelnym zbiorniku — tam prędkość i tak jest bliska zeru,
-    /// więc `pressure_at` będzie bliskie zeru niezależnie od realnego ciśnienia).
+    /// Ciśnienie bezwzględne [Pa]: dla gazu z równania stanu, dla cieczy/
+    /// ciał stałych — ciśnienie gazu nad nimi (nagłowie).
     pub fn absolute_pressure_at(&self, x: usize, y: usize) -> f32 {
         let i = self.idx(x, y);
         if properties(self.material[i]).is_gas {
-            gas::pressure_from_moles(self.gas_moles[i], self.temperature[i])
+            self.cell_gas_pressure(i) as f32
         } else {
             self.local_headspace_pressure_pa(i)
         }
@@ -482,17 +491,24 @@ impl Grid {
     /// wartościami (zerowe/ujemne ciśnienie bezwzględne, ujemna grawitacja).
     pub fn set_ambient_pressure(&mut self, pa: f32) {
         self.ambient_pressure_pa = pa.max(100.0);
+        self.rebuild_ambient_profile();
+        // Krawędzie świata (atmosfera) się zmieniły — budzimy brzeg.
+        let (w, h) = (self.width as isize, self.height as isize);
+        self.wake_rect(0, 0, w - 1, 0);
+        self.wake_rect(0, h - 1, w - 1, h - 1);
+        self.wake_rect(0, 0, 0, h - 1);
+        self.wake_rect(w - 1, 0, w - 1, h - 1);
     }
 
     pub fn set_gravity(&mut self, g: f32) {
         self.gravity_m_s2 = g.max(0.0);
+        self.rebuild_ambient_profile();
+        self.wake_rect(0, 0, self.width as isize - 1, self.height as isize - 1);
     }
 
     #[cfg(test)]
     fn set_velocity_for_test(&mut self, x: usize, y: usize, vx: f32, vy: f32) {
-        let i = self.idx(x, y);
-        self.velocity_x[i] = vx;
-        self.velocity_y[i] = vy;
+        self.set_cell_face_velocity(x, y, vx, vy);
     }
 
     /// Czy chunk zawierający (x, y) jest aktywny NA NASTĘPNY tick (stan
@@ -505,17 +521,14 @@ impl Grid {
         self.chunk_active[cy * self.chunks_x + cx]
     }
 
-    /// Dywergencja centralnymi różnicami w danym punkcie — do testowania
-    /// projekcji w izolacji, bez przechodzenia przez pełny step_pressure.
+    /// Dywergencja prędkości ścianek komórki [1/s].
     #[cfg(test)]
     fn measure_divergence_for_test(&self, x: usize, y: usize) -> f32 {
         let dx = heat::CELL_SIZE_M;
-        let (xi, yi) = (x as isize, y as isize);
-        let (vx_l, _) = self.velocity_ghost(xi - 1, yi);
-        let (vx_r, _) = self.velocity_ghost(xi + 1, yi);
-        let (_, vy_u) = self.velocity_ghost(xi, yi - 1);
-        let (_, vy_d) = self.velocity_ghost(xi, yi + 1);
-        (vx_r - vx_l) / (2.0 * dx) + (vy_d - vy_u) / (2.0 * dx)
+        (self.face_u[self.u_idx(x + 1, y)] - self.face_u[self.u_idx(x, y)]
+            + self.face_v[self.v_idx(x, y + 1)]
+            - self.face_v[self.v_idx(x, y)])
+            / dx
     }
 
     /// Ustawia materiał komórki i resetuje wszystkie pola do stanu spójnego z
@@ -531,25 +544,30 @@ impl Grid {
             _ => AMBIENT_TEMPERATURE,
         };
         self.fuel_fraction[i] = if properties(m).flammable { 1.0 } else { 0.0 };
-        self.oxygen[i] = if m == Material::Empty {
-            ambient_o2_density()
-        } else {
-            0.0
-        };
-        self.smoke[i] = 0.0;
-        self.velocity_x[i] = 0.0;
-        self.velocity_y[i] = 0.0;
-        self.pressure[i] = 0.0;
-        self.gas_moles[i] = if properties(m).is_gas {
-            gas::moles_at(self.ambient_pressure_pa, self.temperature[i])
-        } else {
-            0.0
-        };
         self.latent_energy_buffer[i] = 0.0;
         self.composition[i] = match m {
             Material::Water | Material::Steam => composition::pure(SubstanceId::Water),
             _ => EMPTY_COMPOSITION,
         };
+        // Gaz: nowa komórka gazowa dostaje gaz o ciśnieniu otoczenia w tym
+        // wierszu (powietrze, a dla pary — czystą parę wodną); nie-gaz nie
+        // niesie gazu.
+        let p_amb = self.ambient_pressure_row(y as isize);
+        let t = self.temperature[i] as f64;
+        self.gas[i] = match m {
+            Material::Steam => species::pure_state(Species::H2O, p_amb, t),
+            _ if properties(m).is_gas => species::air_state(p_amb, t),
+            _ => species::NO_GAS,
+        };
+        self.pressure[i] = if properties(m).is_gas { p_amb as f32 } else { 0.0 };
+        self.pressure_peak[i] = self.pressure[i];
+        if m == Material::Steam {
+            self.latent_energy_buffer[i] = composition::weighted_latent_heat(&self.composition[i]);
+        }
+        if !properties(m).is_gas {
+            // Nowa przeszkoda: zerujemy prędkości ścianek komórki.
+            self.set_cell_face_velocity(x, y, 0.0, 0.0);
+        }
     }
 
     /// Stawia ciecz o zadanym, dowolnym składzie (krok 7) — np. zacier do
@@ -584,9 +602,17 @@ impl Grid {
     /// "zadymionej piwnicy" bez czekania na dyfuzję).
     #[allow(dead_code)]
     pub fn set_oxygen(&mut self, x: usize, y: usize, o2_density: f32) {
+        // Zmienia tlen, zachowując ciśnienie: brakująca/nadmiarowa masa
+        // molowo uzupełniana azotem.
         self.wake_cell(x, y);
         let i = self.idx(x, y);
-        self.oxygen[i] = o2_density;
+        let mo2 = species::props(Species::O2).molar_mass;
+        let mn2 = species::props(Species::N2).molar_mass;
+        let d_o2 = o2_density - self.gas[i][Species::O2 as usize];
+        self.gas[i][Species::O2 as usize] = o2_density.max(0.0);
+        let dn2 = -(d_o2 as f64) / mo2 * mn2;
+        let n2 = &mut self.gas[i][Species::N2 as usize];
+        *n2 = (*n2 as f64 + dn2).max(0.0) as f32;
     }
 
     /// Materiał sąsiada dla logiki ruchu grawitacyjnego: poza siatką = Wall
@@ -632,182 +658,16 @@ impl Grid {
             }
         }
     }
-
-    /// Impuls fali uderzeniowej (krok 5, spec. sekcja 5): wstrzykuje radialnie
-    /// skierowaną prędkość w epicentrum, TYLKO w komórki Empty (gaz jest
-    /// jedynym nośnikiem pola velocity w tym modelu — patrz krok 4). To NIE
-    /// jest bezpośredni zapis do pola pressure (taki zapis zostałby i tak
-    /// nadpisany przy najbliższej projekcji — pressure jest w tej architekturze
-    /// zawsze PRZELICZANE z dywergencji velocity, nie trzymane jako niezależny
-    /// stan). Fizycznie to zresztą i tak poprawniejszy model: wybuch to nagłe
-    /// wstrzyknięcie PĘDU, a solver "tego samego" (spec.) przelicza z niego
-    /// ciśnienie — dokładnie tak, jak w rzeczywistości ciśnienie fali
-    /// uderzeniowej powstaje jako odpowiedź ośrodka na gwałtowną ekspansję.
-    ///
-    /// WAŻNE zastrzeżenie: Stable Fluids to solver eliptyczny (rzutowanie na
-    /// pole bezdywergencyjne), nie równanie falowe — więc to, co tu powstaje,
-    /// rozchodzi się dyfuzyjnie/relaksacyjnie przez kolejne ticki (patrz
-    /// JACOBI_ITERATIONS i notatka w kroku 4 o zbieżności), NIE jako ostry,
-    /// fizycznie poprawny front akustyczny. Spec. świadomie wybrał ten solver
-    /// dla stabilności numerycznej kosztem tej dokładności (patrz uzasadnienie
-    /// w simulation/pressure.rs).
-    pub fn inject_shockwave(&mut self, cx: isize, cy: isize, radius: isize, peak_velocity_m_s: f32) {
-        self.wake_rect(cx - radius, cy - radius, cx + radius, cy + radius);
-        for dy in -radius..=radius {
-            for dx in -radius..=radius {
-                let dist_sq = dx * dx + dy * dy;
-                if dist_sq > radius * radius {
-                    continue;
-                }
-                let x = cx + dx;
-                let y = cy + dy;
-                if x < 0 || y < 0 || (x as usize) >= self.width || (y as usize) >= self.height {
-                    continue;
-                }
-                let i = self.idx(x as usize, y as usize);
-                if !properties(self.material[i]).is_gas {
-                    continue; // tylko gaz niesie prędkość w tym modelu
-                }
-                let dist = (dist_sq as f32).sqrt().max(0.001);
-                let falloff = 1.0 - dist / radius.max(1) as f32; // liniowy spadek do zera na brzegu
-                let (ndx, ndy) = (dx as f32 / dist, dy as f32 / dist);
-                self.velocity_x[i] += ndx * peak_velocity_m_s * falloff;
-                self.velocity_y[i] += ndy * peak_velocity_m_s * falloff;
-            }
-        }
-    }
 }
 
+/// Gęstość O₂ w powietrzu otoczenia przy standardowych warunkach [kg/m³].
 fn ambient_o2_density() -> f32 {
-    properties(Material::Empty).density * combustion::O2_MASS_FRACTION_OF_AIR
-}
-
-/// Dyfuzja gazu (tlen/dym) TYLKO przez komórki Empty: ciała stałe i ciecze są
-/// dla gazu nieprzepuszczalne (warunek Neumanna — sąsiad nie-Empty po prostu
-/// nie bierze udziału w wymianie, nie "blokuje zerem"). Poza siatką: otwarta
-/// atmosfera w stałej wartości brzegowej (rezerwuar).
-#[allow(clippy::too_many_arguments)]
-fn diffuse_gas_in_air(
-    material: &[Material],
-    field: &[f32],
-    scratch: &mut [f32],
-    mask: &[bool],
-    rotating_mask: &[bool],
-    width: usize,
-    height: usize,
-    diffusivity: f32,
-    dt: f32,
-    boundary_value: f32,
-) {
-    let dx2 = heat::CELL_SIZE_M * heat::CELL_SIZE_M;
-    scratch.par_iter_mut().enumerate().for_each(|(i, out)| {
-        if !mask[i] {
-            *out = field[i];
-            return;
-        }
-        let x = (i % width) as isize;
-        let y = (i / width) as isize;
-        // Zajęta przez RotatingBody: traktowana jak przeszkoda, tak samo
-        // jak dowolny inny materiał niebędący powietrzem (patrz komentarz
-        // przy diffuse_temperature).
-        if material[i] != Material::Empty || rotating_mask[i] {
-            *out = 0.0;
-            return;
-        }
-        let v_self = field[i];
-        let mut sum = 0.0f32;
-        for &(nx, ny) in &[(x-1,y),(x+1,y),(x,y-1),(x,y+1)] {
-            if nx < 0 || ny < 0 || nx as usize >= width || ny as usize >= height {
-                sum += boundary_value - v_self;
-            } else {
-                let n_i = ny as usize * width + nx as usize;
-                if material[n_i] == Material::Empty && !rotating_mask[n_i] {
-                    sum += field[n_i] - v_self;
-                }
-            }
-        }
-        *out = v_self + dt * diffusivity * sum / dx2;
-    });
+    (species::air_density(pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64, AMBIENT_TEMPERATURE as f64)
+        * species::AIR_MASS_FRACTION_O2) as f32
 }
 
 fn bilerp(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32) -> f32 {
     let top = a + (b - a) * tx;
     let bottom = c + (d - c) * tx;
     top + (bottom - top) * ty
-}
-
-/// Próbkowanie biliniowe pola skalarnego w punkcie o współrzędnych ułamkowych
-/// (w jednostkach indeksu komórki, nie metrach) — rdzeń adwekcji semi-Lagrange'a.
-/// Przycina do granic siatki (clamp-to-edge): prosty, stabilny wybór warunku
-/// brzegowego dla samplowania, standardowy w tego typu solverach.
-fn sample_scalar_bilinear(field: &[f32], fx: f32, fy: f32, width: usize, height: usize) -> f32 {
-    let fx = fx.clamp(0.0, (width - 1) as f32);
-    let fy = fy.clamp(0.0, (height - 1) as f32);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(width - 1);
-    let y1 = (y0 + 1).min(height - 1);
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
-    let i00 = y0 * width + x0;
-    let i10 = y0 * width + x1;
-    let i01 = y1 * width + x0;
-    let i11 = y1 * width + x1;
-    bilerp(field[i00], field[i10], field[i01], field[i11], tx, ty)
-}
-
-fn sample_vector_bilinear(
-    vx: &[f32],
-    vy: &[f32],
-    fx: f32,
-    fy: f32,
-    width: usize,
-    height: usize,
-) -> (f32, f32) {
-    (
-        sample_scalar_bilinear(vx, fx, fy, width, height),
-        sample_scalar_bilinear(vy, fx, fy, width, height),
-    )
-}
-
-/// Adwekcja pola skalarnego w gazie polem velocity. `phase_check` decyduje,
-/// które komórki "biorą udział": dla temperatury to `is_gas` (dowolny gaz,
-/// para włącznie — krok 6), dla tlenu/dymu to nadal wyłącznie
-/// `material == Material::Empty` (para nie miesza się z powietrzem w tym
-/// modelu — tak samo "nieprzepuszczalna" dla O2/dymu jak każde ciało stałe,
-/// świadome uproszczenie do czasu pełnego `composition` z kroku 7).
-#[allow(clippy::too_many_arguments)]
-fn advect_scalar_in_air(
-    material: &[Material],
-    vx: &[f32],
-    vy: &[f32],
-    field: &[f32],
-    scratch: &mut [f32],
-    mask: &[bool],
-    width: usize,
-    height: usize,
-    dt: f32,
-    phase_check: fn(Material) -> bool,
-) {
-    let dx = heat::CELL_SIZE_M;
-    scratch.par_chunks_mut(width).enumerate().for_each(|(y, out_row)| {
-        for (x, out) in out_row.iter_mut().enumerate() {
-            let i = y * width + x;
-            if !mask[i] || !phase_check(material[i]) {
-                *out = field[i];
-                continue;
-            }
-            let back_x = x as f32 - dt * vx[i] / dx;
-            let back_y = y as f32 - dt * vy[i] / dx;
-            *out = sample_scalar_bilinear(field, back_x, back_y, width, height);
-        }
-    });
-}
-
-fn is_gas_phase(m: Material) -> bool {
-    properties(m).is_gas
-}
-
-fn is_air(m: Material) -> bool {
-    m == Material::Empty
 }

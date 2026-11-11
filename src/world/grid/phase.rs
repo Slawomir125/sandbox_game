@@ -54,19 +54,22 @@ impl Grid {
                         self.composition[i] = vapor_comp;
                         self.latent_energy_buffer[i] = vapor_latent;
                         self.temperature[i] = boiling_temp + overflow / c_vapor.max(1.0);
-                        self.oxygen[i] = 0.0; // para nie niesie tlenu w tym modelu (jak każdy nie-Empty gaz)
-                        // Wrzenie DODAJE masę gazu do układu — jeśli ta komórka
-                        // jest częścią zamkniętej kieszeni, kolejne wrzenie będzie
-                        // dalej podnosić w niej ciśnienie (dodatnie sprzężenie
-                        // zwrotne aż do równowagi), co jest fizycznie poprawne.
-                        self.gas_moles[i] = gas::moles_at(local_pressure, self.temperature[i]);
+                        // Wrzenie DODAJE masę gazu do układu (pary o składzie
+                        // równowagowym) — w zamkniętej kieszeni podnosi ciśnienie
+                        // aż do równowagi, co jest fizycznie poprawne.
+                        self.gas[i] = fluid::vapor_state_from_composition(
+                            &vapor_comp,
+                            local_pressure as f64,
+                            self.temperature[i] as f64,
+                        );
+                        self.pressure[i] = local_pressure;
                     }
                 }
                 Material::Steam => {
                     // Steam JEST gazem, więc ma już własne, lokalne gas_moles —
                     // bierzemy jej rzeczywiste ciśnienie wprost, bez uśredniania
                     // po sąsiadach (to dobre tylko dla Water, które gazem nie jest).
-                    let local_pressure = gas::pressure_from_moles(self.gas_moles[i], self.temperature[i]);
+                    let local_pressure = self.cell_gas_pressure(i) as f32;
                     let condensation_temp = composition::mixture_boiling_temperature(
                         &self.composition[i],
                         local_pressure,
@@ -86,8 +89,8 @@ impl Grid {
                         self.material[i] = Material::Water;
                         self.latent_energy_buffer[i] = 0.0;
                         self.temperature[i] = condensation_temp - overflow / c_liquid.max(1.0);
-                        // Woda nie jest gazem — nie śledzimy dla niej gas_moles.
-                        self.gas_moles[i] = 0.0;
+                        // Woda nie jest gazem — masa pary przechodzi w ciecz.
+                        self.gas[i] = species::NO_GAS;
                     }
                 }
                 _ => {}
@@ -153,7 +156,10 @@ impl Grid {
                         self.material[i] = Material::Empty;
                         self.temperature[i] = BOIL_T; // bardzo zimny gaz
                         self.latent_energy_buffer[i] = 0.0;
-                        self.oxygen[i] = 0.0; // to jest azot, nie powietrze
+                        // Odparowany azot — czysty N₂ o ciśnieniu otoczenia.
+                        let row = (i / self.width) as isize;
+                        let p = self.ambient_pressure_row(row);
+                        self.gas[i] = species::pure_state(Species::N2, p, BOIL_T as f64);
                     }
                 }
                 _ => {}
@@ -177,19 +183,30 @@ impl Grid {
                     continue;
                 }
                 let (xi, yi) = (x as isize, y as isize);
+                // Największe nad-/podciśnienie gazu przy komórce względem
+                // otoczenia — to ono obciąża ściankę.
                 let mut max_neighbor_pressure = 0.0f32;
                 for (nx, ny) in [(xi - 1, yi), (xi + 1, yi), (xi, yi - 1), (xi, yi + 1)] {
                     if nx >= 0 && ny >= 0 && (nx as usize) < self.width && (ny as usize) < self.height
                     {
                         let n_i = self.idx(nx as usize, ny as usize);
                         if properties(self.material[n_i]).is_gas {
-                            max_neighbor_pressure = max_neighbor_pressure.max(self.pressure[n_i].abs());
+                            let p_amb = self.ambient_pressure_row(ny) as f32;
+                            let peak = self.pressure_peak[n_i];
+                            let over = (peak - p_amb).abs();
+                            max_neighbor_pressure = max_neighbor_pressure.max(over);
                         }
                     }
                 }
                 if max_neighbor_pressure > threshold {
                     self.set_material(x, y, Material::Rubble);
                 }
+            }
+        }
+        // Szczyty odczytane — od następnego kroku zbieramy od nowa.
+        for i in 0..self.material.len() {
+            if self.process_mask[i] {
+                self.pressure_peak[i] = self.ambient_pressure_row((i / self.width) as isize) as f32;
             }
         }
     }

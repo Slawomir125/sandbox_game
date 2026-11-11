@@ -1,9 +1,6 @@
-//! Model spalania paliwo+tlen (krok 3 roadmapy, specyfikacja sekcja 6):
-//! reakcja-dyfuzja, per tick. Tlen dyfunduje jak każdy gaz (tylko przez komórki
-//! Empty — ciało stałe/ciecz nie magazynuje gazowego O2 w tym modelu), zbyt
-//! niskie stężenie gasi płomień, zużycie paliwa jest proporcjonalne do
-//! dostępnego tlenu (ograniczone też kinetyką reakcji — drewno nie spala się
-//! natychmiast nawet przy nieograniczonym dopływie powietrza).
+//! Model spalania paliw stałych/ciekłych z tlenem z gazu (specyfikacja,
+//! sekcja 6). Tlen pobierany z gatunku O₂ sąsiednich komórek gazu, produkty
+//! (CO₂ + H₂O) oddawane z powrotem jako masa gazu — bilans masy zamknięty.
 
 /// Objętość jednej komórki, przyjęta jako sześcian o boku CELL_SIZE_M — to
 /// jedyny sposób, żeby nadać bezwzględny sens masie paliwa/tlenu w symulacji
@@ -14,38 +11,20 @@ pub const CELL_VOLUME_M3: f32 = {
     s * s * s
 };
 
-/// Udział masowy tlenu w powietrzu (~21% objętościowo ≈ 23% masowo).
-pub const O2_MASS_FRACTION_OF_AIR: f32 = 0.23;
+use crate::materials::Material;
 
-/// Realny współczynnik dyfuzji MOLEKULARNEJ O2 w nieruchomym powietrzu to
-/// ok. 2×10⁻⁵ m²/s — i przy takiej wartości symulacja jest technicznie
-/// "poprawna", ale bezużyteczna do testowania: bez konwekcji (pole velocity,
-/// kroki 4-5) sama dyfuzja molekularna dostarcza świeże powietrze do płomienia
-/// tak wolno, że spalenie jednej komórki drewna trwałoby symulacyjnie GODZINY.
-/// To fizycznie zgodne z rzeczywistością (dlatego prawdziwy ogień "oddycha"
-/// głównie dzięki konwekcji, nie dyfuzji), ale w prawdziwym powietrzu ZAWSZE
-/// jest jakiś ruch (mikrokonwekcja, przeciągi) — efektywna dyfuzyjność
-/// "wirowa" (eddy diffusivity) w zwykłym pomieszczeniu to rząd 10⁻³-10⁻¹ m²/s,
-/// o 2-4 rzędy wielkości więcej niż czysta dyfuzja molekularna. Używamy dolnej
-/// granicy tego zakresu jako uczciwego zastępstwa za niezamodelowaną jeszcze
-/// konwekcję — TYMCZASOWO, do czasu aż w krokach 4-5 pojawi się prawdziwe pole
-/// velocity i będzie to można policzyć właściwie zamiast przybliżać.
-///
-/// AKTUALIZACJA (naprawa "ogień się dusi własnym dymem"): pole velocity z
-/// kroków 4-5 JUŻ ISTNIEJE (step_pressure/advect_scalars_by_velocity), ale
-/// ten policzony wcześniej "tymczasowy" numer nigdy nie został podniesiony —
-/// a policzone wprost bilanse masy pokazują, że nawet przy 5e-3 dyfuzja
-/// dostarcza tlen ~222× za wolno względem tempa spalania, jakie sugeruje
-/// KINETIC_MAX_BURN_SECONDS. Podniesione do bezpiecznej granicy stabilności
-/// jawnego schematu (patrz test poniżej: <50% max_stable_d) — wciąż tylko
-/// częściowa łata; drugą częścią jest szerszy promień poboru tlenu w
-/// step_combustion (płomień "oddycha" z obszaru, nie z 1 komórki).
-pub const O2_DIFFUSIVITY_M2_S: f32 = 1.5e-2;
-
-/// Dym/sadza to cząstki, nie gaz — realnie transportowane głównie konwekcyjnie,
-/// z dyfuzją odgrywającą mniejszą rolę niż dla O2. Zachowujemy tę samą relację
-/// (o połowę wolniej niż O2), tylko przeskalowaną razem z wartością powyżej.
-pub const SMOKE_DIFFUSIVITY_M2_S: f32 = 7.5e-3;
+/// Udział masowy CO₂ w produktach spalania (reszta to H₂O), ze stechiometrii:
+/// celuloza C₆H₁₀O₅ + 6O₂ → 6CO₂ + 5H₂O (264:90), izooktan C₈H₁₈ → 8CO₂ +
+/// 9H₂O (352:162), węgiel C → CO₂, polietylen (CH₂)ₙ → CO₂ + H₂O (44:18).
+pub fn co2_mass_fraction_of_products(fuel: Material) -> f32 {
+    match fuel {
+        Material::Wood => 264.0 / 354.0,
+        Material::Gasoline => 352.0 / 514.0,
+        Material::Coal => 1.0,
+        Material::PlasticPipe => 44.0 / 62.0,
+        _ => 0.75,
+    }
+}
 
 /// Promień (w komórkach), z jakiego płonąca komórka "zasysa" tlen —
 /// poprzednio tylko 1 (bezpośredni sąsiad). Realny płomień pobiera powietrze
@@ -59,6 +38,12 @@ pub const O2_INTAKE_RADIUS_CELLS: i32 = 2;
 /// zwykle w okolicach 15% O2 objętościowo, przy 21% otoczenia to ~71%.
 pub const OXYGEN_EXTINGUISH_FRACTION: f32 = 0.7;
 
+/// Udział ciepła spalania paliwa stałego/ciekłego oddawany do gazu (płomień
+/// nad powierzchnią). Reszta grzeje samo paliwo. Rząd wielkości z bilansów
+/// pożarów: ~2/3 energii unosi konwekcja, ~1/3 to promieniowanie i
+/// przewodzenie z powrotem do paliwa.
+pub const FLAME_HEAT_FRACTION_TO_GAS: f32 = 0.7;
+
 /// Najszybszy czas, w jakim może spłonąć jedna komórka drewna PRZY NIEOGRANICZONYM
 /// tlenie — ograniczenie kinetyczne reakcji, niezależne od dostępności utleniacza.
 pub const KINETIC_MAX_BURN_SECONDS: f32 = 5.0;
@@ -71,24 +56,5 @@ mod tests {
     fn cell_volume_matches_cell_size_cubed() {
         let expected = super::super::heat::CELL_SIZE_M.powi(3);
         assert!((CELL_VOLUME_M3 - expected).abs() < 1e-9);
-    }
-
-    /// Jawny (explicit) schemat dyfuzji jest stabilny tylko gdy dt ≤ dx²/(4D)
-    /// (2D, 4-sąsiedztwo von Neumanna). Pilnuje, żeby ręczne podkręcanie
-    /// efektywnej dyfuzyjności "pod tempo gry" nie wpadło kiedyś w niestabilność
-    /// numeryczną (NaN/oscylacje) bez żadnego ostrzeżenia.
-    #[test]
-    fn gas_diffusivities_stay_within_explicit_scheme_stability_bound() {
-        let dt = 1.0 / 60.0f32;
-        let dx2 = super::super::heat::CELL_SIZE_M * super::super::heat::CELL_SIZE_M;
-        let max_stable_d = dx2 / (4.0 * dt);
-        assert!(
-            O2_DIFFUSIVITY_M2_S < max_stable_d * 0.5,
-            "O2_DIFFUSIVITY_M2_S zbyt blisko granicy stabilności (max ~{max_stable_d})"
-        );
-        assert!(
-            SMOKE_DIFFUSIVITY_M2_S < max_stable_d * 0.5,
-            "SMOKE_DIFFUSIVITY_M2_S zbyt blisko granicy stabilności (max ~{max_stable_d})"
-        );
     }
 }

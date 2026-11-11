@@ -45,8 +45,14 @@ impl Grid {
         self.material[i] = m;
         self.temperature[i] = temperature;
         self.fuel_fraction[i] = fuel_fraction;
-        self.oxygen[i] = if m == Material::Empty { ambient_o2_density() } else { 0.0 };
-        self.smoke[i] = 0.0;
+        // Komórka zwolniona przez bryłę dostaje powietrze o ciśnieniu
+        // otoczenia; zajęta — traci gaz.
+        let p = self.ambient_pressure_row(y as isize);
+        self.gas[i] = if properties(m).is_gas {
+            species::air_state(p, temperature as f64)
+        } else {
+            species::NO_GAS
+        };
     }
 
     pub(super) fn falling_body_clear_cell(&mut self, x: usize, y: usize) {

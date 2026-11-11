@@ -1,4 +1,3 @@
-mod gpu_pressure;
 mod materials;
 mod simulation;
 mod world;
@@ -56,8 +55,9 @@ const SPARK_TEMPERATURE: f32 = 1400.0;
 /// Parametry impulsu fali uderzeniowej (środkowy przycisk myszy). Promień
 /// niezależny od promienia pędzla malowania — wybuch to inna skala niż
 /// stawianie pojedynczych komórek materiału.
-const SHOCKWAVE_RADIUS_CELLS: isize = 14;
-const SHOCKWAVE_PEAK_VELOCITY_M_S: f32 = 8000.0;
+const SHOCKWAVE_RADIUS_CELLS: isize = 6;
+/// Energia wybuchu pod środkowym przyciskiem [J] — ok. 0.25 kg TNT.
+const SHOCKWAVE_ENERGY_J: f32 = 1.0e6;
 
 fn main() {
     env_logger::init();
@@ -133,18 +133,6 @@ fn main() {
     // gravity_paint_enabled jest wyłączony.
     let mut spin_paint_enabled = false;
 
-    // Faza 4 (TODO): solver ciśnienia na GPU. Matematyka zweryfikowana
-    // (parity check potwierdził zgodność z CPU co do ~1e-6 Pa) — patrz
-    // gpu_pressure.rs. Domyślnie WYŁĄCZONE; CPU (grid.step_pressure) zostaje
-    // ścieżką domyślną. Tworzony leniwie (dopiero przy pierwszym włączeniu),
-    // żeby błąd w shaderze nie psuł zwykłego uruchomienia gry. Potokowany
-    // (1 tick opóźnienia) — patrz komentarz modułu w gpu_pressure.rs, naprawa
-    // zgłoszonego blokowania się CPU/GPU nawzajem. `gpu_pressure_parity_check`:
-    // gdy włączony RAZEM z GPU, liczy TAKŻE referencyjny wynik CPU i loguje różnicę —
-    // WŁĄCZ TO PRZED zaufaniem wynikom GPU.
-    let mut gpu_pressure_enabled = false;
-    let mut gpu_pressure_parity_check = false;
-    let mut gpu_pressure_solver: Option<gpu_pressure::GpuPressureSolver> = None;
 
     let mut last_frame = Instant::now();
     let mut sim_accumulator = 0.0f64;
@@ -220,7 +208,7 @@ fn main() {
                                     gpu.config.width as f32, gpu.config.height as f32,
                                     cam_x, cam_y,
                                 ) {
-                                    grid.inject_shockwave(gx, gy, SHOCKWAVE_RADIUS_CELLS, SHOCKWAVE_PEAK_VELOCITY_M_S);
+                                    grid.inject_blast(gx, gy, SHOCKWAVE_RADIUS_CELLS, SHOCKWAVE_ENERGY_J);
                                 }
                             }
                         }
@@ -254,29 +242,6 @@ fn main() {
                                         println!("pompa: {dir_name}");
                                     }
                                     KeyCode::Digit0 => brush.paint = PaintKind::Material(Material::Empty),
-                                    // U — Faza 4 TODO, solver ciśnienia na GPU (matematyka
-                                    // zweryfikowana, patrz gpu_pressure.rs). I — tryb porównania z CPU.
-                                    KeyCode::KeyU => {
-                                        gpu_pressure_enabled = !gpu_pressure_enabled;
-                                        if gpu_pressure_enabled && gpu_pressure_solver.is_none() {
-                                            println!("GPU pressure: tworzenie zasobów GPU (pierwsze włączenie)...");
-                                            gpu_pressure_solver = Some(gpu_pressure::GpuPressureSolver::new(
-                                                &gpu.device, WORLD_W, WORLD_H,
-                                            ));
-                                            println!("GPU pressure: zasoby utworzone.");
-                                        }
-                                        println!(
-                                            "GPU pressure: {} (potokowany, 1 tick opóźnienia — I dla porównania z CPU)",
-                                            if gpu_pressure_enabled { "ON" } else { "OFF" }
-                                        );
-                                    }
-                                    KeyCode::KeyI => {
-                                        gpu_pressure_parity_check = !gpu_pressure_parity_check;
-                                        println!(
-                                            "GPU/CPU parity check: {}",
-                                            if gpu_pressure_parity_check { "ON" } else { "OFF" }
-                                        );
-                                    }
                                     // T — checkbox "SPIN" (Faza 2 TODO): modyfikator gravity,
                                     // patrz komentarz przy deklaracji spin_paint_enabled.
                                     KeyCode::KeyT => {
@@ -425,18 +390,7 @@ fn main() {
                             grid.begin_tick();
                             grid.step_heat_and_combustion(SIM_DT as f32);
                             grid.step_radiation(SIM_DT as f32);
-                            if gpu_pressure_enabled {
-                                if let Some(solver) = gpu_pressure_solver.as_mut() {
-                                    let parity = gpu_pressure_parity_check;
-                                    grid.step_pressure_gpu(SIM_DT as f32, |div, kind, init, w, h, coeff| {
-                                        solver.solve(&gpu.device, &gpu.queue, div, kind, init, w, h, coeff, parity)
-                                    });
-                                } else {
-                                    grid.step_pressure(SIM_DT as f32);
-                                }
-                            } else {
-                                grid.step_pressure(SIM_DT as f32);
-                            }
+                            grid.step_pressure(SIM_DT as f32);
                             grid.step_phase_transitions();
                             grid.step_destruction();
                             // Faza 1 (TODO obiektów grawitacyjnych): PRZED gravity_liquid/

@@ -53,6 +53,5 @@ pub struct MaterialProps {
     pub fuel_energy_density: f32,
     pub oxygen_required_per_kg_fuel: f32,
     pub destruction_threshold_pa: f32,
-    pub molar_mass_g_per_mol: f32,
     pub base_color: [u8; 4],
 }

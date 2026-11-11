@@ -83,18 +83,13 @@ fn wood_with_open_air_access_burns_fuel_and_eventually_becomes_ash() {
     let mut g = Grid::new(5, 5);
     g.set_material(2, 2, Material::Wood);
     g.set_temperature(2, 2, 900.0);
-    // Otoczone powietrzem (domyślne Empty) ze wszystkich stron — pełen dostęp do O2.
-
-    // Bez konwekcji (dopiero kroki 4-5) dopływ świeżego powietrza do płomienia
-    // jest z natury wolny — nawet z efektywną dyfuzyjnością "pod mikrokonwekcję"
-    // pełne spalenie jednej komórki drewna to rząd dziesiątek sekund symulacji,
-    // nie ułamek sekundy jak w placeholderze z kroku 2. To oczekiwana, poprawna
-    // różnica (realny ogień "oddycha" głównie dzięki ciągowi, nie samej dyfuzji),
-    // nie regresja. Duży limit ticków tu i tak kończy się w ułamku sekundy
-    // rzeczywistego czasu testu (to tylko pętla obliczeniowa na siatce 5×5).
+    // Otoczone powietrzem ze wszystkich stron. Świeży tlen dowozi solver
+    // gazu (konwekcja + dyfuzja), produkty spalania odpływają — dlatego
+    // krok gazu jest tu wołany razem ze spalaniem.
     let mut ticks = 0u32;
     while g.material_at(2, 2) == Material::Wood && ticks < 200_000 {
         g.step_heat_and_combustion(1.0 / 60.0);
+        g.step_pressure(1.0 / 60.0);
         ticks += 1;
     }
 
@@ -164,7 +159,7 @@ fn mixed_scene_stays_numerically_stable_no_nan_or_infinity() {
     g.set_temperature(42, 29, 900.0);
     // Piasek do opadania i fala uderzeniowa dla turbulencji
     for x in 20..25 { g.set_material(x, 5, Material::Sand); }
-    g.inject_shockwave(35, 20, 12, 3000.0);
+    g.inject_blast(35, 20, 12, 20_000.0);
 
     for _ in 0..3000 {
         g.begin_tick();
@@ -376,15 +371,15 @@ fn shockwave_destroys_wood_across_a_chunk_boundary() {
     // niż epicentrum wybuchu, więc to sprawdza, czy wake_rect() +
     // halo w begin_tick() poprawnie budzą sąsiedni chunk, żeby
     // step_destruction() w ogóle go przetworzył. Parametry (peak_v,
-    // promień, odległość) skalibrowane na tę samą siłę względną co
-    // przechodzący `moderate_shockwave_breaks_wood_but_not_wall`
-    // (tam: promień 14, cel w odległości 10 od epicentrum, peak_v 2500).
+    // promień, odległość) dobrane tak, żeby cel leżał w obszarze wybuchu
+    // (promień 35 > odległość 25) z nadciśnieniem wyraźnie ponad progiem
+    // drewna.
     let mut g = Grid::new(80, 10);
     // Epicentrum w chunku 0 (x=15), cel w chunku 1 (x=40, odległość 25, promień 35).
     for y in 3..7 { g.set_material(40, y, Material::Wood); }
 
     g.begin_tick();
-    g.inject_shockwave(15, 5, 35, 2500.0);
+    g.inject_blast(15, 5, 35, 60_000.0);
     for _ in 0..5 {
         g.step_pressure(1.0 / 60.0);
         g.step_destruction();
@@ -513,20 +508,15 @@ fn single_projection_pass_measurably_reduces_divergence() {
     g.set_velocity_for_test(4, 5, 0.0, 5.0);
 
     let div_before = g.measure_divergence_for_test(4, 4);
-    let h = g.height;
-    g.project(1.0 / 60.0, 0, h);
+    g.step_pressure(1.0 / 60.0);
     let div_after = g.measure_divergence_for_test(4, 4);
 
-    // Pojedyncze wywołanie project() (JACOBI_ITERATIONS przebiegów Jacobiego)
-    // NIE zbiega w pełni — to znana, zaakceptowana cecha solverów Jacobiego
-    // w czasie rzeczywistym (Stam i inni): zbieżność przychodzi z
-    // POWTARZANIA co tick, nie z większej liczby iteracji w jednym wywołaniu
-    // (sprawdzone empirycznie: podwojenie JACOBI_ITERATIONS z 20 do 40 dało
-    // różnicę <1%). Test niżej (`repeated_projection_...`) sprawdza to
-    // realistyczne, wieloticzkowe zachowanie.
+    // Gaz jest ściśliwy, ale przy prędkościach rzędu m/s człon ściśliwości
+    // jest znikomy wobec laplasjanu — jeden krok implicit (PCG zbieżny do
+    // tolerancji) usuwa praktycznie całą dywergencję.
     assert!(
-        div_after.abs() < div_before.abs() * 0.7,
-        "pojedyncza projekcja powinna dać zauważalną (choć częściową) redukcję: przed={div_before}, po={div_after}"
+        div_after.abs() < div_before.abs() * 0.05,
+        "jeden krok solvera powinien usunąć dywergencję: przed={div_before}, po={div_after}"
     );
 }
 
@@ -539,9 +529,8 @@ fn repeated_projection_over_many_ticks_drives_divergence_toward_zero() {
     g.set_velocity_for_test(4, 5, 0.0, 5.0);
 
     let div_before = g.measure_divergence_for_test(4, 4).abs();
-    let h = g.height;
     for _ in 0..100 {
-        g.project(1.0 / 60.0, 0, h);
+        g.step_pressure(1.0 / 60.0);
     }
     let div_after = g.measure_divergence_for_test(4, 4).abs();
 
@@ -574,12 +563,11 @@ fn step_pressure_does_nothing_on_a_completely_idle_world() {
     );
     for y in 0..96 {
         for x in 0..96 {
-            // Tolerancja, nie bit-exact 0.0: nawet czysto jednorodne pole
-            // startowe przechodzi przez łańcuch dzieleń/mnożeń w solverze
-            // na ticku 1 (zanim cokolwiek zdąży usnąć) i może zostawić
-            // szum zaokrągleń rzędu ~1e-4 — to nie jest błąd tej poprawki.
+            // Tolerancja 0.05 Pa: gęstości gatunków są w f32 (~7 cyfr), co
+            // przy ~101 kPa daje rozdzielczość ~0.01 Pa. Fizycznie pomijalne
+            // (różnica hydrostatyczna między wierszami to ~0.6 Pa).
             assert!(
-                g.pressure_at(x, y).abs() < 1e-3,
+                g.pressure_at(x, y).abs() < 0.05,
                 "bezczynny świat nie powinien generować realnego ciśnienia (x={x}, y={y}, p={})",
                 g.pressure_at(x, y)
             );
@@ -610,9 +598,11 @@ fn dormant_region_pressure_stays_bit_exact_while_a_distant_region_stays_active()
     // zdążyła tam dotrzeć w oknie czasowym tego testu.
     let mut g = Grid::new(320, 32);
     let watch_idx = g.idx(10, 10);
-    // Realne (nie ręcznie wstrzyknięte w pole solvera) zaburzenie —
-    // publiczne API gry, jak w prawdziwej rozgrywce.
-    g.inject_pressure_delta(10, 10, 3, true);
+    // Podprogowe zaburzenie (poniżej TEMP_EPS w `cell_is_active`) — chunk
+    // usypia po pierwszym ticku. (Zastrzyk masy narzędziem ciśnienia nie
+    // nadaje się: rozprężanie chłodzi gaz adiabatycznie o kilka K i zimna
+    // plama długo, realnie, miesza się z otoczeniem.)
+    g.set_temperature(10, 10, AMBIENT_TEMPERATURE + 0.2);
 
     g.set_material(300, 16, Material::Wood);
     g.heat_circle(300, 16, 3, 900.0);
@@ -697,10 +687,10 @@ fn convection_speeds_up_oxygen_resupply_compared_to_pure_diffusion() {
 /// Wspólny scenariusz dla testów zniszczeń: epicentrum na (15,15),
 /// łamliwy materiał w odległości ~10 komórek nad nim, kilka ticków
 /// solvera ciśnienia + sprawdzenie progu zniszczeń.
-fn run_shockwave_scenario(material: Material, peak_velocity: f32) -> Material {
+fn run_shockwave_scenario(material: Material, energy_j: f32) -> Material {
     let mut g = Grid::new(31, 31);
     g.set_material(15, 5, material);
-    g.inject_shockwave(15, 15, 14, peak_velocity);
+    g.inject_blast(15, 15, 14, energy_j);
     for _ in 0..5 {
         g.step_pressure(1.0 / 60.0);
         g.step_destruction();
@@ -710,23 +700,24 @@ fn run_shockwave_scenario(material: Material, peak_velocity: f32) -> Material {
 
 #[test]
 fn weak_shockwave_does_not_destroy_wood_or_wall() {
-    // <232 Pa (poniżej progu drewna 500 Pa i ściany 1500 Pa)
-    assert_eq!(run_shockwave_scenario(Material::Wood, 100.0), Material::Wood);
-    assert_eq!(run_shockwave_scenario(Material::Wall, 100.0), Material::Wall);
+    // 1.5 kJ w kole r=14 (~0.077 m³) → Δp ≈ (γ−1)·E/V ≈ 8 kPa:
+    // poniżej progu drewna (20 kPa) i ściany (70 kPa).
+    assert_eq!(run_shockwave_scenario(Material::Wood, 1_500.0), Material::Wood);
+    assert_eq!(run_shockwave_scenario(Material::Wall, 1_500.0), Material::Wall);
 }
 
 #[test]
 fn moderate_shockwave_breaks_wood_but_not_wall() {
-    // ~762 Pa (peak_v=2500): > próg drewna (500) ale < próg ściany (1500)
-    assert_eq!(run_shockwave_scenario(Material::Wood, 2500.0), Material::Rubble);
-    assert_eq!(run_shockwave_scenario(Material::Wall, 2500.0), Material::Wall);
+    // 6 kJ → Δp ≈ 31 kPa: > próg drewna (20 kPa), < próg ściany (70 kPa).
+    assert_eq!(run_shockwave_scenario(Material::Wood, 6_000.0), Material::Rubble);
+    assert_eq!(run_shockwave_scenario(Material::Wall, 6_000.0), Material::Wall);
 }
 
 #[test]
 fn strong_shockwave_breaks_both_wood_and_wall() {
-    // ~2605 Pa (peak_v=8000): > próg ściany (1500)
-    assert_eq!(run_shockwave_scenario(Material::Wood, 8000.0), Material::Rubble);
-    assert_eq!(run_shockwave_scenario(Material::Wall, 8000.0), Material::Rubble);
+    // 30 kJ → Δp ≈ 150 kPa: > próg ściany (70 kPa).
+    assert_eq!(run_shockwave_scenario(Material::Wood, 30_000.0), Material::Rubble);
+    assert_eq!(run_shockwave_scenario(Material::Wall, 30_000.0), Material::Rubble);
 }
 
 #[test]
@@ -736,7 +727,7 @@ fn rubble_is_movable_and_falls_after_destruction() {
     for x in 0..31 {
         g.set_material(x, 30, Material::Wall); // podłoga, żeby gruz miał na czym wylądować
     }
-    g.inject_shockwave(15, 15, 14, 8000.0);
+    g.inject_blast(15, 15, 14, 30_000.0);
     for _ in 0..5 {
         g.step_pressure(1.0 / 60.0);
         g.step_destruction();
@@ -757,7 +748,8 @@ fn rubble_is_movable_and_falls_after_destruction() {
 fn shockwave_never_injects_velocity_into_solid_cells() {
     let mut g = Grid::new(9, 9);
     g.set_material(4, 4, Material::Wall);
-    g.inject_shockwave(4, 4, 5, 8000.0);
+    g.inject_blast(4, 4, 5, 30_000.0);
+    g.step_pressure(1.0 / 60.0);
     assert_eq!(g.velocity_at(4, 4), (0.0, 0.0), "epicentrum w ścianie nie powinno nadać jej prędkości");
 }
 
@@ -824,8 +816,11 @@ fn steam_condenses_back_to_water_when_cooled_below_boiling_point() {
     // Symuluje stan "świeżo odparowanej" komórki: bufor pełny, temperatura na progu.
     g.set_temperature(1, 1, 373.15);
 
+    // Para niesie ciepło utajone (~2.26 MJ/kg), które musi oddać przy
+    // skraplaniu: przy chłodzeniu o ~23 K na krok (cv pary ~2 kJ/(kg·K))
+    // to ok. 47 kroków.
     let mut became_water_at = None;
-    for i in 1..=30 {
+    for i in 1..=100 {
         g.set_temperature(1, 1, 350.0); // ciągłe chłodzenie poniżej punktu wrzenia
         g.step_phase_transitions();
         if g.material_at(1, 1) == Material::Water {
@@ -945,7 +940,7 @@ fn pressure_sensor_vs_real_compression_in_a_static_sealed_tank() {
 #[test]
 fn pressure_sensor_reads_the_cell_pressure() {
     let mut g = Grid::new(9, 9);
-    g.inject_shockwave(4, 4, 4, 6000.0);
+    g.inject_blast(4, 4, 4, 10_000.0);
     g.step_pressure(1.0 / 60.0);
     let sensed = g.read_sensor(&Sensor::Pressure { x: 4, y: 4 });
     // Sensor::Pressure to teraz rzeczywiste ciśnienie bezwzględne (gas_moles),
@@ -1013,7 +1008,10 @@ fn pump_sets_velocity_of_gas_cells_but_not_solids() {
 
     g.apply_actuator(&Actuator::Pump { x: 2, y: 2, radius: 2, vx: 10.0, vy: -5.0 }, true, 1.0 / 60.0);
 
-    assert_eq!(g.velocity_at(2, 2), (10.0, -5.0), "gaz w zasięgu pompy powinien dostać wymuszoną prędkość");
+    // (2,1): komórka gazu w zasięgu pompy, nie stykająca się ze ścianą —
+    // wszystkie jej ścianki są otwarte. (2,2) sąsiaduje ze ścianą, więc jej
+    // dolna ścianka ma z definicji zerową prędkość normalną.
+    assert_eq!(g.velocity_at(2, 1), (10.0, -5.0), "gaz w zasięgu pompy powinien dostać wymuszoną prędkość");
     assert_eq!(g.velocity_at(2, 3), (0.0, 0.0), "ściana nigdy nie niesie prędkości, nawet w zasięgu pompy");
 }
 
@@ -1108,9 +1106,9 @@ fn iron_and_copper_survive_blasts_that_shatter_stone() {
     // Metale są ciągliwe (bardzo wysoki próg zniszczeń w tym uproszczonym
     // modelu), więc ten sam wybuch, który łamie kamień, nie powinien
     // niszczyć żelaza ani miedzi.
-    assert_eq!(run_shockwave_scenario(Material::Wall, 8000.0), Material::Rubble);
-    assert_eq!(run_shockwave_scenario(Material::Iron, 8000.0), Material::Iron);
-    assert_eq!(run_shockwave_scenario(Material::Copper, 8000.0), Material::Copper);
+    assert_eq!(run_shockwave_scenario(Material::Wall, 30_000.0), Material::Rubble);
+    assert_eq!(run_shockwave_scenario(Material::Iron, 30_000.0), Material::Iron);
+    assert_eq!(run_shockwave_scenario(Material::Copper, 30_000.0), Material::Copper);
 }
 
 // ── Faza 1 (TODO): FallingBody ──────────────────────────────────────
@@ -1563,85 +1561,6 @@ fn two_rotating_bodies_collide_with_each_other_instead_of_overlapping() {
     );
 }
 
-// ── Faza 4 (TODO): szew pod solver ciśnienia na GPU ──────────────────
-// Te testy NIE dowodzą, że jakikolwiek faktyczny kod GPU jest poprawny
-// (nie ma tu GPU) — dowodzą, że gdyby zewnętrzny solver Jacobiego robił
-// DOKŁADNIE to samo co pętla CPU, cała otaczająca go logika
-// (`project_with_external_jacobi`/`step_pressure_gpu`) daje identyczny
-// wynik co sprawdzona ścieżka `step_pressure`. To jedyna część tego
-// mechanizmu, którą da się tu zweryfikować.
-
-fn build_gpu_seam_test_scene() -> Grid {
-    let mut g = Grid::new(80, 60);
-    for x in 0..80 {
-        g.set_material(x, 59, Material::Wall);
-    }
-    g.set_material(40, 40, Material::Wood);
-    g.heat_circle(40, 40, 3, 900.0);
-    g.paint_liquid_mixture(20, 50, 6, composition::pure(SubstanceId::Water));
-    g.inject_pressure_delta(60, 30, 5, true);
-    g
-}
-
-#[test]
-fn project_with_external_jacobi_matches_project_given_equivalent_cpu_solver() {
-    let mut g_reference = build_gpu_seam_test_scene();
-    let mut g_seam = build_gpu_seam_test_scene();
-
-    // Kilka ticków rozgrzewki na OBU identycznie, tą samą (sprawdzoną)
-    // ścieżką — samo powstanie sceny (ognisko, woda, wstrzyknięcie
-    // ciśnienia) powinno przebiec identycznie na obu, zanim w ogóle
-    // dojdzie do rozjazdu między project() a project_with_external_jacobi().
-    for _ in 0..30 {
-        g_reference.begin_tick();
-        g_reference.step_heat_and_combustion(1.0 / 60.0);
-        g_reference.step_pressure(1.0 / 60.0);
-        g_reference.end_tick();
-
-        g_seam.begin_tick();
-        g_seam.step_heat_and_combustion(1.0 / 60.0);
-        g_seam.step_pressure(1.0 / 60.0);
-        g_seam.end_tick();
-    }
-
-    // Od TEGO ticku: reference dalej idzie sprawdzoną ścieżką,
-    // seam przechodzi na step_pressure_gpu z referencyjnym (CPU)
-    // solverem Jacobiego jako "GPU".
-    for _ in 0..30 {
-        g_reference.begin_tick();
-        g_reference.step_heat_and_combustion(1.0 / 60.0);
-        g_reference.step_pressure(1.0 / 60.0);
-        g_reference.end_tick();
-
-        g_seam.begin_tick();
-        g_seam.step_heat_and_combustion(1.0 / 60.0);
-        g_seam.step_pressure_gpu(1.0 / 60.0, Grid::cpu_reference_jacobi_solve);
-        g_seam.end_tick();
-    }
-
-    let mut max_pressure_diff = 0.0f32;
-    let mut max_velocity_diff = 0.0f32;
-    for y in 0..60 {
-        for x in 0..80 {
-            let dp = (g_reference.pressure_at(x, y) - g_seam.pressure_at(x, y)).abs();
-            max_pressure_diff = max_pressure_diff.max(dp);
-            let (rvx, rvy) = g_reference.velocity_at(x, y);
-            let (svx, svy) = g_seam.velocity_at(x, y);
-            max_velocity_diff = max_velocity_diff.max((rvx - svx).abs()).max((rvy - svy).abs());
-        }
-    }
-    assert!(
-        max_pressure_diff < 1e-3,
-        "project_with_external_jacobi rozjechał się z project() o {max_pressure_diff} Pa \
-         mimo identycznego solvera Jacobiego — błąd w szwie (budowa cell_kind, przekazanie \
-         danych, zapis wyniku), nie w samym Jacobim"
-    );
-    assert!(
-        max_velocity_diff < 1e-3,
-        "prędkość rozjechała się o {max_velocity_diff} m/s mimo identycznego solvera Jacobiego"
-    );
-}
-
 /// Profil kosztu poszczególnych kroków pipeline'u na scenie zbliżonej do
 /// rozgrywki (pełny świat 480x270, dwa ogniska, woda, piasek). Nie jest
 /// testem poprawności — uruchamiaj ręcznie:
@@ -1704,4 +1623,90 @@ fn profile_pipeline_steps_on_gameplay_scene() {
             100.0 * acc[k].as_secs_f64() / total.as_secs_f64()
         );
     }
+}
+
+// ── M1: ściśliwy gaz wieloskładnikowy ────────────────────────────────
+
+/// Zamknięte pudło (ściany dookoła) — nic nie wpływa ani nie wypływa.
+fn closed_box(w: usize, h: usize) -> Grid {
+    let mut g = Grid::new(w, h);
+    for x in 0..w {
+        g.set_material(x, 0, Material::Wall);
+        g.set_material(x, h - 1, Material::Wall);
+    }
+    for y in 0..h {
+        g.set_material(0, y, Material::Wall);
+        g.set_material(w - 1, y, Material::Wall);
+    }
+    g
+}
+
+fn total_species_mass(g: &Grid) -> [f64; species::NS] {
+    let mut m = [0.0f64; species::NS];
+    for gs in &g.gas {
+        for k in 0..species::NS {
+            m[k] += gs[k] as f64;
+        }
+    }
+    m
+}
+
+#[test]
+fn gas_mass_of_every_species_is_conserved_in_a_closed_box() {
+    let mut g = closed_box(40, 30);
+    // Gorąca plama (silna konwekcja) i domieszka CO₂/pary, żeby było co mieszać.
+    g.heat_circle(20, 20, 4, 900.0);
+    for (x, y) in [(10, 10), (11, 10), (30, 8)] {
+        let i = g.idx(x, y);
+        g.gas[i][Species::CO2 as usize] += 0.5;
+        g.gas[i][Species::H2O as usize] += 0.2;
+    }
+    let before = total_species_mass(&g);
+    for _ in 0..1000 {
+        g.step_pressure(1.0 / 60.0);
+    }
+    let after = total_species_mass(&g);
+    for k in 0..species::NS {
+        if before[k] == 0.0 {
+            assert_eq!(after[k], 0.0, "gatunek {k} pojawił się znikąd");
+            continue;
+        }
+        let rel = (after[k] - before[k]).abs() / before[k];
+        assert!(rel < 1e-5, "masa gatunku {k} zmieniła się o {:.2e} (przed {}, po {})", rel, before[k], after[k]);
+    }
+}
+
+#[test]
+fn pressure_equalizes_between_two_halves_of_a_sealed_vessel() {
+    // Lewa połowa naczynia sprężona do ~2 atm, prawa w 1 atm, oddzielone
+    // ścianką, która znika na starcie. Po wyrównaniu ciśnienie musi być
+    // jednorodne i bliskie wartości wynikającej z zachowania masy i energii
+    // (dla gazu doskonałego o stałym składzie: p_końc = (E_całk)·(γ−1)/V).
+    let (w, h) = (40, 12);
+    let mut g = closed_box(w, h);
+    for y in 1..h - 1 {
+        for x in 1..w / 2 {
+            let i = g.idx(x, y);
+            for k in 0..species::NS {
+                g.gas[i][k] *= 2.0;
+            }
+        }
+    }
+    let gas_cells: Vec<usize> = (0..g.material.len()).filter(|&i| g.gas_open(i)).collect();
+    let energy_before: f64 = gas_cells.iter().map(|&i| species::internal_energy(&g.gas[i], g.temperature[i] as f64)).sum();
+    let gamma = species::gamma(&g.gas[gas_cells[0]], AMBIENT_TEMPERATURE as f64);
+    let expected_p = energy_before * (gamma - 1.0) / gas_cells.len() as f64;
+    for _ in 0..240 {
+        g.step_pressure(1.0 / 60.0);
+    }
+    let pressures: Vec<f64> = gas_cells.iter().map(|&i| g.cell_gas_pressure(i)).collect();
+    let (pmin, pmax) = pressures.iter().fold((f64::MAX, 0.0f64), |(a, b), &p| (a.min(p), b.max(p)));
+    // Rozrzut ~ różnica hydrostatyczna + resztki ruchu (gaz bez lepkości
+    // turbulentnej w spoczynku tłumi się wolno).
+    assert!(pmax - pmin < 0.02 * expected_p, "ciśnienie nie wyrównało się: [{pmin:.0}, {pmax:.0}]");
+    let mean = pressures.iter().sum::<f64>() / pressures.len() as f64;
+    assert!(
+        (mean - expected_p).abs() < 0.03 * expected_p,
+        "średnie ciśnienie {mean:.0} Pa, oczekiwane z bilansu energii {expected_p:.0} Pa"
+    );
 }
