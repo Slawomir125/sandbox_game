@@ -44,15 +44,6 @@ struct Coef {
     unk: f32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
-struct Vec5 {
-    q: f32,
-    r: f32,
-    s: f32,
-    z: f32,
-    a: f32,
-}
 
 /// Dyspozycja: potok, blok parametrów, grupy (x, y).
 type Cmd<'a> = (&'a wgpu::ComputePipeline, usize, (u32, u32));

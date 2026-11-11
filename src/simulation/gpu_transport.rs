@@ -45,6 +45,8 @@ pub struct GpuTransport {
     faces: wgpu::ComputePipeline,
     limiter: wgpu::ComputePipeline,
     update: wgpu::ComputePipeline,
+    to_soa: wgpu::ComputePipeline,
+    to_aos: wgpu::ComputePipeline,
     bufs: Option<Bufs>,
 }
 
@@ -107,7 +109,8 @@ impl GpuTransport {
         });
         let mk = |e: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&pl), module: &module, entry_point: e });
         let (faces, limiter, update) = (mk("faces"), mk("limiter"), mk("update"));
-        Self { device, queue, layout, faces, limiter, update, bufs: None }
+        let (to_soa, to_aos) = (mk("aos_to_soa"), mk("soa_to_aos"));
+        Self { device, queue, layout, faces, limiter, update, to_soa, to_aos, bufs: None }
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
@@ -174,12 +177,16 @@ impl GpuTransport {
         self.queue.write_buffer(&b.fu, 0, bytemuck::cast_slice(inp.fu));
         self.queue.write_buffer(&b.fv, 0, bytemuck::cast_slice(inp.fv));
         self.queue.write_buffer(&b.amb, 0, bytemuck::cast_slice(inp.amb));
-        self.queue.write_buffer(&b.sa, 0, bytemuck::cast_slice(state));
+        // Stan AoS z CPU do sb, na GPU przestawiany do SoA w sa.
+        self.queue.write_buffer(&b.sb, 0, bytemuck::cast_slice(state));
         let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
         let gc = ((w * h) as u32).div_ceil(WG);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_transport") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("transport"), timestamp_writes: None });
+            pass.set_bind_group(0, &b.bind_ba, &[]);
+            pass.set_pipeline(&self.to_soa);
+            pass.dispatch_workgroups(gc, 1, 1);
             for sub in 0..inp.n_sub {
                 let bg = if sub % 2 == 0 { &b.bind_ab } else { &b.bind_ba };
                 pass.set_bind_group(0, bg, &[]);
@@ -190,8 +197,12 @@ impl GpuTransport {
                 pass.set_pipeline(&self.update);
                 pass.dispatch_workgroups(gc, 1, 1);
             }
+            // Wynik SoA (sa przy parzystej liczbie podkroków) → AoS w drugim buforze.
+            pass.set_bind_group(0, if inp.n_sub % 2 == 0 { &b.bind_ab } else { &b.bind_ba }, &[]);
+            pass.set_pipeline(&self.to_aos);
+            pass.dispatch_workgroups(gc, 1, 1);
         }
-        let result = if inp.n_sub % 2 == 1 { &b.sb } else { &b.sa };
+        let result = if inp.n_sub % 2 == 0 { &b.sb } else { &b.sa };
         let bytes = (w * h * NQ * 4) as u64;
         enc.copy_buffer_to_buffer(result, 0, &b.staging, 0, bytes);
         self.queue.submit(Some(enc.finish()));
@@ -206,5 +217,29 @@ impl GpuTransport {
             state.copy_from_slice(bytemuck::cast_slice(&data));
         }
         b.staging.unmap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn bench_transport_transfer_vs_compute() {
+        let Some((device, queue, name)) = crate::simulation::gpu_fluid::request_device() else { return };
+        let mut t = GpuTransport::with_device(device, queue);
+        let (w, h) = (240usize, 270usize);
+        let cell = vec![[1.0f32, 1.0, 1.0, 1.0]; w * h];
+        let fu = vec![3.0f32; (w + 1) * h];
+        let fv = vec![-2.0f32; w * (h + 1)];
+        let amb = vec![0.5f32; (h + 2) * NQ];
+        let mut state = vec![1.0f32; w * h * NQ];
+        for n_sub in [1usize, 1, 10, 40, 160] {
+            let inp = TransportInput { w, h, ys: 0, ye: h, cell: &cell, fu: &fu, fv: &fv, amb: &amb, n_sub, ratio: 0.01, present: 0x1fff };
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 { t.run(&inp, &mut state); }
+            println!("{name}: n_sub={n_sub}: {:?} per run", t0.elapsed() / 10);
+        }
     }
 }

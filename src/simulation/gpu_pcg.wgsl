@@ -37,7 +37,7 @@ struct V {
 @group(0) @binding(1) var<storage, read> coef: array<Coef>;
 @group(0) @binding(2) var<storage, read_write> xs: array<f32>;
 @group(0) @binding(3) var<storage, read_write> bs: array<f32>;
-@group(0) @binding(4) var<storage, read_write> v: array<V>;
+@group(0) @binding(4) var<storage, read_write> v: array<f32>; // SoA: [q | r | s | z | a] po n
 @group(0) @binding(5) var<storage, read_write> partials: array<f32>;
 @group(0) @binding(6) var<storage, read_write> sc: array<f32>;
 
@@ -140,7 +140,7 @@ fn mg_coarse(@builtin(local_invocation_id) lid: vec3<u32>) {
 fn pre_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
-    bs[i] = v[i].r;
+    bs[i] = v[1u * p.n + i];
     xs[i] = 0.0;
 }
 
@@ -148,7 +148,7 @@ fn pre_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn post_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
-    v[i].z = xs[i] * coef[i].unk;
+    v[3u * p.n + i] = xs[i] * coef[i].unk;
 }
 
 // Pierwsza iteracja: z = M r, s = z, q = 0.
@@ -157,9 +157,9 @@ fn post_precond_first(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
     let z = xs[i] * coef[i].unk;
-    v[i].z = z;
-    v[i].s = z;
-    v[i].q = 0.0;
+    v[3u * p.n + i] = z;
+    v[2u * p.n + i] = z;
+    v[0u * p.n + i] = 0.0;
 }
 
 @compute @workgroup_size(256)
@@ -167,15 +167,15 @@ fn matvec(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
     let c = coef[i];
-    if (c.unk == 0.0) { v[i].a = 0.0; return; }
+    if (c.unk == 0.0) { v[4u * p.n + i] = 0.0; return; }
     let x = i % p.w;
     let y = i / p.w;
     var s = 0.0;
-    if (x + 1u < p.w) { s += c.kx * v[i + 1u].s; }
-    if (x > 0u) { s += coef[i - 1u].kx * v[i - 1u].s; }
-    if (y + 1u < p.h) { s += c.ky * v[i + p.w].s; }
-    if (y > 0u) { s += coef[i - p.w].ky * v[i - p.w].s; }
-    v[i].a = c.diag * v[i].s - s;
+    if (x + 1u < p.w) { s += c.kx * v[2u * p.n + i + 1u]; }
+    if (x > 0u) { s += coef[i - 1u].kx * v[2u * p.n + i - 1u]; }
+    if (y + 1u < p.h) { s += c.ky * v[2u * p.n + i + p.w]; }
+    if (y > 0u) { s += coef[i - p.w].ky * v[2u * p.n + i - p.w]; }
+    v[4u * p.n + i] = c.diag * v[2u * p.n + i] - s;
 }
 
 fn reduce_store(lid: u32, wid: u32, val: f32) {
@@ -192,7 +192,7 @@ fn reduce_store(lid: u32, wid: u32, val: f32) {
 fn dot_sa(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let i = gid.x;
     var val = 0.0;
-    if (i < p.n) { val = v[i].s * v[i].a; }
+    if (i < p.n) { val = v[2u * p.n + i] * v[4u * p.n + i]; }
     reduce_store(lid.x, wid.x, val);
 }
 
@@ -200,7 +200,7 @@ fn dot_sa(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
 fn dot_zr(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let i = gid.x;
     var val = 0.0;
-    if (i < p.n) { val = v[i].z * v[i].r; }
+    if (i < p.n) { val = v[3u * p.n + i] * v[1u * p.n + i]; }
     reduce_store(lid.x, wid.x, val);
 }
 
@@ -226,8 +226,8 @@ fn update_qr(@builtin(global_invocation_id) gid: vec3<u32>) {
     let d = sc[DENOM];
     var alpha = 0.0;
     if (abs(d) > 1e-30) { alpha = sc[SIGMA] / d; }
-    v[i].q += alpha * v[i].s;
-    v[i].r -= alpha * v[i].a;
+    v[0u * p.n + i] += alpha * v[2u * p.n + i];
+    v[1u * p.n + i] -= alpha * v[4u * p.n + i];
 }
 
 @compute @workgroup_size(256)
@@ -237,7 +237,7 @@ fn update_s(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sg = sc[SIGMA];
     var beta = 0.0;
     if (abs(sg) > 1e-30) { beta = sc[SNEW] / sg; }
-    v[i].s = v[i].z + beta * v[i].s;
+    v[2u * p.n + i] = v[3u * p.n + i] + beta * v[2u * p.n + i];
 }
 
 @compute @workgroup_size(1)
@@ -250,8 +250,8 @@ fn rotate_scalars() {
 fn load_r(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
-    v[i].r = bs[i];
-    v[i].q = 0.0;
+    v[1u * p.n + i] = bs[i];
+    v[0u * p.n + i] = 0.0;
 }
 
 // Wyjście: q do bs[0..n] (odczyt 4 B/komórkę).
@@ -259,7 +259,7 @@ fn load_r(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn extract_q(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
-    bs[i] = v[i].q;
+    bs[i] = v[0u * p.n + i];
 }
 
 // Wygładzanie blokowe: kafelek 16×16 w pamięci współdzielonej (z halo 1),
