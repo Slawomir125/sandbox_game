@@ -191,7 +191,7 @@ impl Grid {
             for x in x0..=x1 {
                 let m = self.material_at(x as usize, y as usize);
                 if m != Material::Empty
-                    && !matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen)
+                    && !crate::materials::is_liquid(m)
                 {
                     return true;
                 }
@@ -219,7 +219,7 @@ impl Grid {
             let wy = ay + oy as isize;
             let m = self.material_i(wx, wy); // Wall poza siatką
             let blocked_by_terrain = m != Material::Empty
-                && !matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen);
+                && !crate::materials::is_liquid(m);
             // Zgłoszony brak: kolizja bryła-bryła — komórka zajęta przez
             // INNĄ RotatingBody (nie tę, którą właśnie przesuwamy) blokuje
             // tak samo jak teren. Reużywa dokładnie tego samego, już
@@ -353,7 +353,7 @@ impl Grid {
                             let nxy = (hx + ddx, hy + ddy);
                             let m = self.material_i(nxy.0, nxy.1);
                             let open_terrain = m == Material::Empty
-                                || matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen);
+                                || crate::materials::is_liquid(m);
                             // Sąsiad zajęty przez inną bryłę też nie liczy
                             // się jako "otwarty" — inaczej normalna
                             // kolizji bryła-bryła byłaby licz z pustej

@@ -4,4 +4,4 @@ pub mod substance;
 
 pub use composition::SubstanceId;
 pub use database::{color_for, properties, tint_with_heat, AMBIENT_TEMPERATURE};
-pub use substance::Material;
+pub use substance::{is_liquid, Material};

@@ -104,7 +104,7 @@ impl Grid {
             let wy = ay + cell.dy as isize;
             let m = self.material_i(wx, wy); // Wall poza siatką — poprawnie blokuje
             let displaceable = m == Material::Empty
-                || matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen);
+                || crate::materials::is_liquid(m);
             if !displaceable {
                 return false;
             }
@@ -161,7 +161,7 @@ impl Grid {
                 continue;
             }
             let m = self.material_i(wx, wy);
-            if !matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen) {
+            if !crate::materials::is_liquid(m) {
                 continue;
             }
             let displaced_temp = self.temperature[self.idx(wx as usize, wy as usize)];

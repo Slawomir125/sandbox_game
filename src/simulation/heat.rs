@@ -12,14 +12,6 @@
 /// gotowe do włączenia, gdyby to się zmieniło przy sprzężeniu z resztą fizyki).
 pub const CELL_SIZE_M: f32 = 0.05;
 
-/// Mnożnik dyfuzji cieplnej — sprawia, że przewodzenie ciepła jest widoczne
-/// w skali czasu gry bez czekania godzinami (realny czas dyfuzji dla 5cm komórek
-/// to dziesiątki minut dla metali, sekundy dla cienkiego drutu). Wartość 50
-/// mieści się w pełni w granicach stabilności jawnego schematu numerycznego (dt
-/// wynosi 1/60s, a maksymalny stabilny dt przy tej skali to >2s dla każdego
-/// materiału w bazie). Umieszczone tutaj, nie hardkodowane w grid.rs, żeby
-/// łatwo było go wyeksponować w ustawieniach gracza.
-pub const HEAT_DIFFUSION_GAME_SCALE: f32 = 20.0;
 
 /// Zasięg promieniowania w komórkach (poprzednio: tylko 1 — bezpośredni
 /// sąsiad). Realne promieniowanie działa na odległość, z natężeniem
@@ -36,18 +28,7 @@ pub const RADIATION_MAX_RANGE_CELLS: i32 = 8;
 pub const RADIATION_THRESHOLD_K: f32 = 900.0;
 pub const RADIATION_EMISSIVITY: f32 = 0.9;
 pub const SIGMA: f32 = 5.67e-8;
-/// Mnożnik radiacji w grze: 4× = ogień (1200K) grzeje sąsiednie powietrze
-/// o ~90K/tick, co pozwala zapłonić drewno przez powietrze w ~15–30 s.
-/// (Oryginalne 8× nagrzewało powietrze o 230K/tick — zbyt agresywnie.)
-pub const RADIATION_GAME_SCALE: f32 = 4.0;
 
-/// Ile ticków żyje jedna cząstka ognia (Material::Fire). Krótszy = żywszy płomień,
-/// dłuższy = bardziej stabilne języki ognia.
-pub const FIRE_LIFESPAN_TICKS: u32 = 20;
-/// Prawdopodobieństwo spawnowania cząstki ognia w danej pusty sąsiadku per tick.
-/// 0.35 = ~35% per pustą sąsiednią komórkę. Przy 4 sąsiadach i ~2 wolnych:
-/// ≈ 1 - (1-0.35)^2 ≈ 58% szansy że przynajmniej jeden płomień pojawi się w danym ticku.
-pub const FIRE_SPAWN_CHANCE_PER_NEIGHBOR: f32 = 0.35;
 
 /// Orientacyjna adiabatyczna temperatura płomienia drewna (realny rząd
 /// wielkości: dyfuzyjny płomień drewna to ok. 1000-1500K, stan ustalony w

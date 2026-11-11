@@ -67,7 +67,7 @@ impl Grid {
                 if nx_pump >= 0 && ny_pump >= 0 && (nx_pump as usize) < self.width && (ny_pump as usize) < self.height {
                     let n_i = self.idx(nx_pump as usize, ny_pump as usize);
                     let nm = self.material[n_i];
-                    if matches!(nm, Material::Water | Material::Gasoline | Material::LiquidNitrogen) {
+                    if crate::materials::is_liquid(nm) {
                         let target_x = nx_pump + ddx;
                         let target_y = ny_pump + ddy;
                         if target_x >= 0 && target_y >= 0 && (target_x as usize) < self.width && (target_y as usize) < self.height {

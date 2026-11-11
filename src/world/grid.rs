@@ -3,7 +3,7 @@
 //! każdy jako osobny blok `impl Grid`.
 
 use crate::materials::composition::{self, Composition, SubstanceId, EMPTY_COMPOSITION};
-use crate::materials::{properties, Material, AMBIENT_TEMPERATURE};
+use crate::materials::{is_liquid, properties, Material, AMBIENT_TEMPERATURE};
 use crate::simulation::automation::{Actuator, AutomationRule, Sensor};
 use crate::simulation::falling_body::{
     FallingBody, FallingBodyCellSpec, MAX_FALLING_BODIES, MAX_FALLING_BODY_CELLS,
@@ -51,14 +51,16 @@ pub struct Grid {
     temp_scratch: Vec<f32>,
     /// Ułamek pozostałego paliwa (0..1) — tylko dla Material::Wood.
     fuel_fraction: Vec<f32>,
-    /// J/kg — postęp bieżącej przemiany fazowej (krok 6). 0 = całkowicie
-    /// ciecz, materiał.latent_heat_vaporization = całkowicie gaz. Sens tylko
-    /// dla Material::Water/Steam — ta sama wielkość interpretowana w obie
-    /// strony (rośnie przy wrzeniu, maleje przy skraplaniu).
+    /// J — ciepło utajone zgromadzone przy topnieniu lodu.
     latent_energy_buffer: Vec<f32>,
-    /// Skład mieszaniny (krok 7) — sens tylko dla Material::Water/Steam.
-    /// Dla wszystkich innych materiałów: EMPTY_COMPOSITION (nieużywane).
+    /// Skład cieczy woda/etanol (udziały masowe) — sens tylko dla
+    /// Material::Water. Dla innych materiałów: EMPTY_COMPOSITION.
     composition: Vec<Composition>,
+    /// Całka Livengooda–Wu opóźnienia samozapłonu oparów paliwa (≥1 → zapłon).
+    ignition_progress: Vec<f32>,
+    /// Moc wydzielana przez spalanie w komórce gazu w ostatnim ticku [W/m³]
+    /// (render płomienia, diagnostyka).
+    heat_release: Vec<f32>,
     /// Reguły automatyki (krok 8): czujnik -> próg -> siłownik.
     automation_rules: Vec<AutomationRule>,
     /// Skład gazu: gęstości cząstkowe gatunków [kg/m³] (patrz
@@ -169,6 +171,8 @@ impl Grid {
             fuel_fraction: vec![0.0; width * height],
             latent_energy_buffer: vec![0.0; width * height],
             composition: vec![EMPTY_COMPOSITION; width * height],
+            ignition_progress: vec![0.0; width * height],
+            heat_release: vec![0.0; width * height],
             automation_rules: Vec::new(),
             gas: vec![species::NO_GAS; width * height],
             face_u: vec![0.0; (width + 1) * height],
@@ -261,7 +265,7 @@ impl Grid {
     /// płaska powierzchnia wody poprawnie usypia.
     fn cell_has_fall_potential(&self, x: usize, y: usize, m: Material) -> bool {
         let (xi, yi) = (x as isize, y as isize);
-        let is_liquid = matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen);
+        let is_liquid = crate::materials::is_liquid(m);
         let dirs: &[(isize, isize)] = if is_liquid {
             &[(0, 1), (-1, 1), (1, 1), (-1, 0), (1, 0)]
         } else {
@@ -323,16 +327,16 @@ impl Grid {
                 return true;
             }
             let g = &self.gas[i];
-            for s in [Species::H2O, Species::CO2, Species::Gasoline, Species::Diesel, Species::Ethanol, Species::Soot] {
-                if g[s as usize] > FOREIGN_SPECIES_EPS {
-                    return true;
-                }
+            // Wszystko poza N₂/O₂ (produkty, opary, sadza, mgła) jeszcze
+            // się miesza/opada.
+            if g[Species::H2O as usize..].iter().any(|&r| r > FOREIGN_SPECIES_EPS) {
+                return true;
             }
             if (species::mass_fraction(g, Species::O2) - species::AIR_MASS_FRACTION_O2).abs() > O2_FRACTION_EPS {
                 return true;
             }
         }
-        if m == Material::Fire {
+        if self.heat_release[i] > 0.0 || self.ignition_progress[i] > 0.0 {
             return true;
         }
         // Pompa sama w sobie nigdy nie ma odchylonej temperatury/prędkości
@@ -543,10 +547,14 @@ impl Grid {
             Material::LiquidNitrogen => 77.0,    // LN2 zawsze zaczyna ultra-zimny
             _ => AMBIENT_TEMPERATURE,
         };
-        self.fuel_fraction[i] = if properties(m).flammable { 1.0 } else { 0.0 };
+        // fuel_fraction: paliwo stałe — pozostały ułamek paliwa; ciecz —
+        // wypełnienie komórki (1 = pełna).
+        self.fuel_fraction[i] = if properties(m).flammable || is_liquid(m) { 1.0 } else { 0.0 };
         self.latent_energy_buffer[i] = 0.0;
+        self.ignition_progress[i] = 0.0;
+        self.heat_release[i] = 0.0;
         self.composition[i] = match m {
-            Material::Water | Material::Steam => composition::pure(SubstanceId::Water),
+            Material::Water => composition::pure(SubstanceId::Water),
             _ => EMPTY_COMPOSITION,
         };
         // Gaz: nowa komórka gazowa dostaje gaz o ciśnieniu otoczenia w tym
@@ -554,16 +562,9 @@ impl Grid {
         // niesie gazu.
         let p_amb = self.ambient_pressure_row(y as isize);
         let t = self.temperature[i] as f64;
-        self.gas[i] = match m {
-            Material::Steam => species::pure_state(Species::H2O, p_amb, t),
-            _ if properties(m).is_gas => species::air_state(p_amb, t),
-            _ => species::NO_GAS,
-        };
+        self.gas[i] = if properties(m).is_gas { species::air_state(p_amb, t) } else { species::NO_GAS };
         self.pressure[i] = if properties(m).is_gas { p_amb as f32 } else { 0.0 };
         self.pressure_peak[i] = self.pressure[i];
-        if m == Material::Steam {
-            self.latent_energy_buffer[i] = composition::weighted_latent_heat(&self.composition[i]);
-        }
         if !properties(m).is_gas {
             // Nowa przeszkoda: zerujemy prędkości ścianek komórki.
             self.set_cell_face_velocity(x, y, 0.0, 0.0);

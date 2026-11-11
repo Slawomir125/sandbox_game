@@ -391,7 +391,7 @@ fn main() {
                             grid.step_heat_and_combustion(SIM_DT as f32);
                             grid.step_radiation(SIM_DT as f32);
                             grid.step_pressure(SIM_DT as f32);
-                            grid.step_phase_transitions();
+                            grid.step_phase_transitions(SIM_DT as f32);
                             grid.step_destruction();
                             // Faza 1 (TODO obiektów grawitacyjnych): PRZED gravity_liquid/
                             // gravity_solid — patrz komentarz przy Grid::step_falling_bodies
@@ -412,7 +412,6 @@ fn main() {
                             for _ in 0..3 { grid.step_gravity_liquid(); }
                             grid.step_liquid_pressure_equalize();
                             grid.step_gravity_solid();
-                            grid.step_gas_ca();
                             grid.step_pumps();
                             grid.step_automation(SIM_DT as f32);
                             grid.end_tick();

@@ -26,9 +26,16 @@ pub enum Species {
     Ethanol = 6,
     /// Sadza (węgiel w postaci cząstek) — niesiona z gazem, nie wnosi ciśnienia.
     Soot = 7,
+    /// Mgła — krople cieczy zawieszone w gazie (cząstki: masa i pojemność
+    /// cieplna, bez ciśnienia). Powstają ze skraplania przesyconej pary i z
+    /// rozpylania (wtrysk), parują w nienasyconym gazie, opadają grawitacyjnie.
+    WaterMist = 8,
+    EthanolMist = 9,
+    GasolineMist = 10,
+    DieselMist = 11,
 }
 
-pub const NS: usize = 8;
+pub const NS: usize = 12;
 
 pub const ALL_SPECIES: [Species; NS] = [
     Species::N2,
@@ -39,6 +46,10 @@ pub const ALL_SPECIES: [Species; NS] = [
     Species::Diesel,
     Species::Ethanol,
     Species::Soot,
+    Species::WaterMist,
+    Species::EthanolMist,
+    Species::GasolineMist,
+    Species::DieselMist,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -62,7 +73,93 @@ pub const fn props(s: Species) -> SpeciesProps {
         Species::Diesel => SpeciesProps { molar_mass: 0.170_340, cp_a: 900.0, cp_b: 2.4, particulate: false },
         Species::Ethanol => SpeciesProps { molar_mass: 0.046_070, cp_a: 870.0, cp_b: 1.83, particulate: false },
         Species::Soot => SpeciesProps { molar_mass: 0.012_011, cp_a: 600.0, cp_b: 1.0, particulate: true },
+        Species::WaterMist => SpeciesProps { molar_mass: 0.018_015, cp_a: 4186.0, cp_b: 0.0, particulate: true },
+        Species::EthanolMist => SpeciesProps { molar_mass: 0.046_070, cp_a: 2440.0, cp_b: 0.0, particulate: true },
+        Species::GasolineMist => SpeciesProps { molar_mass: 0.114_230, cp_a: 2100.0, cp_b: 0.0, particulate: true },
+        Species::DieselMist => SpeciesProps { molar_mass: 0.170_340, cp_a: 2050.0, cp_b: 0.0, particulate: true },
     }
+}
+
+// ── Substancje lotne: para ↔ mgła ↔ ciecz ───────────────────────────────
+
+/// Substancja, która może istnieć jako ciecz, mgła (krople) i para.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Volatile {
+    Water,
+    Ethanol,
+    Gasoline,
+    Diesel,
+    Nitrogen,
+}
+
+pub const ALL_VOLATILES: [Volatile; 5] =
+    [Volatile::Water, Volatile::Ethanol, Volatile::Gasoline, Volatile::Diesel, Volatile::Nitrogen];
+
+#[derive(Clone, Copy, Debug)]
+pub struct VolatileProps {
+    pub vapor: Species,
+    /// Gatunek mgły (None — azot: ciekły azot nie tworzy trwałej mgły w
+    /// warunkach otoczenia).
+    pub mist: Option<Species>,
+    /// Ciepło parowania [J/kg].
+    pub latent_heat: f64,
+    /// Gęstość cieczy [kg/m³].
+    pub liquid_density: f64,
+    /// Ciepło właściwe cieczy [J/(kg·K)].
+    pub liquid_cp: f64,
+    /// Antoine: log10(p[mmHg]) = A − B/(C + T[°C]).
+    antoine: (f64, f64, f64),
+}
+
+pub const fn volatile_props(v: Volatile) -> VolatileProps {
+    match v {
+        // Antoine dla wody (1–100°C, NIST/Perry).
+        Volatile::Water => VolatileProps {
+            vapor: Species::H2O, mist: Some(Species::WaterMist),
+            latent_heat: 2.257e6, liquid_density: 1000.0, liquid_cp: 4186.0,
+            antoine: (8.07131, 1730.63, 233.426),
+        },
+        Volatile::Ethanol => VolatileProps {
+            vapor: Species::Ethanol, mist: Some(Species::EthanolMist),
+            latent_heat: 0.841e6, liquid_density: 789.0, liquid_cp: 2440.0,
+            antoine: (8.20417, 1642.89, 230.300),
+        },
+        // Izooktan (2,2,4-trimetylopentan).
+        Volatile::Gasoline => VolatileProps {
+            vapor: Species::Gasoline, mist: Some(Species::GasolineMist),
+            latent_heat: 0.307e6, liquid_density: 700.0, liquid_cp: 2100.0,
+            antoine: (6.81189, 1257.840, 220.735),
+        },
+        // n-dodekan.
+        Volatile::Diesel => VolatileProps {
+            vapor: Species::Diesel, mist: Some(Species::DieselMist),
+            latent_heat: 0.256e6, liquid_density: 832.0, liquid_cp: 2050.0,
+            antoine: (6.99765, 1639.27, 181.835),
+        },
+        Volatile::Nitrogen => VolatileProps {
+            vapor: Species::N2, mist: None,
+            latent_heat: 0.1988e6, liquid_density: 808.0, liquid_cp: 2040.0,
+            antoine: (6.49457, 255.68, 266.55),
+        },
+    }
+}
+
+/// Ciśnienie pary nasyconej czystej substancji [Pa] (równanie Antoine'a).
+/// Poza zakresem dopasowania ekstrapolowane — przy bardzo wysokich T
+/// ograniczone, żeby nie produkować absurdalnych liczb.
+pub fn saturation_pressure(v: Volatile, temperature_k: f64) -> f64 {
+    let (a, b, c) = volatile_props(v).antoine;
+    let t_c = temperature_k - 273.15;
+    let denom = (c + t_c).max(1.0);
+    let mmhg = 10f64.powf(a - b / denom);
+    (mmhg * 133.322).min(1.0e8)
+}
+
+/// Temperatura wrzenia czystej substancji pod ciśnieniem p [K].
+pub fn boiling_temperature(v: Volatile, pressure_pa: f64) -> f64 {
+    let (a, b, c) = volatile_props(v).antoine;
+    let mmhg = (pressure_pa / 133.322).max(1e-6);
+    b / (a - mmhg.log10()) - c + 273.15
 }
 
 /// Skład gazu w jednej komórce: gęstości cząstkowe [kg/m³].
@@ -95,6 +192,7 @@ pub fn air_state(pressure_pa: f64, temperature_k: f64) -> GasState {
 }
 
 /// Komórka czystego gatunku `s` (nie-cząstkowego) o zadanym p, T.
+#[allow(dead_code)] // testy / scenariusze
 pub fn pure_state(s: Species, pressure_pa: f64, temperature_k: f64) -> GasState {
     let mut g = NO_GAS;
     g[s as usize] = (pressure_pa * props(s).molar_mass / (R_UNIVERSAL * temperature_k)) as f32;
@@ -240,6 +338,18 @@ mod tests {
         let g = air_state(101_325.0, 293.15);
         let gm = gamma(&g, 293.15);
         assert!((gm - 1.40).abs() < 0.01, "γ = {gm}");
+    }
+
+    #[test]
+    fn water_boils_at_100c_and_gasoline_is_more_volatile_than_diesel() {
+        let tb = boiling_temperature(Volatile::Water, 101_325.0);
+        assert!((tb - 373.15).abs() < 0.5, "T wrzenia wody = {tb}");
+        let p_g = saturation_pressure(Volatile::Gasoline, 293.15);
+        let p_d = saturation_pressure(Volatile::Diesel, 293.15);
+        assert!(p_g > 3_000.0 && p_g < 8_000.0, "p_sat izooktanu w 20°C = {p_g}");
+        assert!(p_d < 50.0, "p_sat dodekanu w 20°C = {p_d}");
+        let tn = boiling_temperature(Volatile::Nitrogen, 101_325.0);
+        assert!((tn - 77.3).abs() < 1.0, "T wrzenia N₂ = {tn}");
     }
 
     #[test]

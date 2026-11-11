@@ -29,7 +29,7 @@
 //! brzegowym Dirichleta o swoim bieżącym ciśnieniu.
 
 use super::*;
-use crate::simulation::species::{self, GasState, Species, NS};
+use crate::simulation::species::{self, GasState, NS};
 
 /// Liczba wielkości transportowanych: gatunki + energia wewnętrzna.
 const NQ: usize = NS + 1;
@@ -1418,41 +1418,6 @@ impl Grid {
             }
         }
     }
-
-    /// Etykiety materiału gazu wg składu: komórka zdominowana przez parę
-    /// (H₂O + etanol > 50% masy) to `Steam`, inaczej `Empty`. Para nie jest
-    /// już osobną "cząstką" — unosi się sama przez wypór (mniejsza masa
-    /// molowa), a etykieta tylko podąża za składem. Świeżo oznaczona para
-    /// dostaje pełny bufor ciepła utajonego (oddaje go przy skraplaniu).
-    pub fn step_gas_ca(&mut self) {
-        for i in 0..self.material.len() {
-            if !self.process_mask[i] {
-                continue;
-            }
-            let m = self.material[i];
-            if m != Material::Empty && m != Material::Steam {
-                continue;
-            }
-            let g = &self.gas[i];
-            let total = species::total_density(g);
-            if total <= 0.0 {
-                continue;
-            }
-            let vapor = g[Species::H2O as usize] as f64 + g[Species::Ethanol as usize] as f64;
-            let is_vapor = vapor / total > 0.5;
-            if is_vapor && m == Material::Empty {
-                self.material[i] = Material::Steam;
-                self.composition[i] = vapor_composition_of(g);
-                self.latent_energy_buffer[i] = composition::weighted_latent_heat(&self.composition[i]);
-            } else if !is_vapor && m == Material::Steam {
-                self.material[i] = Material::Empty;
-                self.composition[i] = EMPTY_COMPOSITION;
-                self.latent_energy_buffer[i] = 0.0;
-            } else if is_vapor {
-                self.composition[i] = vapor_composition_of(g);
-            }
-        }
-    }
 }
 
 /// Iloczyn skalarny deterministyczny niezależnie od liczby wątków: sumy
@@ -1464,46 +1429,4 @@ fn det_dot(a: &[f64], b: &[f64], row: usize) -> f64 {
         .map(|(ra, rb)| ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f64>())
         .collect();
     partial.iter().sum()
-}
-
-/// Skład (udziały masowe) par H₂O/etanolu w komórce — w formacie
-/// `composition` używanym przez model wrzenia/skraplania.
-pub(super) fn vapor_composition_of(g: &GasState) -> Composition {
-    let w = g[Species::H2O as usize].max(0.0);
-    let e = g[Species::Ethanol as usize].max(0.0);
-    let total = w + e;
-    if total <= 0.0 {
-        return composition::pure(SubstanceId::Water);
-    }
-    if e <= 0.0 {
-        composition::pure(SubstanceId::Water)
-    } else if w <= 0.0 {
-        composition::pure(SubstanceId::Ethanol)
-    } else {
-        composition::binary_mix(SubstanceId::Water, w / total, SubstanceId::Ethanol)
-    }
-}
-
-/// Stan gazowy par o danym składzie cieczy przy ciśnieniu p i temperaturze T
-/// (mieszanina H₂O/etanolu wg udziałów masowych `comp`).
-pub(super) fn vapor_state_from_composition(comp: &Composition, pressure_pa: f64, temperature_k: f64) -> GasState {
-    let mut wf = 0.0f64;
-    let mut ef = 0.0f64;
-    for (s, f) in comp.iter().flatten() {
-        match s {
-            SubstanceId::Water => wf += *f as f64,
-            SubstanceId::Ethanol => ef += *f as f64,
-        }
-    }
-    let total = (wf + ef).max(1e-9);
-    let (wf, ef) = (wf / total, ef / total);
-    // Mieszanina: liczba moli z p,T; podział mas wg udziałów masowych.
-    let mw = species::props(Species::H2O).molar_mass;
-    let me = species::props(Species::Ethanol).molar_mass;
-    let mean_m = 1.0 / (wf / mw + ef / me);
-    let rho = pressure_pa * mean_m / (species::R_UNIVERSAL * temperature_k);
-    let mut g = species::NO_GAS;
-    g[Species::H2O as usize] = (rho * wf) as f32;
-    g[Species::Ethanol as usize] = (rho * ef) as f32;
-    g
 }

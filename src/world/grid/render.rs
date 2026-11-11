@@ -8,26 +8,51 @@ impl Grid {
     /// bez duplikacji.
     pub(super) fn cell_color(&self, i: usize, visual_smoke_scale: f32) -> [u8; 4] {
         match self.material[i] {
-            Material::Water | Material::Gasoline => {
+            Material::Water => {
                 let base = composition::weighted_liquid_color(&self.composition[i]);
                 crate::materials::tint_with_heat(base, self.temperature[i])
             }
-            Material::Fire => {
-                // Migotanie: pseudo-losowe na podstawie pozycji+tick, bez stanu RNG.
-                let x = i % self.width;
-                let y = i / self.width;
-                let flicker = (((x as u64).wrapping_mul(7).wrapping_add((y as u64).wrapping_mul(13)).wrapping_add(self.tick.wrapping_mul(17))) % 256) as f32 / 256.0;
-                let life = self.fuel_fraction[i]; // 0=świeży, 1=dogasający
-                // Temperatura wizualna: od flame_target_k (świeży) do 700K (dogasający)
-                let display_t = self.temperature[i] * (1.0 - life * 0.5) * (0.85 + flicker * 0.3);
-                crate::materials::color_for(Material::Fire, display_t)
-            }
-            Material::Empty => {
-                let base = crate::materials::color_for(Material::Empty, self.temperature[i]);
-                crate::materials::database::tint_with_smoke(base, self.gas[i][Species::CO2 as usize] + self.gas[i][Species::Soot as usize], visual_smoke_scale)
-            }
+            m if properties(m).is_gas => self.gas_color(i, visual_smoke_scale),
             _ => crate::materials::color_for(self.material[i], self.temperature[i]),
         }
+    }
+
+    /// Kolor komórki gazu: tło powietrza, dym (CO₂/H₂O szare, sadza
+    /// czarna), mgła (biała), świecenie gorącego gazu i płomienia.
+    fn gas_color(&self, i: usize, visual_smoke_scale: f32) -> [u8; 4] {
+        let g = &self.gas[i];
+        let t = self.temperature[i];
+        let base = crate::materials::color_for(Material::Empty, AMBIENT_TEMPERATURE);
+        let mut c = [base[0] as f32, base[1] as f32, base[2] as f32];
+        // Dym: produkty spalania rozjaśniają na szaro, sadza przyciemnia.
+        let products = g[Species::CO2 as usize] + g[Species::H2O as usize];
+        let smoke = (products / visual_smoke_scale).min(1.0) * 0.5;
+        for ch in c.iter_mut() {
+            *ch += (120.0 - *ch) * smoke;
+        }
+        let soot = (g[Species::Soot as usize] * 2000.0).min(0.9);
+        for ch in c.iter_mut() {
+            *ch *= 1.0 - soot;
+        }
+        // Mgła (krople): biała.
+        let mist = g[Species::WaterMist as usize]
+            + g[Species::EthanolMist as usize]
+            + g[Species::GasolineMist as usize]
+            + g[Species::DieselMist as usize];
+        let fog = (mist * 20.0).min(0.85);
+        for ch in c.iter_mut() {
+            *ch += (235.0 - *ch) * fog;
+        }
+        // Świecenie: gorący gaz od ~800 K, płomień (duża moc spalania) jaśniej.
+        if t > 800.0 {
+            let glow_t = crate::materials::tint_with_heat([0, 0, 0, 255], t);
+            let flame = (self.heat_release[i] / 2.0e7).min(1.0);
+            let k = (((t - 800.0) / 1400.0).min(1.0) * 0.6 + flame * 0.4).min(1.0);
+            for (ch, &gl) in c.iter_mut().zip(glow_t.iter()) {
+                *ch += (gl as f32 - *ch) * k;
+            }
+        }
+        [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255]
     }
 
     /// Renderuje CAŁY świat — zakłada, że `out` ma dokładnie width×height×4 bajtów.

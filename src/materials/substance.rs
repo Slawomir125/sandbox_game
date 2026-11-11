@@ -8,37 +8,38 @@ pub enum Material {
     Wood = 4,
     Ash = 5,
     Rubble = 6,
-    Steam = 7,
-    Iron = 8,
-    Copper = 9,
+    Iron = 7,
+    Copper = 8,
     /// Aluminium — najlepszy stosunek k/ρ (α = 9.7e-5 m²/s vs żelazo 2.3e-5),
     /// lżejsze. Idealny do lekkich wymienników ciepła.
-    Aluminium = 10,
+    Aluminium = 9,
     /// Stalowa rura — ciągnik dla gorących płynów/gazów. k=50, silna, niepalny.
-    SteelPipe = 11,
+    SteelPipe = 10,
     /// Plastikowa rura — termoizolacja. k=0.2, topi się przy 420K.
-    PlasticPipe = 12,
+    PlasticPipe = 11,
     /// Lód — plateau 273K, topi się pobierając ciepło utajone (334 kJ/kg).
-    Ice = 13,
-    /// Ciekły azot — 77K, wre turbulentnie od razu przy kontakcie z ciepłem,
-    /// aktywnie chłodzi sąsiednie komórki, zamienia się w zimny gaz.
-    LiquidNitrogen = 14,
-    /// Pompa — wstrzykuje prędkość do sąsiednich gas/fluid co tick.
+    Ice = 12,
+    /// Ciekły azot — 77K, wrze przy kontakcie z ciepłem, paruje do N₂.
+    LiquidNitrogen = 13,
+    /// Pompa — przetłacza gaz i ciecz w kierunku pracy.
     /// Kierunek w fuel_fraction: 0=prawo 1=lewo 2=dół 3=góra.
-    Pump = 15,
-    /// Ogień — widoczna cząstka płomienia (gorący gaz, is_gas=true).
-    /// Spawna się obok palących materiałów, żyje kilka ticków,
-    /// gaśnie od wody lub braku O2, natychmiast zapala sąsiednie palne materiały.
-    Fire = 16,
-    /// Proch strzelniczy — samoizolujący (nie potrzebuje O2), detonuje natychmiast
-    /// gdy temperatura >= 430K, wytwarza falę ciśnieniową i ogień.
-    Gunpowder = 17,
-    /// Benzyna — ciecz palna (gęstość 700, unosi się na wodzie),
-    /// ignition_temperature=480K, bardzo wysokie fuel_energy_density.
-    Gasoline = 18,
-    /// Węgiel — jak drewno ale: twardszy do zapalenia (700K), pali się dłużej
-    /// i goręcej (2000K vs 1200K), wyższe fuel_energy_density.
-    Coal = 19,
+    Pump = 14,
+    /// Proch strzelniczy — zawiera własny utleniacz, detonuje przy 430K,
+    /// uwalniając gorące gazy (fala ciśnienia).
+    Gunpowder = 15,
+    /// Benzyna — lotna ciecz (surogat: izooktan), paruje łatwo; spala się
+    /// jako opary w gazie.
+    Gasoline = 16,
+    /// Węgiel — paliwo stałe, trudniejszy do zapalenia niż drewno.
+    Coal = 17,
+    /// Olej napędowy — mało lotna ciecz (surogat: n-dodekan), łatwy
+    /// samozapłon oparów (wysoka liczba cetanowa).
+    Diesel = 18,
+}
+
+/// Ciecze: poruszają się automatem cieczy, parują, mogą wrzeć.
+pub fn is_liquid(m: Material) -> bool {
+    matches!(m, Material::Water | Material::Gasoline | Material::Diesel | Material::LiquidNitrogen)
 }
 
 #[derive(Clone, Copy, Debug)]

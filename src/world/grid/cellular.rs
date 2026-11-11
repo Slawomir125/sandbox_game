@@ -290,7 +290,7 @@ impl Grid {
         if self.falling_body_mask[base_i] { return; } // patrz simulation::falling_body
         if self.rotating_body_mask[base_i] { return; } // patrz simulation::rotating_body
         let m = self.material_at(x, y);
-        let is_liquid = matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen);
+        let is_liquid = crate::materials::is_liquid(m);
         if !is_liquid { return; }
 
         let props = properties(m);
@@ -379,7 +379,7 @@ impl Grid {
             let cy = y - d;
             if cy < 0 { break; }
             let m = self.material_i(x, cy);
-            if matches!(m, Material::Water | Material::Gasoline | Material::LiquidNitrogen) {
+            if crate::materials::is_liquid(m) {
                 count += 1;
             } else {
                 break; // przerwa — nie liczymy dalej
@@ -408,5 +408,7 @@ impl Grid {
         self.pressure.swap(i1, i2);
         self.latent_energy_buffer.swap(i1, i2);
         self.composition.swap(i1, i2);
+        self.ignition_progress.swap(i1, i2);
+        self.heat_release.swap(i1, i2);
     }
 }

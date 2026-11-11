@@ -107,23 +107,26 @@ fn fire_crosses_an_air_gap_between_two_wood_blocks() {
     // otagowany pipeline. Przed naprawą (zasięg promieniowania 1
     // komórka + gaszenie po ŚREDNIEJ tlenu z sąsiednich stron) blok B
     // nie ogrzewał się NAWET O UŁAMEK STOPNIA przez 30 000 ticków.
+    // Zapłon przy samej szczelinie: rozprzestrzenianie się płomienia PO
+    // drewnie jest realnie wolne (~1 mm/s, komórka 5 cm na ~minutę), więc
+    // testujemy sam przeskok przez 2 komórki powietrza (płomień + gorące
+    // spaliny + promieniowanie), nie przejście całej deski.
     let mut g = Grid::new(24, 10);
     for x in 0..10 { g.set_material(x, 5, Material::Wood); }
     for x in 12..15 { g.set_material(x, 5, Material::Wood); }
-    g.set_temperature(0, 5, 900.0);
+    g.set_temperature(9, 5, 900.0);
 
     let mut peak_b_temp: f32 = 0.0;
-    for t in 0..20_000u32 {
+    for t in 0..40_000u32 {
         g.begin_tick();
         g.step_heat_and_combustion(1.0 / 60.0);
         g.step_radiation(1.0 / 60.0);
         g.step_pressure(1.0 / 60.0);
-        g.step_phase_transitions();
+        g.step_phase_transitions(1.0 / 60.0);
         g.step_destruction();
         for _ in 0..3 { g.step_gravity_liquid(); }
         g.step_liquid_pressure_equalize();
         g.step_gravity_solid();
-        g.step_gas_ca();
         g.step_pumps();
         g.step_automation(1.0 / 60.0);
         g.end_tick();
@@ -166,12 +169,11 @@ fn mixed_scene_stays_numerically_stable_no_nan_or_infinity() {
         g.step_heat_and_combustion(1.0 / 60.0);
         g.step_radiation(1.0 / 60.0);
         g.step_pressure(1.0 / 60.0);
-        g.step_phase_transitions();
+        g.step_phase_transitions(1.0 / 60.0);
         g.step_destruction();
         for _ in 0..3 { g.step_gravity_liquid(); }
         g.step_liquid_pressure_equalize();
         g.step_gravity_solid();
-        g.step_gas_ca();
         g.step_pumps();
         g.step_automation(1.0 / 60.0);
         g.end_tick();
@@ -347,11 +349,10 @@ fn wood_ignites_and_burns_through_full_gated_pipeline() {
         g.step_heat_and_combustion(1.0 / 60.0);
         g.step_radiation(1.0 / 60.0);
         g.step_pressure(1.0 / 60.0);
-        g.step_phase_transitions();
+        g.step_phase_transitions(1.0 / 60.0);
         g.step_destruction();
         for _ in 0..3 { g.step_gravity_liquid(); }
         g.step_gravity_solid();
-        g.step_gas_ca();
         g.step_pumps();
         g.step_automation(1.0 / 60.0);
         g.end_tick();
@@ -753,124 +754,169 @@ fn shockwave_never_injects_velocity_into_solid_cells() {
     assert_eq!(g.velocity_at(4, 4), (0.0, 0.0), "epicentrum w ścianie nie powinno nadać jej prędkości");
 }
 
+/// Całkowita masa substancji w świecie [kg]: ciecz (komórki cieczy) +
+/// para + mgła w gazie.
+fn total_water_mass(g: &Grid) -> f64 {
+    let v = combustion::CELL_VOLUME_M3 as f64;
+    let mut m = 0.0;
+    for i in 0..g.material.len() {
+        if g.material[i] == Material::Water {
+            m += g.fuel_fraction[i] as f64 * 1000.0 * v;
+        }
+        m += (g.gas[i][Species::H2O as usize] + g.gas[i][Species::WaterMist as usize]) as f64 * v;
+    }
+    m
+}
+
 #[test]
 fn water_temperature_plateaus_at_boiling_point_instead_of_rising_further() {
     let mut g = Grid::new(3, 3);
     g.set_material(1, 1, Material::Water);
-    g.set_temperature(1, 1, 400.0); // wyraźnie powyżej 373.15K
+    g.set_temperature(1, 1, 400.0); // wyraźnie powyżej 373 K
 
-    g.step_phase_transitions();
+    g.step_phase_transitions(1.0 / 60.0);
 
-    assert!(
-        (g.temperature_at(1, 1) - 373.15).abs() < 1e-3,
-        "temperatura powinna zostać przycięta dokładnie do punktu wrzenia, wyszło {}",
-        g.temperature_at(1, 1)
-    );
+    // Nadwyżka ciepła jawnego poszła w parę: temperatura stoi na punkcie
+    // wrzenia (parowanie do chłodnego powietrza może ją jeszcze minimalnie
+    // obniżyć, ale nigdy podnieść).
+    let t = g.temperature_at(1, 1);
+    assert!(t <= 373.2 && t > 370.0, "temperatura powinna stanąć na punkcie wrzenia, wyszło {t}");
     assert_eq!(g.material_at(1, 1), Material::Water, "pojedyncze przegrzanie nie powinno od razu odparować całej komórki");
+    assert!(g.species_at(1, 0, Species::H2O) > 0.0, "wrzenie powinno oddać parę do gazu nad cieczą");
 }
 
 #[test]
-fn enough_accumulated_heat_eventually_boils_water_into_steam() {
-    let mut g = Grid::new(3, 3);
-    g.set_material(1, 1, Material::Water);
+fn continuous_heating_boils_a_water_cell_away_conserving_water_mass() {
+    // Zamknięte, ale obszerne naczynie: para ma dokąd odpłynąć, a masa nie
+    // ucieka przez krawędź świata. Grzanie realną mocą (20 kW na komórkę
+    // 5 cm — i tak bardzo dużo): przy ustawianiu sztywno 400 K co tick
+    // (~800 kW) para nie nadąża odpływać, ciśnienie lokalnie rośnie i punkt
+    // wrzenia razem z nim (wrzenie wybuchowe) — to też fizyka, ale nie to,
+    // co tu sprawdzamy.
+    let mut g = closed_box(40, 40);
+    g.set_material(20, 30, Material::Water);
+    let before = total_water_mass(&g);
+    let dt = 1.0 / 60.0;
+    let heater_w = 20_000.0f32;
 
-    let mut became_steam_at = None;
-    for i in 1..=30 {
-        g.set_temperature(1, 1, 400.0); // symuluje ciągłe podgrzewanie z zewnątrz
-        g.step_phase_transitions();
-        if g.material_at(1, 1) == Material::Steam {
-            became_steam_at = Some(i);
+    let mut gone_at = None;
+    let mut boiled_once = false;
+    let mut dev_sum = 0.0f64;
+    let mut dev_n = 0u32;
+    let mut t_max = 0.0f32;
+    let mut p_max = 0.0f64;
+    for i in 1..=4000 {
+        if g.material_at(20, 30) != Material::Water {
+            gone_at = Some(i);
             break;
         }
-        // Dopóki wciąż jest wodą, temperatura MUSI zostać na plateau —
-        // to sedno mechanizmu ciepła utajonego.
-        assert!(
-            (g.temperature_at(1, 1) - 373.15).abs() < 1e-3,
-            "temperatura uciekła z plateau przed dokończeniem wrzenia (krok {i})"
-        );
+        let c = g.cell_heat_capacity(g.idx(20, 30)) as f32;
+        let t = g.temperature_at(20, 30);
+        g.set_temperature(20, 30, t + heater_w * dt / c);
+        g.step_heat_and_combustion(dt);
+        // Ciśnienie, przy którym model liczy wrzenie (średnia gazowych
+        // sąsiadów przed krokiem fazowym).
+        let nbs: Vec<f64> = [(19, 30), (21, 30), (20, 29), (20, 31)]
+            .iter()
+            .filter(|&&(x, y)| g.gas_open(g.idx(x, y)))
+            .map(|&(x, y)| g.absolute_pressure_at(x, y) as f64)
+            .collect();
+        g.step_phase_transitions(dt);
+        let t_after_phase = g.temperature_at(20, 30);
+        g.step_pressure(dt);
+        if g.material_at(20, 30) != Material::Water || nbs.is_empty() {
+            continue;
+        }
+        let t_now = t_after_phase;
+        t_max = t_max.max(t_now);
+        let p = nbs.iter().sum::<f64>() / nbs.len() as f64;
+        p_max = p_max.max(p);
+        let t_b = species::boiling_temperature(species::Volatile::Water, p);
+        if t_now as f64 > t_b - 1.0 {
+            boiled_once = true;
+            dev_sum += (t_now as f64 - t_b).abs();
+            dev_n += 1;
+        }
     }
-
-    assert!(became_steam_at.is_some(), "woda powinna w końcu odparować przy ciągłym dogrzewaniu");
-    assert!(g.temperature_at(1, 1) > 373.15, "para po dokończeniu wrzenia powinna mieć nadmiarową energię jako temperaturę powyżej punktu wrzenia");
+    // Lokalne ciśnienie przy wrzeniu w zimnym, zamkniętym naczyniu waha się
+    // (para dopływa, skrapla się w mgłę) — sprawdzamy plateau średnio i to,
+    // że temperatura nigdy nie ucieka ponad punkt wrzenia.
+    let mean_dev = dev_sum / dev_n.max(1) as f64;
+    assert!(mean_dev < 3.0, "średnie odchylenie od punktu wrzenia {mean_dev:.2} K");
+    // Naczynie zamknięte: para podnosi ciśnienie (szybkowar), więc górna
+    // granica to punkt wrzenia przy najwyższym zaobserwowanym ciśnieniu.
+    let t_b_max = species::boiling_temperature(species::Volatile::Water, p_max) as f32;
+    assert!(t_max < t_b_max + 1.0, "temperatura uciekła z plateau: max {t_max}, T_wrz(p_max) = {t_b_max}");
+    assert!(boiled_once, "woda powinna dojść do wrzenia");
+    assert!(gone_at.is_some(), "woda powinna w końcu całkowicie odparować");
+    let after = total_water_mass(&g);
+    assert!((after - before).abs() < 1e-3 * before, "masa wody (ciecz+para+mgła) przed {before}, po {after}");
 }
 
 #[test]
 fn steam_rises_even_at_ambient_temperature_due_to_lower_molar_mass() {
-    // Izoluje wkład składu (masa molowa pary < masa molowa powietrza) od
-    // wkładu temperatury: para dokładnie w temperaturze otoczenia wciąż
-    // powinna być lżejsza od powietrza i przyspieszać w górę.
+    // Czysta para wodna w temperaturze otoczenia jest lżejsza od powietrza
+    // (18 vs 29 g/mol) — sam skład daje wypór.
     let mut g = Grid::new(5, 5);
-    g.set_material(2, 2, Material::Steam);
-    g.set_temperature(2, 2, AMBIENT_TEMPERATURE);
+    let i = g.idx(2, 2);
+    let p = g.absolute_pressure_at(2, 2) as f64;
+    g.gas[i] = species::pure_state(Species::H2O, p, AMBIENT_TEMPERATURE as f64);
 
     g.step_pressure(1.0 / 60.0);
 
     let (_, vy) = g.velocity_at(2, 2);
-    assert!(vy < 0.0, "para powinna się unosić nawet w temperaturze otoczenia (mniejsza masa molowa niż powietrze), wyszło {vy}");
+    assert!(vy < 0.0, "para powinna się unosić nawet w temperaturze otoczenia, wyszło {vy}");
 }
 
 #[test]
-fn steam_condenses_back_to_water_when_cooled_below_boiling_point() {
+fn cooled_steam_condenses_into_mist_down_to_saturation() {
     let mut g = Grid::new(3, 3);
-    g.set_material(1, 1, Material::Steam);
-    // Symuluje stan "świeżo odparowanej" komórki: bufor pełny, temperatura na progu.
-    g.set_temperature(1, 1, 373.15);
+    let i = g.idx(1, 1);
+    g.gas[i] = species::pure_state(Species::H2O, 101_325.0, 373.15);
+    let vapor0 = g.gas[i][Species::H2O as usize];
 
-    // Para niesie ciepło utajone (~2.26 MJ/kg), które musi oddać przy
-    // skraplaniu: przy chłodzeniu o ~23 K na krok (cv pary ~2 kJ/(kg·K))
-    // to ok. 47 kroków.
-    let mut became_water_at = None;
-    for i in 1..=100 {
-        g.set_temperature(1, 1, 350.0); // ciągłe chłodzenie poniżej punktu wrzenia
-        g.step_phase_transitions();
-        if g.material_at(1, 1) == Material::Water {
-            became_water_at = Some(i);
-            break;
-        }
+    for _ in 0..30 {
+        g.set_temperature(1, 1, 350.0); // ciągłe chłodzenie poniżej punktu rosy
+        g.step_vapor_mist(1.0 / 60.0);
     }
-
-    assert!(became_water_at.is_some(), "para powinna w końcu skroplić się przy ciągłym chłodzeniu");
-    assert!(g.temperature_at(1, 1) < 373.15, "woda po skropleniu powinna być chłodniejsza niż punkt wrzenia");
+    let vapor = g.gas[i][Species::H2O as usize] as f64;
+    let mist = g.gas[i][Species::WaterMist as usize] as f64;
+    let rho_sat = species::saturation_pressure(species::Volatile::Water, 350.0) * 0.018015 / (species::R_UNIVERSAL * 350.0);
+    assert!((vapor - rho_sat).abs() < 0.05 * rho_sat, "para powinna zejść do nasycenia: {vapor} vs {rho_sat}");
+    assert!((vapor + mist - vapor0 as f64).abs() < 1e-4, "masa H₂O zachowana (para+mgła)");
+    assert!(mist > 0.0, "nadmiar pary powinien skroplić się w mgłę");
 }
 
 #[test]
-fn water_can_flow_into_a_steam_filled_cell() {
+fn water_can_flow_into_a_vapor_filled_cell() {
     let mut g = Grid::new(1, 3);
     g.set_material(0, 0, Material::Water);
-    g.set_material(0, 1, Material::Steam);
+    let i = g.idx(0, 1);
+    g.gas[i] = species::pure_state(Species::H2O, 101_325.0, 373.15);
     g.set_material(0, 2, Material::Wall);
 
     g.step_gravity();
 
-    assert_eq!(g.material_at(0, 1), Material::Water, "woda powinna swobodnie wejść w miejsce pary, tak jak w powietrze");
+    assert_eq!(g.material_at(0, 1), Material::Water, "woda powinna swobodnie wejść w komórkę z parą, tak jak w powietrze");
 }
 
 #[test]
-fn boiling_mash_produces_ethanol_enriched_vapor_via_grid_pipeline() {
+fn boiling_mash_produces_ethanol_enriched_vapor() {
     let mut g = Grid::new(5, 5);
     g.paint_liquid_mixture(2, 2, 0, composition::binary_mix(SubstanceId::Water, 0.7, SubstanceId::Ethanol));
-    g.set_temperature(2, 2, 400.0); // ciągłe dogrzewanie ponad punkt wrzenia mieszaniny
-
-    let mut boiled = false;
-    for _ in 0..30 {
-        g.set_temperature(2, 2, 400.0);
-        g.step_phase_transitions();
-        if g.material_at(2, 2) == Material::Steam {
-            boiled = true;
-            break;
-        }
+    for _ in 0..5 {
+        g.set_temperature(2, 2, 400.0); // ciągłe dogrzewanie ponad punkt wrzenia mieszaniny
+        g.step_phase_transitions(1.0 / 60.0);
     }
-    assert!(boiled, "zacier powinien w końcu zawrzeć przy ciągłym dogrzewaniu");
-
-    let vapor = g.composition_at(2, 2);
-    let ethanol_in_vapor = vapor
-        .iter()
-        .find_map(|e| e.filter(|(s, _)| *s == SubstanceId::Ethanol))
-        .map(|(_, f)| f)
-        .unwrap_or(0.0);
+    let (mut water, mut ethanol) = (0.0f64, 0.0f64);
+    for gs in &g.gas {
+        water += (gs[Species::H2O as usize] + gs[Species::WaterMist as usize]) as f64;
+        ethanol += (gs[Species::Ethanol as usize] + gs[Species::EthanolMist as usize]) as f64;
+    }
+    let frac = ethanol / (water + ethanol);
     assert!(
-        ethanol_in_vapor > 0.3,
-        "para z zacieru 70/30 powinna być wzbogacona w etanol powyżej jego udziału w cieczy, wyszło {ethanol_in_vapor}"
+        frac > 0.3,
+        "para z zacieru 70/30 powinna być wzbogacona w etanol powyżej jego udziału w cieczy, wyszło {frac}"
     );
 }
 
@@ -879,16 +925,17 @@ fn vacuum_lets_water_boil_well_below_373k() {
     let mut g = Grid::new(3, 3);
     g.set_material(1, 1, Material::Water);
     g.set_ambient_pressure(30_000.0); // silna próżnia (~0.3 atm)
-    g.set_temperature(1, 1, 350.0); // dużo poniżej 373.15K, ale sprawdzamy przy tym ciśnieniu
-
-    g.step_phase_transitions();
-
-    // Przy takim ciśnieniu prawdziwa temperatura wrzenia wody jest wyraźnie
-    // poniżej 373.15K — więc 350K powinno już wystarczyć, żeby zacząć wrzeć
-    // (albo zostać przycięte do niższego punktu wrzenia, nie zostać nietknięte).
+    // Gaz w świecie musi się najpierw rozprężyć do nowego ciśnienia otoczenia.
+    for _ in 0..60 {
+        g.step_pressure(1.0 / 60.0);
+    }
+    g.set_temperature(1, 1, 350.0);
+    g.step_phase_transitions(1.0 / 60.0);
+    // Przy 30 kPa woda wrze w ~342 K — 350 K to już nadwyżka nad punktem wrzenia.
     assert!(
-        g.temperature_at(1, 1) < 373.0,
-        "pod próżnią woda powinna wrzeć/plateau'ować poniżej normalnego punktu wrzenia"
+        g.temperature_at(1, 1) < 345.0,
+        "pod próżnią woda powinna wrzeć poniżej normalnego punktu wrzenia, T = {}",
+        g.temperature_at(1, 1)
     );
 }
 
@@ -1599,7 +1646,7 @@ fn profile_pipeline_steps_on_gameplay_scene() {
         g.step_heat_and_combustion(dt); lap(&mut acc, 1);
         g.step_radiation(dt); lap(&mut acc, 2);
         g.step_pressure(dt); lap(&mut acc, 3);
-        g.step_phase_transitions(); lap(&mut acc, 4);
+        g.step_phase_transitions(1.0 / 60.0); lap(&mut acc, 4);
         g.step_destruction(); lap(&mut acc, 5);
         g.step_falling_bodies(dt); lap(&mut acc, 6);
         g.step_joints(dt); lap(&mut acc, 7);
@@ -1607,7 +1654,7 @@ fn profile_pipeline_steps_on_gameplay_scene() {
         for _ in 0..3 { g.step_gravity_liquid(); } lap(&mut acc, 9);
         g.step_liquid_pressure_equalize(); lap(&mut acc, 10);
         g.step_gravity_solid(); lap(&mut acc, 11);
-        g.step_gas_ca(); g.step_pumps(); g.step_automation(dt); g.end_tick(); lap(&mut acc, 12);
+        g.step_pumps(); g.step_automation(dt); g.end_tick(); lap(&mut acc, 12);
     }
     let total: Duration = acc.iter().sum();
     let (active, all) = g.active_chunk_stats();
@@ -1709,4 +1756,108 @@ fn pressure_equalizes_between_two_halves_of_a_sealed_vessel() {
         (mean - expected_p).abs() < 0.03 * expected_p,
         "średnie ciśnienie {mean:.0} Pa, oczekiwane z bilansu energii {expected_p:.0} Pa"
     );
+}
+
+// ── M2: spalanie oparów, samozapłon, parowanie ───────────────────────
+
+/// Mieszanka stechiometryczna opary paliwa + powietrze przy (p, T).
+fn stoich_mixture(fuel: Species, o2_per_kg: f64, p: f64, t: f64) -> GasState {
+    // Udział masowy paliwa w mieszance stechiometrycznej: 1 kg paliwa na
+    // (o2_per_kg / 0.233) kg powietrza.
+    let air_per_fuel = o2_per_kg / species::AIR_MASS_FRACTION_O2;
+    let yf = 1.0 / (1.0 + air_per_fuel);
+    let ya = 1.0 - yf;
+    let m_mean = 1.0
+        / (yf / species::props(fuel).molar_mass
+            + ya * species::AIR_MASS_FRACTION_N2 / species::props(Species::N2).molar_mass
+            + ya * species::AIR_MASS_FRACTION_O2 / species::props(Species::O2).molar_mass);
+    let rho = p * m_mean / (species::R_UNIVERSAL * t);
+    let mut g = species::NO_GAS;
+    g[fuel as usize] = (rho * yf) as f32;
+    g[Species::N2 as usize] = (rho * ya * species::AIR_MASS_FRACTION_N2) as f32;
+    g[Species::O2 as usize] = (rho * ya * species::AIR_MASS_FRACTION_O2) as f32;
+    g
+}
+
+#[test]
+fn stoichiometric_gasoline_burns_at_constant_volume_to_realistic_temperature() {
+    let mut g = stoich_mixture(Species::Gasoline, 3.501, 101_325.0, 300.0);
+    let mass0 = species::total_density(&g);
+    let fuel0 = g[Species::Gasoline as usize];
+    // Iskra = gorące jądro: podgrzewamy komórkę do 1000 K i odejmujemy tę
+    // energię z bilansu, żeby dostać temperaturę spalania ze startu 300 K.
+    let e_spark = species::internal_energy(&g, 1000.0) - species::internal_energy(&g, 300.0);
+    let mut t = 1000.0f32;
+    let mut ign = 0.0f32;
+    for _ in 0..10 {
+        thermal::react_gas_cell(&mut g, &mut t, &mut ign, 1.0 / 60.0);
+    }
+    let e_end = species::internal_energy(&g, t as f64);
+    let t_ad = species::temperature_from_energy(&g, e_end - e_spark);
+    // Adiabatycznie przy stałej objętości ze startu 300 K, bez dysocjacji:
+    // ~3000–3100 K (realnie, z dysocjacją, ~2800 K).
+    assert!(t_ad > 2600.0 && t_ad < 3400.0, "adiabatyczna temperatura spalania {t_ad} K");
+    assert!(g[Species::Gasoline as usize] < 0.01 * fuel0, "paliwo powinno się wypalić");
+    let mass1 = species::total_density(&g);
+    assert!((mass1 - mass0).abs() < 1e-5 * mass0, "masa zachowana: {mass0} → {mass1}");
+    let p_end = species::pressure(&g, t_ad);
+    assert!(p_end > 8.0 * 101_325.0, "ciśnienie po spaleniu przy stałej objętości: {p_end} Pa");
+}
+
+#[test]
+fn diesel_autoignites_from_compression_alone_and_sooner_than_gasoline() {
+    // Warunki końca sprężania silnika wysokoprężnego: 40 bar, 850 K.
+    let ticks_to_ignite = |fuel: Species, o2: f64| -> Option<u32> {
+        let mut g = stoich_mixture(fuel, o2, 40.0e5, 850.0);
+        let mut t = 850.0f32;
+        let mut ign = 0.0f32;
+        for k in 1..=120 {
+            thermal::react_gas_cell(&mut g, &mut t, &mut ign, 1.0 / 600.0);
+            if t > 1500.0 {
+                return Some(k);
+            }
+        }
+        None
+    };
+    let d = ticks_to_ignite(Species::Diesel, 3.475).expect("olej napędowy powinien się sam zapalić");
+    let g = ticks_to_ignite(Species::Gasoline, 3.501);
+    if let Some(g) = g {
+        assert!(g > d, "benzyna ({g}) powinna zapalić się później niż diesel ({d})");
+    }
+    // Zimna mieszanka (500 K, 5 bar) nie zapala się sama przez 2 s.
+    let mut cold = stoich_mixture(Species::Gasoline, 3.501, 5.0e5, 480.0);
+    let (mut t, mut ign) = (480.0f32, 0.0f32);
+    for _ in 0..120 {
+        thermal::react_gas_cell(&mut cold, &mut t, &mut ign, 1.0 / 60.0);
+    }
+    assert!(t < 500.0, "zimna mieszanka nie powinna się zapalić, T = {t}");
+}
+
+#[test]
+fn air_above_water_approaches_saturation_vapor_pressure() {
+    let mut g = closed_box(5, 5);
+    g.set_material(2, 2, Material::Water);
+    for _ in 0..200 {
+        g.step_phase_transitions(1.0 / 60.0);
+    }
+    let rho = g.species_at(2, 1, Species::H2O) as f64;
+    let t = g.temperature_at(2, 1) as f64;
+    let rho_sat = species::saturation_pressure(species::Volatile::Water, g.temperature_at(2, 2) as f64)
+        * 0.018015 / (species::R_UNIVERSAL * t);
+    assert!((rho - rho_sat).abs() < 0.1 * rho_sat, "para nad wodą {rho} vs nasycenie {rho_sat}");
+}
+
+#[test]
+fn gasoline_evaporates_far_faster_than_diesel() {
+    let vapor_after = |m: Material, s: Species| -> f32 {
+        let mut g = closed_box(5, 5);
+        g.set_material(2, 2, m);
+        for _ in 0..60 {
+            g.step_phase_transitions(1.0 / 60.0);
+        }
+        g.species_at(2, 1, s)
+    };
+    let gas = vapor_after(Material::Gasoline, Species::Gasoline);
+    let die = vapor_after(Material::Diesel, Species::Diesel);
+    assert!(gas > 100.0 * die, "opary benzyny {gas} vs oleju {die}");
 }

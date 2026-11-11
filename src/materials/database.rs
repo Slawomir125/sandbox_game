@@ -2,11 +2,9 @@
 //! poprawny, nie dane laboratoryjne). Piasek/ściana/drewno to "typowe" wartości
 //! dla klasy materiału (suchy piasek kwarcowy / granit / sosna).
 //!
-//! Punkty wrzenia/topnienia i ciepła utajone NIE są tu trzymane per-materiał —
-//! od kroku 7 żyją w materials::composition::SubstanceProps, per-substancja
-//! (Water/Ethanol...), co jest ściślej powiązane z faktycznym mechanizmem
-//! przejść fazowych (Raoult/Clausius-Clapeyron). Trzymanie ich TU BYŁOBY
-//! zdublowanym, martwym kodem — i było, do rewizji po kroku 8.
+//! Punkty wrzenia, ciśnienia pary i ciepła parowania cieczy NIE są tu
+//! trzymane — żyją w `simulation::species` (dane substancji lotnych), bo są
+//! częścią modelu przemian fazowych gaz/ciecz/mgła.
 
 use super::substance::{Material, MaterialProps};
 
@@ -14,7 +12,7 @@ pub const AMBIENT_TEMPERATURE: f32 = 293.15; // 20°C
 
 /// Liczba wariantów `Material` (dyskryminanty 0..MATERIAL_COUNT, `#[repr(u8)]`).
 /// Dodając nowy materiał: dopisz go do `ALL` niżej i zaktualizuj ostatni wariant tutaj.
-const MATERIAL_COUNT: usize = Material::Coal as usize + 1;
+const MATERIAL_COUNT: usize = Material::Diesel as usize + 1;
 
 /// Tablica właściwości liczona w czasie kompilacji — `properties()` jest
 /// wołane per komórka w każdej pętli fizyki, więc zwykły odczyt z tablicy
@@ -22,10 +20,10 @@ const MATERIAL_COUNT: usize = Material::Coal as usize + 1;
 static PROPERTIES_TABLE: [MaterialProps; MATERIAL_COUNT] = {
     const ALL: [Material; MATERIAL_COUNT] = [
         Material::Empty, Material::Sand, Material::Water, Material::Wall,
-        Material::Wood, Material::Ash, Material::Rubble, Material::Steam,
-        Material::Iron, Material::Copper, Material::Aluminium, Material::SteelPipe,
-        Material::PlasticPipe, Material::Ice, Material::LiquidNitrogen, Material::Pump,
-        Material::Fire, Material::Gunpowder, Material::Gasoline, Material::Coal,
+        Material::Wood, Material::Ash, Material::Rubble, Material::Iron,
+        Material::Copper, Material::Aluminium, Material::SteelPipe, Material::PlasticPipe,
+        Material::Ice, Material::LiquidNitrogen, Material::Pump, Material::Gunpowder,
+        Material::Gasoline, Material::Coal, Material::Diesel,
     ];
     let mut table = [build_properties(Material::Empty); MATERIAL_COUNT];
     let mut i = 0;
@@ -138,19 +136,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             destruction_threshold_pa: f32::INFINITY, // już zniszczone — nie ma co dalej łamać
             base_color: [110, 105, 100, 255],
         },
-        Material::Steam => MaterialProps {
-            thermal_conductivity: 0.025, // rząd wielkości jak dla powietrza
-            specific_heat: 2080.0,       // realna wartość dla pary wodnej
-            density: 0.59, // ρ=PM/(RT) przy 373.15K, 1atm — mniej gęsta niż powietrze (dlatego też się unosi)
-            movable: false, // gaz — porusza się polem velocity (is_gas), nie automatem grawitacji
-            is_gas: true,
-            flammable: false,
-            ignition_temperature: f32::INFINITY,
-            fuel_energy_density: 0.0,
-            oxygen_required_per_kg_fuel: 0.0,
-            destruction_threshold_pa: f32::INFINITY,
-            base_color: [225, 228, 232, 130], // blady, półprzezroczysty — wygląd mgły/pary
-        },
         Material::Iron => MaterialProps {
             thermal_conductivity: 80.0, // realna wartość dla żelaza/stali węglowej
             specific_heat: 450.0,
@@ -259,19 +244,6 @@ const fn build_properties(m: Material) -> MaterialProps {
             destruction_threshold_pa: f32::INFINITY,
             base_color: [60, 180, 100, 255],
         },
-        Material::Fire => MaterialProps {
-            thermal_conductivity: 0.05,
-            specific_heat: 1200.0,
-            density: 0.4, // lżejsze od powietrza → silny wypór, unosi się szybko
-            movable: false,
-            is_gas: true,
-            flammable: false,
-            ignition_temperature: f32::INFINITY,
-            fuel_energy_density: 0.0,
-            oxygen_required_per_kg_fuel: 0.0,
-            destruction_threshold_pa: f32::INFINITY,
-            base_color: [255, 120, 20, 255], // jasnopomarańczowy — override w cell_color
-        },
         Material::Gunpowder => MaterialProps {
             thermal_conductivity: 0.2,
             specific_heat: 1000.0,
@@ -311,6 +283,19 @@ const fn build_properties(m: Material) -> MaterialProps {
             destruction_threshold_pa: 40_000.0,
             base_color: [30, 28, 25, 255], // niemal czarny
         },
+        Material::Diesel => MaterialProps {
+            thermal_conductivity: 0.13,
+            specific_heat: 2050.0,
+            density: 832.0,
+            movable: true,
+            is_gas: false,
+            flammable: true,
+            ignition_temperature: 483.0, // samozapłon ok. 210°C
+            fuel_energy_density: 43_000_000.0,
+            oxygen_required_per_kg_fuel: 3.47, // C12H26 + 18.5 O2
+            destruction_threshold_pa: f32::INFINITY,
+            base_color: [200, 160, 60, 200], // bursztynowa
+        },
     }
 }
 
@@ -341,21 +326,6 @@ pub fn tint_with_heat(base: [u8; 4], temperature: f32) -> [u8; 4] {
         (255.0, lerp(140.0, 255.0, k), lerp(20.0, 230.0, k))
     };
     [r as u8, g as u8, b as u8, base[3]]
-}
-
-/// Podbarwia kolor komórki powietrza dymem — czysto wizualne, skala znormalizowana
-/// do gęstości O2 w otoczeniu (żeby nie wprowadzać kolejnej dowolnej stałej).
-pub fn tint_with_smoke(color: [u8; 4], smoke_density: f32, visual_scale: f32) -> [u8; 4] {
-    if smoke_density <= 0.0 {
-        return color;
-    }
-    let s = (smoke_density / visual_scale).clamp(0.0, 1.0);
-    [
-        lerp(color[0] as f32, 40.0, s) as u8,
-        lerp(color[1] as f32, 40.0, s) as u8,
-        lerp(color[2] as f32, 45.0, s) as u8,
-        color[3],
-    ]
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
