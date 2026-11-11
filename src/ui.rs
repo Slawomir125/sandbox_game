@@ -145,6 +145,13 @@ pub(crate) fn to_rgba_f32(c: [u8; 4]) -> [f32; 4] {
     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0]
 }
 
+/// Trafienie w wiersz listy.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum RowHit {
+    Select,
+    Delete,
+}
+
 /// Zdarzenie wejściowe przekazywane do przebiegu układu panelu.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum UiInput {
@@ -451,10 +458,12 @@ impl<'a> ImUi<'a> {
         hit
     }
 
-    /// Wiersz listy z tekstem, kolorową kropką stanu i przyciskiem "X".
-    /// Zwraca true, gdy kliknięto "X".
-    pub(crate) fn list_row(&mut self, text: &str, dot: Option<[f32; 4]>, color: [f32; 4]) -> bool {
+    /// Wiersz listy: kropka stanu, tekst (klik = wybór), przycisk "X".
+    pub(crate) fn list_row(&mut self, text: &str, dot: Option<[f32; 4]>, color: [f32; 4], selected: bool) -> Option<RowHit> {
         let (x, y) = (self.left(), self.y);
+        if selected {
+            push_rect(self.v, x - 2.0, y - 1.0, self.inner_w() + 4.0, 13.0, [0.22, 0.30, 0.45, 1.0], self.ww, self.wh);
+        }
         let mut tx = x;
         if let Some(c) = dot {
             push_rect(self.v, x, y + 3.0, 6.0, 6.0, c, self.ww, self.wh);
@@ -468,6 +477,12 @@ impl<'a> ImUi<'a> {
         push_rect(self.v, bx, y, xw, 11.0, [0.45, 0.16, 0.16, 1.0], self.ww, self.wh);
         draw_text(self.v, "X", bx + 3.5, y + 2.5, 1.2, [1.0, 0.9, 0.9, 1.0], self.ww, self.wh);
         self.y += 13.0;
-        self.pressed_in(bx, y, xw, 11.0)
+        if self.pressed_in(bx, y, xw, 11.0) {
+            Some(RowHit::Delete)
+        } else if self.pressed_in(x, y, bx - x - 2.0, 12.0) {
+            Some(RowHit::Select)
+        } else {
+            None
+        }
     }
 }

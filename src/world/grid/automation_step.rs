@@ -17,6 +17,16 @@ impl Grid {
         &self.automation_rules
     }
 
+    /// Edycja istniejącej reguły (UI — strojenie progów i okien na żywo).
+    pub fn automation_rule_mut(&mut self, idx: usize) -> Option<&mut AutomationRule> {
+        self.automation_rules.get_mut(idx)
+    }
+
+    /// Bieżąca wartość czujnika (podgląd w UI).
+    pub fn sensor_value(&self, sensor: &Sensor) -> f32 {
+        self.read_sensor(sensor)
+    }
+
     /// Czy reguła była aktywna w ostatnim kroku (podgląd w UI).
     pub fn automation_rule_active(&self, idx: usize) -> bool {
         self.automation_prev.get(idx).copied().unwrap_or(false)

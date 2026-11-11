@@ -202,6 +202,19 @@ impl Grid {
         &self.joints
     }
 
+    /// Zmiana tarcia więzu (przegub: moment [N·m], prowadnica: siła [N]).
+    pub fn set_joint_friction(&mut self, joint: usize, friction: f32) {
+        if let Some(j) = self.joints.get_mut(joint) {
+            match &mut j.kind {
+                JointKind::Revolute { friction_torque, .. } => *friction_torque = friction.max(0.0),
+                JointKind::Prismatic { friction_force, .. } => *friction_force = friction.max(0.0),
+                _ => {}
+            }
+            let (a, b) = (j.body_a, j.body_b);
+            self.wake_bodies(a, b);
+        }
+    }
+
     /// Punkty zaczepienia więzu w świecie [komórki]: (kotwica A, kotwica B).
     pub fn joint_world_points(&self, joint: usize) -> Option<((f32, f32), (f32, f32))> {
         let j = self.joints.get(joint)?;

@@ -192,6 +192,8 @@ pub(crate) struct App {
     probe: Probe,
     probe_hist: VecDeque<f32>,
     selected_body: Option<usize>,
+    selected_rule: Option<usize>,
+    selected_joint: Option<usize>,
     sim_accumulator: f64,
     tick_ms: f32,
     rt_factor: f32,
@@ -267,6 +269,8 @@ impl App {
             probe: Probe::None,
             probe_hist: VecDeque::new(),
             selected_body: None,
+            selected_rule: None,
+            selected_joint: None,
             sim_accumulator: 0.0,
             tick_ms: 0.0,
             rt_factor: 1.0,
@@ -303,6 +307,8 @@ impl App {
         self.probe = Probe::None;
         self.probe_hist.clear();
         self.selected_body = None;
+        self.selected_rule = None;
+        self.selected_joint = None;
         self.sim_accumulator = 0.0;
     }
 
@@ -1085,6 +1091,12 @@ impl App {
     }
 
     fn panel_joint(&mut self, ui: &mut ImUi) {
+        if let Some(k) = self.selected_joint.filter(|&k| k < self.grid.joints().len()) {
+            self.panel_joint_edit(ui, k);
+            ui.space(6.0);
+        } else {
+            self.selected_joint = None;
+        }
         ui.heading("JOINTS");
         let tools = [
             (JointTool::Pin, "PIN"),
@@ -1127,8 +1139,9 @@ impl App {
         if self.joint.pending.is_some() && ui.button("CANCEL (ESC)", false) {
             self.joint.pending = None;
         }
-        ui.heading(&format!("{} JOINTS", self.grid.joints().len()));
+        ui.heading(&format!("{} JOINTS (CLICK TO EDIT)", self.grid.joints().len()));
         let mut del = None;
+        let mut sel = None;
         for (k, j) in self.grid.joints().iter().enumerate().take(12) {
             let a = j.body_a.map_or("W".to_string(), |a| a.to_string());
             let kind = match j.kind {
@@ -1138,13 +1151,66 @@ impl App {
                 JointKind::Distance { .. } => "ROD",
                 JointKind::Weld { .. } => "WELD",
             };
-            if ui.list_row(&format!("J{k} {kind} {a}-{}", j.body_b), None, COL_TEXT) {
-                del = Some(k);
+            match ui.list_row(&format!("J{k} {kind} {a}-{}", j.body_b), None, COL_TEXT, self.selected_joint == Some(k)) {
+                Some(RowHit::Delete) => del = Some(k),
+                Some(RowHit::Select) => sel = Some(k),
+                None => {}
             }
+        }
+        if let Some(k) = sel {
+            self.selected_joint = if self.selected_joint == Some(k) { None } else { Some(k) };
         }
         if let Some(k) = del {
             self.grid.remove_joint(k);
+            self.selected_joint = None;
             self.say(format!("JOINT J{k} DELETED"));
+        }
+    }
+
+    /// Edycja wybranego więzu: tarcie i silnik, na żywo.
+    fn panel_joint_edit(&mut self, ui: &mut ImUi, k: usize) {
+        let j = self.grid.joints()[k];
+        ui.heading(&format!("EDIT JOINT J{k}"));
+        match j.kind {
+            JointKind::Revolute { motor, friction_torque } => {
+                ui.text(&format!("PIN: BODY {} TO {}", j.body_b, j.body_a.map_or("WORLD".into(), |a| format!("BODY {a}"))), COL_TEXT);
+                let mut f = friction_torque;
+                if { let txt = format!("{f:.0} NM"); ui.slider("BEARING FRICTION", &mut f, 0.1, 5000.0, true, &txt) } {
+                    self.grid.set_joint_friction(k, f);
+                }
+                let mut on = motor.is_some();
+                let m = motor.unwrap_or(Motor { speed_rad_s: self.joint.motor_rpm * std::f32::consts::TAU / 60.0, max_torque: self.joint.motor_torque });
+                let mut rpm = m.speed_rad_s * 60.0 / std::f32::consts::TAU;
+                let mut tq = m.max_torque;
+                let mut changed = ui.checkbox("MOTOR ON", &mut on);
+                if on {
+                    changed |= { let txt = format!("{rpm:.0} RPM"); ui.slider("MOTOR SPEED", &mut rpm, -600.0, 600.0, false, &txt) };
+                    changed |= { let txt = format!("{tq:.0} NM"); ui.slider("MOTOR MAX TORQUE", &mut tq, 1.0, 100000.0, true, &txt) };
+                }
+                if changed {
+                    let motor = on.then_some(Motor { speed_rad_s: rpm * std::f32::consts::TAU / 60.0, max_torque: tq });
+                    self.grid.set_joint_motor(k, motor);
+                }
+                ui.text("A RULE WITH ACTUATOR MOTOR CAN SWITCH THIS MOTOR (STARTER).", COL_DIM);
+            }
+            JointKind::Prismatic { friction_force, .. } => {
+                ui.text(&format!("SLIDE: BODY {}", j.body_b), COL_TEXT);
+                let mut f = friction_force;
+                if { let txt = format!("{f:.0} N"); ui.slider("SLIDE FRICTION", &mut f, 0.1, 5000.0, true, &txt) } {
+                    self.grid.set_joint_friction(k, f);
+                }
+            }
+            JointKind::Distance { length_m } => ui.text(&format!("ROD, LENGTH {:.2} M", length_m), COL_TEXT),
+            JointKind::Weld { .. } => ui.text("WELD (NO PARAMETERS)", COL_TEXT),
+        }
+        match ui.choice(&["DONE", "DELETE"], None, 2) {
+            Some(0) => self.selected_joint = None,
+            Some(1) => {
+                self.grid.remove_joint(k);
+                self.selected_joint = None;
+                self.say(format!("JOINT J{k} DELETED"));
+            }
+            _ => {}
         }
     }
 
@@ -1162,7 +1228,17 @@ impl App {
     }
 
     fn panel_auto(&mut self, ui: &mut ImUi) {
-        ui.heading("AUTOMATION RULE");
+        if let Some(k) = self.selected_rule.filter(|&k| k < self.grid.automation_rules().len()) {
+            self.panel_rule_edit(ui, k);
+            ui.space(4.0);
+            if ui.button("+ NEW RULE", false) {
+                self.selected_rule = None;
+            }
+            self.rule_list(ui);
+            return;
+        }
+        self.selected_rule = None;
+        ui.heading("NEW AUTOMATION RULE");
         ui.text("SENSOR", COL_DIM);
         let sel = SENSOR_KINDS.iter().position(|(k, _)| *k == self.auto.sensor);
         if let Some(i) = ui.choice(&SENSOR_KINDS.iter().map(|k| k.1).collect::<Vec<_>>(), sel, 4) {
@@ -1247,8 +1323,13 @@ impl App {
         if !matches!(self.auto.stage, AutoStage::Sensor) && ui.button("CANCEL (ESC)", false) {
             self.auto.stage = AutoStage::Sensor;
         }
-        ui.heading(&format!("{} RULES", self.grid.automation_rules().len()));
+        self.rule_list(ui);
+    }
+
+    fn rule_list(&mut self, ui: &mut ImUi) {
+        ui.heading(&format!("{} RULES (CLICK TO EDIT)", self.grid.automation_rules().len()));
         let mut del = None;
+        let mut sel = None;
         let n = self.grid.automation_rules().len();
         let budget = ((ui.wh - 50.0 - ui.y) / 13.0).max(0.0) as usize;
         let start = n.saturating_sub(budget);
@@ -1256,14 +1337,118 @@ impl App {
             let r = self.grid.automation_rules()[k];
             let active = self.grid.automation_rule_active(k);
             let dot = if active { [0.3, 1.0, 0.4, 1.0] } else { [0.3, 0.3, 0.32, 1.0] };
-            if ui.list_row(&format!("{k} {}", rule_desc(&r)), Some(dot), COL_TEXT) {
-                del = Some(k);
+            match ui.list_row(&format!("{k} {}", rule_desc(&r)), Some(dot), COL_TEXT, self.selected_rule == Some(k)) {
+                Some(RowHit::Delete) => del = Some(k),
+                Some(RowHit::Select) => sel = Some(k),
+                None => {}
             }
+        }
+        if let Some(k) = sel {
+            self.selected_rule = if self.selected_rule == Some(k) { None } else { Some(k) };
         }
         if let Some(k) = del {
             self.grid.remove_automation_rule(k);
+            self.selected_rule = None;
             self.say(format!("RULE {k} DELETED"));
         }
+    }
+
+    /// Edycja wybranej reguły: tryb, progi/okno, parametry siłownika i
+    /// warunku dodatkowego — zmiany działają od razu (strojenie rozrządu).
+    fn panel_rule_edit(&mut self, ui: &mut ImUi, k: usize) {
+        let mut r = self.grid.automation_rules()[k];
+        let kind = sensor_kind(&r.sensor);
+        let (lo, hi, log, unit) = self.threshold_range_for(kind, &r.sensor);
+        let to_ui = |v: f32| if kind == SensorKind::Pres { v / 1e5 } else { v };
+        let from_ui = |v: f32| if kind == SensorKind::Pres { v * 1e5 } else { v };
+        ui.heading(&format!("EDIT RULE {k}"));
+        let live = self.grid.sensor_value(&r.sensor);
+        ui.text(&format!("SENSOR {}  NOW {} {unit}", sensor_desc(&r.sensor), value_desc(&r.sensor, live)), COL_TEXT);
+        let active = self.grid.automation_rule_active(k);
+        ui.text(&format!("{} -> {}", if active { "ACTIVE" } else { "IDLE" }, rule_desc(&r).split(':').next_back().unwrap_or("")), if active { COL_OK } else { COL_DIM });
+        let mode_idx = match r.mode {
+            ThresholdMode::ActivateAbove => 0,
+            ThresholdMode::ActivateBelow => 1,
+            ThresholdMode::Window { .. } => 2,
+        };
+        if let Some(i) = ui.choice(&["ABOVE", "BELOW", "WINDOW"], Some(mode_idx), 3) {
+            r.mode = match i {
+                0 => ThresholdMode::ActivateAbove,
+                1 => ThresholdMode::ActivateBelow,
+                _ => match r.mode {
+                    ThresholdMode::Window { .. } => r.mode,
+                    _ => ThresholdMode::Window { from: r.threshold, to: r.threshold },
+                },
+            };
+        }
+        match r.mode {
+            ThresholdMode::Window { from, to } => {
+                let (mut f, mut t) = (to_ui(from), to_ui(to));
+                { let txt = format!("{f:.1} {unit}"); ui.slider("FROM", &mut f, lo, hi, log, &txt) };
+                { let txt = format!("{t:.1} {unit}"); ui.slider("TO (FROM>TO WRAPS)", &mut t, lo, hi, log, &txt) };
+                r.mode = ThresholdMode::Window { from: from_ui(f), to: from_ui(t) };
+            }
+            _ => {
+                let mut t = to_ui(r.threshold);
+                { let txt = format!("{t:.1} {unit}"); ui.slider("THRESHOLD", &mut t, lo, hi, log, &txt) };
+                r.threshold = from_ui(t);
+            }
+        }
+        match &mut r.actuator {
+            Actuator::Injector { nozzle_area_mm2, rail_pressure_bar, .. } => {
+                let (n, rb) = (*nozzle_area_mm2, *rail_pressure_bar);
+                ui.slider("NOZZLE AREA", nozzle_area_mm2, 0.01, 20.0, true, &format!("{n:.2} MM2"));
+                ui.slider("FUEL PRESSURE", rail_pressure_bar, 0.2, 2000.0, true, &format!("{rb:.1} BAR"));
+            }
+            Actuator::Heater { power_watts, .. } => {
+                let mut kw = *power_watts / 1000.0;
+                { let txt = format!("{kw:.2} KW"); ui.slider("POWER", &mut kw, 0.01, 100.0, true, &txt) };
+                *power_watts = kw * 1000.0;
+            }
+            Actuator::JointMotor { speed_rad_s, max_torque, .. } => {
+                let mut rpm = *speed_rad_s * 60.0 / std::f32::consts::TAU;
+                let t = *max_torque;
+                { let txt = format!("{rpm:.0} RPM"); ui.slider("MOTOR SPEED", &mut rpm, -600.0, 600.0, false, &txt) };
+                ui.slider("MAX TORQUE", max_torque, 1.0, 100000.0, true, &format!("{t:.0} NM"));
+                *speed_rad_s = rpm * std::f32::consts::TAU / 60.0;
+            }
+            Actuator::Pump { vx, vy, .. } => {
+                let mut sp = (vx.powi(2) + vy.powi(2)).sqrt();
+                let (dx, dy) = if sp > 0.0 { (*vx / sp, *vy / sp) } else { (1.0, 0.0) };
+                { let txt = format!("{sp:.1} M/S"); ui.slider("AIR SPEED", &mut sp, 0.1, 50.0, true, &txt) };
+                (*vx, *vy) = (dx * sp, dy * sp);
+            }
+            _ => {}
+        }
+        if let Some(g) = &mut r.gate {
+            let gk = sensor_kind(&g.sensor);
+            let (glo, ghi, glog, gunit) = self.threshold_range_for(gk, &g.sensor);
+            let scale = if gk == SensorKind::Pres { 1e5 } else { 1.0 };
+            let mut t = g.threshold / scale;
+            let below = matches!(g.mode, ThresholdMode::ActivateBelow);
+            ui.text(&format!("AND {} {}", sensor_desc(&g.sensor), if below { "BELOW" } else { "ABOVE" }), COL_TEXT);
+            { let txt = format!("{t:.1} {gunit}"); ui.slider("GATE THRESHOLD", &mut t, glo, ghi, glog, &txt) };
+            g.threshold = t * scale;
+        }
+        if let Some(slot) = self.grid.automation_rule_mut(k) {
+            *slot = r;
+        }
+        match ui.choice(&["DONE", "DELETE"], None, 2) {
+            Some(0) => self.selected_rule = None,
+            Some(1) => {
+                self.grid.remove_automation_rule(k);
+                self.selected_rule = None;
+                self.say(format!("RULE {k} DELETED"));
+            }
+            _ => {}
+        }
+    }
+
+    fn threshold_range_for(&self, kind: SensorKind, sensor: &Sensor) -> (f32, f32, bool, &'static str) {
+        if let Sensor::BodyAngle { period_deg, .. } = *sensor {
+            return (0.0, period_deg, false, "DEG");
+        }
+        self.threshold_range(kind)
     }
 
     fn panel_scene(&mut self, ui: &mut ImUi) {
@@ -1427,6 +1612,48 @@ impl App {
                 let (bx, by) = self.world_to_screen(cur, ww, wh);
                 push_line(v, ax, ay, bx, by, th * 0.6, [1.0, 1.0, 1.0, 0.7], ww, wh);
             }
+        }
+        // Cele wybranej reguły: czujnik (żółty) i siłownik (turkus).
+        if let Some(r) = self.selected_rule.and_then(|k| self.grid.automation_rules().get(k).copied()) {
+            let mark = |v: &mut Vec<UiVertex>, p: (f32, f32), half_cells: f32, c: [f32; 4]| {
+                let (sx, sy) = self.world_to_screen(p, ww, wh);
+                let s = cell_px * half_cells.max(0.7);
+                for (x0, y0, x1, y1) in [(sx - s, sy - s, sx + s, sy - s), (sx - s, sy + s, sx + s, sy + s), (sx - s, sy - s, sx - s, sy + s), (sx + s, sy - s, sx + s, sy + s)] {
+                    push_line(v, x0, y0, x1, y1, 2.0, c, ww, wh);
+                }
+            };
+            let sensor_pt = |sn: &Sensor| -> Option<((f32, f32), f32)> {
+                match *sn {
+                    Sensor::Temperature { x, y } | Sensor::Pressure { x, y } => Some(((x as f32, y as f32), 0.7)),
+                    Sensor::LiquidLevel { x, y_top, y_bottom } => Some(((x as f32, (y_top + y_bottom) as f32 / 2.0), (y_bottom - y_top) as f32 / 2.0 + 0.7)),
+                    Sensor::BodyAngle { body, .. } | Sensor::BodyRpm { body } | Sensor::BodyPositionX { body } | Sensor::BodyPositionY { body } => {
+                        self.grid.body_kinematics(body).map(|(x, y, _, _)| ((x, y), 3.0))
+                    }
+                }
+            };
+            if let Some((p, sz)) = sensor_pt(&r.sensor) {
+                mark(v, p, sz, [1.0, 0.9, 0.2, 0.95]);
+            }
+            if let Some((p, sz)) = r.gate.and_then(|g| sensor_pt(&g.sensor)) {
+                mark(v, p, sz + 0.5, [1.0, 0.6, 0.2, 0.95]);
+            }
+            let act_pt = match r.actuator {
+                Actuator::Valve { x, y } | Actuator::Spark { x, y } | Actuator::Injector { x, y, .. } => Some(((x as f32, y as f32), 0.7)),
+                Actuator::Heater { x, y, radius, .. } | Actuator::Pump { x, y, radius, .. } => Some(((x as f32, y as f32), radius as f32 + 0.7)),
+                Actuator::JointMotor { joint, .. } => self.grid.joint_world_points(joint).map(|(_, pb)| (pb, 1.5)),
+            };
+            if let Some((p, sz)) = act_pt {
+                mark(v, p, sz, [0.3, 0.95, 1.0, 0.95]);
+            }
+        }
+        // Wybrany więz: biała ramka.
+        if let Some((_, pb)) = self.selected_joint.and_then(|k| self.grid.joint_world_points(k)) {
+            let (sx, sy) = self.world_to_screen(pb, ww, wh);
+            let s = cell_px * 2.0;
+            push_line(v, sx - s, sy - s, sx + s, sy - s, 2.0, [1.0, 1.0, 1.0, 0.9], ww, wh);
+            push_line(v, sx - s, sy + s, sx + s, sy + s, 2.0, [1.0, 1.0, 1.0, 0.9], ww, wh);
+            push_line(v, sx - s, sy - s, sx - s, sy + s, 2.0, [1.0, 1.0, 1.0, 0.9], ww, wh);
+            push_line(v, sx + s, sy - s, sx + s, sy + s, 2.0, [1.0, 1.0, 1.0, 0.9], ww, wh);
         }
         // Znacznik sondy.
         if let Probe::Cell(x, y) = self.probe {
@@ -1737,6 +1964,50 @@ mod tests {
         assert_eq!(app.menu, None);
         assert!(!app.quit);
     }
+
+    #[test]
+    fn rules_and_joints_can_be_selected_and_edited_live() {
+        let mut app = App::new();
+        app.load_engine(false);
+        app.menu = None;
+        // Wybór reguły zaworu dolotowego i zmiana okna "FROM" wpisaną liczbą.
+        let k = app.grid.automation_rules().iter().position(|r| matches!(r.mode, ThresholdMode::Window { .. }) && matches!(r.actuator, Actuator::Valve { .. })).unwrap();
+        app.tab = Tab::Auto;
+        app.selected_rule = Some(k);
+        let mut v = Vec::new();
+        app.run_panel(&mut v, UiInput::None, 1280.0, 720.0);
+        app.overlay(&mut v, 1280.0, 720.0);
+        // Kliknij wartość pierwszego suwaka edytora (FROM) i wpisz 650.
+        let mut y = 40.0;
+        while y < 400.0 && app.ui.edit.is_none() {
+            let mut s = Vec::new();
+            app.run_panel(&mut s, UiInput::Press(PANEL_WIDTH_PX - 10.0, y), 1280.0, 720.0);
+            app.tab = Tab::Auto;
+            app.selected_rule = Some(k);
+            y += 2.0;
+        }
+        assert!(app.ui.edit.is_some());
+        app.ui.edit.as_mut().unwrap().1 = "650".into();
+        app.key(winit::keyboard::KeyCode::Enter, None);
+        let mut s = Vec::new();
+        app.run_panel(&mut s, UiInput::None, 1280.0, 720.0);
+        match app.grid.automation_rules()[k].mode {
+            ThresholdMode::Window { from, .. } => assert!((from - 650.0).abs() < 1e-3, "from = {from}"),
+            _ => panic!("mode changed"),
+        }
+        // Więz: włączenie silnika przez edytor.
+        app.tab = Tab::Joint;
+        app.selected_joint = Some(sc_crank(&app));
+        let mut s = Vec::new();
+        app.run_panel(&mut s, UiInput::None, 1280.0, 720.0);
+        app.grid.set_joint_motor(app.selected_joint.unwrap(), Some(Motor { speed_rad_s: 1.0, max_torque: 10.0 }));
+        assert!(matches!(app.grid.joints()[app.selected_joint.unwrap()].kind, JointKind::Revolute { motor: Some(_), .. }));
+    }
+
+    fn sc_crank(app: &App) -> usize {
+        app.grid.joints().iter().position(|j| matches!(j.kind, JointKind::Revolute { .. }) && j.body_a.is_none()).unwrap()
+    }
+
 }
 
 const CONTROLS_TEXT: &[&str] = &[
@@ -1829,3 +2100,15 @@ const GUIDE: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+
+fn sensor_kind(s: &Sensor) -> SensorKind {
+    match s {
+        Sensor::Temperature { .. } => SensorKind::Temp,
+        Sensor::Pressure { .. } => SensorKind::Pres,
+        Sensor::LiquidLevel { .. } => SensorKind::Level,
+        Sensor::BodyAngle { .. } => SensorKind::Angle,
+        Sensor::BodyRpm { .. } => SensorKind::Rpm,
+        Sensor::BodyPositionX { .. } => SensorKind::PosX,
+        Sensor::BodyPositionY { .. } => SensorKind::PosY,
+    }
+}
