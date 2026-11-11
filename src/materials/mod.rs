@@ -1,0 +1,7 @@
+pub mod composition;
+pub mod database;
+pub mod substance;
+
+pub use composition::SubstanceId;
+pub use database::{color_for, properties, tint_with_heat, AMBIENT_TEMPERATURE};
+pub use substance::Material;
