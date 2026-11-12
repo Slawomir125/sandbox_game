@@ -27,6 +27,7 @@ mod rotating;
 mod joint_solver;
 mod pumps;
 pub mod check_valves;
+mod liquid_flow;
 mod automation_step;
 mod render;
 pub use render::ViewMode;
@@ -125,9 +126,6 @@ pub struct Grid {
     /// odpytują pętle fizyki (tańsze niż liczenie chunk_index() dla każdej
     /// komórki osobno).
     process_mask: Vec<bool>,
-    /// Scratch bufor "odwiedzone" dla step_liquid_pressure_equalize —
-    /// trzymany jako pole, żeby nie alokować co tick.
-    liquid_equalize_scratch: Vec<bool>,
     /// Per-chunk: czy step_liquid_pressure_equalize ma w tym chunku
     /// NIEDOKOŃCZONĄ pracę (zbiornik z wodą wciąż niewypoziomowaną, więcej
     /// niż limit transferów/tick). end_tick MUSI to uwzględnić — inaczej
@@ -184,7 +182,6 @@ impl Grid {
             chunk_active: vec![true; chunks_x * chunks_y],
             process_chunks: vec![true; chunks_x * chunks_y],
             process_mask: vec![true; width * height],
-            liquid_equalize_scratch: vec![false; width * height],
             liquid_pending_chunks: vec![false; chunks_x * chunks_y],
             material: vec![Material::Empty; width * height],
             temperature: vec![AMBIENT_TEMPERATURE; width * height],
@@ -491,7 +488,9 @@ impl Grid {
         for _ in 0..3 {
             self.step_gravity_liquid();
         }
-        self.step_liquid_pressure_equalize();
+        // Naczynia połączone i przepływ od różnicy ciśnień gazu (dawne
+        // wyrównywanie samą grawitacją walczyło z ciśnieniem gazu).
+        self.step_liquid_pressure_flow();
         self.step_gravity_solid();
         self.step_pumps();
         self.end_tick();

@@ -982,7 +982,7 @@ impl Grid {
 
     /// Wymiana masy gazu komórki z sąsiadami o dużej objętości otwartej:
     /// `delta` > 0 — pobierz tyle [kg/m³ pełnej komórki], < 0 — oddaj.
-    fn exchange_with_open_neighbors(&mut self, i: usize, delta: f64) -> Vec<usize> {
+    pub(super) fn exchange_with_open_neighbors(&mut self, i: usize, delta: f64) -> Vec<usize> {
         if delta.abs() < 1e-12 {
             return Vec::new();
         }

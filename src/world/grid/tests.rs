@@ -308,11 +308,14 @@ fn u_tube_water_rises_in_the_empty_chamber_to_match_the_full_one() {
     // pełna wody) połączone kanałem u dołu, jak rura w kształcie U.
     // Bez step_liquid_pressure_equalize woda NIGDY nie wejdzie do lewej
     // komory (step_cell_liquid nie umie pchać cieczy w górę).
+    // Ściany zewnętrzne sięgają dna (wcześniej kończyły się 2 komórki nad
+    // nim, więc woda fizycznie wyciekała na boki całego świata — stary
+    // algorytm wyrównywania to ignorował).
     let mut g = Grid::new(20, 15);
     for x in 0..20 { g.set_material(x, 14, Material::Wall); } // dno
-    for y in 0..12 { g.set_material(3, y, Material::Wall); }  // lewa ściana zewnętrzna
+    for y in 0..14 { g.set_material(3, y, Material::Wall); }  // lewa ściana zewnętrzna
     for y in 2..12 { g.set_material(10, y, Material::Wall); } // środkowa przegroda (nie sięga dna!)
-    for y in 0..12 { g.set_material(16, y, Material::Wall); } // prawa ściana zewnętrzna
+    for y in 0..14 { g.set_material(16, y, Material::Wall); } // prawa ściana zewnętrzna
     // Prawa komora (x=11..16) wypełniona wodą od góry.
     for x in 11..16 { for y in 3..12 { g.set_material(x, y, Material::Water); } }
 
@@ -3229,3 +3232,80 @@ fn check_valve_passes_one_way_only() {
     assert!(opened_out && p_out < 1.3e5, "outward valve vents the tank: {p_out}");
     assert!(!opened_in && p_in > 2.9e5, "inward valve holds the pressure: {p_in}");
 }
+
+
+/// Zbiorniki połączone przy dnie przez zawór zwrotny: woda przepływa z
+/// wyższego poziomu do niższego tylko w kierunku zaworu.
+#[test]
+fn liquid_flows_through_check_valve_one_way() {
+    let run = |dir: u8| -> (usize, usize) {
+        let mut g = Grid::new(34, 32);
+        let steel = Material::SteelPipe;
+        for x in 0..34 { g.set_material(x, 28, steel); }
+        for y in 4..28 { g.set_material(1, y, steel); g.set_material(31, y, steel); }
+        for y in 4..25 { g.set_material(13, y, steel); g.set_material(19, y, steel); }
+        for x in 13..=19 { g.set_material(x, 24, steel); }
+        for y in 25..28 { g.set_material(16, y, Material::CheckValve); g.set_pump_direction(16, y, dir); }
+        for y in 10..28 { for x in 2..13 { g.set_material(x, y, Material::Water); } }
+        for y in 25..28 { for x in [14usize, 15, 17, 18] { g.set_material(x, y, Material::Water); } }
+        for y in 22..28 { for x in 20..31 { g.set_material(x, y, Material::Water); } }
+        let count = |g: &Grid, x0: usize, x1: usize| (0..32).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| g.material_at(x, y) == Material::Water).count();
+        let a0 = count(&g, 2, 13);
+        for _ in 0..240 { g.step(1.0 / 60.0); }
+        (a0, count(&g, 2, 13))
+    };
+    let (a0, a_fwd) = run(0);
+    let (_, a_back) = run(1);
+    println!("tank A water: start {a0}, valve forward {a_fwd}, valve backward {a_back}");
+    assert!(a_fwd + 40 < a0, "water flows from the high tank through the valve: {a0} -> {a_fwd}");
+    // Kilka komórek z górnej warstwy rozpryskuje automat cieczy w pierwszym
+    // ticku niezależnie od zaworu — dopuszczalna różnica.
+    assert!(a_back + 5 >= a0, "reversed check valve blocks the flow: {a0} -> {a_back}");
+}
+
+/// Zbiornik z powietrzem pod nadciśnieniem wypycha wodę rurą do góry.
+#[test]
+fn pressurized_air_pushes_water_up_a_pipe() {
+    use crate::simulation::species;
+    let mut g = Grid::new(48, 64);
+    let steel = Material::SteelPipe;
+    // Zbiornik x 4..30, y 4..44 (ścianki), połączony przy dnie z rurą x 31..32.
+    for x in 4..=33 { g.set_material(x, 45, steel); }
+    for x in 4..=30 { g.set_material(x, 4, steel); }
+    for y in 4..=45 { g.set_material(4, y, steel); g.set_material(33, y, steel); }
+    for y in 4..=40 { g.set_material(30, y, steel); }
+    for y in 32..45 { for x in 5..33 { if x != 30 || y > 40 { g.set_material(x, y, Material::Water); } } }
+    for y in 5..32 { for x in 5..30 { g.set_gas_state(x, y, species::air_state(1.3e5, 293.15), 293.15); } }
+    let top = |g: &Grid| (0..64).find(|&y| g.material_at(31, y) == Material::Water).unwrap_or(64);
+    let t0 = top(&g);
+    for _ in 0..300 { g.step(1.0 / 60.0); }
+    let tank_top = (0..64).find(|&y| g.material_at(15, y) == Material::Water).unwrap_or(64);
+    let rise = tank_top as i32 - top(&g) as i32;
+    let p = g.absolute_pressure_at(15, 20);
+    let expected = ((p - 1.013e5) / (1000.0 * 9.81 * 0.05)) as i32;
+    println!("pipe water top {t0} -> {}, tank top {tank_top}, rise {rise} cells, tank gas {:.3} bar (hydrostatic rise {expected})", top(&g), p / 1e5);
+    assert!(rise >= 8, "air pressure lifts water in the pipe: rise {rise}");
+    assert!((rise - expected).abs() <= 4, "column height matches the gas overpressure: {rise} vs {expected}");
+}
+
+
+/// Pompa wody: tłok z poduszką powietrzną i dwa zawory zwrotne przenoszą
+/// wodę z dolnego zbiornika do górnego; woda zachowana.
+#[test]
+#[ignore]
+fn accept_water_pump_lifts_water() {
+    let (mut g, _) = crate::scenes::water_pump_demo();
+    let count = |g: &Grid, x0: usize, x1: usize, y0: usize, y1: usize| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| g.material_at(x, y) == Material::Water).count();
+    let total0 = count(&g, 0, 210, 0, 200);
+    let res0 = count(&g, 31, 150, 160, 190);
+    for _ in 0..900 {
+        g.step(1.0 / 60.0);
+    }
+    let (top, res, total) = (count(&g, 165, 205, 0, 30), count(&g, 31, 150, 160, 190), count(&g, 0, 210, 0, 200));
+    println!("upper tank {top} cells, reservoir {res0} -> {res}, total {total0} -> {total}");
+    assert!(top > 150, "water reaches the upper tank: {top}");
+    assert!(res + 150 < res0, "water is drawn from the reservoir: {res0} -> {res}");
+    assert!(total.abs_diff(total0) <= 5, "water conserved: {total0} -> {total}");
+}
+
+

@@ -257,7 +257,12 @@ impl Grid {
                     continue;
                 }
                 let n = ny as usize * self.width + nx as usize;
-                if self.gas_open(n) {
+                // Kieszeń pod bryłą (objętość bryły) nie jest powierzchnią
+                // swobodną — bez parowania do niej.
+                // Pustka kawitacyjna (gaz prawie bez masy, zaraz zaleje ją
+                // ciecz) też nie: wrzenie liczone do ~0 Pa zamieniałoby w parę
+                // dużą część komórki cieczy naraz.
+                if self.gas_open(n) && !self.rotating_body_mask[n] && self.cell_gas_pressure(n) >= 1.5 * super::liquid_flow::CAVITATION_PRESSURE_PA {
                     gas_nbs[n_gas] = n;
                     n_gas += 1;
                 }

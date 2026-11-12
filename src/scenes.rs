@@ -822,3 +822,80 @@ pub fn steam_engine() -> EngineScene {
     }
     EngineScene { grid: g, flywheel: cyl.flywheel, piston: cyl.piston, crank_joint: cyl.crank_joint, starter_rule: 0, camera: (0, 30) }
 }
+
+/// Pompa wody (tłokowa z poduszką powietrzną): silnik kręci korbą, tłok
+/// spręża i rozpręża powietrze nad wodą w komorze. W dnie komory dwa zawory
+/// zwrotne: ssący (w górę) z rury zanurzonej w dolnym zbiorniku i tłoczny
+/// (w dół) do kanału z pionem do górnego zbiornika. Bez reguł rozrządu.
+pub fn water_pump_demo() -> (Grid, (isize, isize)) {
+    let (w, h) = (210usize, 200usize);
+    let mut g = empty_world(w, h);
+    let steel = Material::SteelPipe;
+    let water = Material::Water;
+    let (cx, cy, r_crank, rod) = (99.5f32, 40.0f32, 12.0f32, 36.0f32);
+    // Koło korby R = 14 z czopem.
+    let mut cells = Vec::new();
+    for wy in (cy as i32 - 15)..=(cy as i32 + 15) {
+        for wx in (cx as i32 - 16)..=(cx as i32 + 17) {
+            let (dx, dy) = (wx as f32 - cx, wy as f32 - cy);
+            if dx * dx + dy * dy <= 14.0 * 14.0 {
+                cells.push(RotatingBodyCellSpec { dx: wx, dy: wy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
+            }
+        }
+    }
+    let crank = g.spawn_rotating_body(0.0, 0.0, cells).expect("korba");
+    let crank_joint = g.add_revolute_joint(None, crank, (cx, cy), None, 50.0).expect("łożysko");
+    // Tłok 20×4 (komórki 90..109), sworzeń w dolnym położeniu korby.
+    let pin = (cx, cy + r_crank);
+    let piston_y = pin.1 + rod;
+    let piston = block_body(&mut g, 90, piston_y as i32 - 2, 20, 4, Material::Iron);
+    g.add_prismatic_joint(None, piston, (cx, piston_y), (0.0, 1.0), None, 50.0).expect("prowadnica");
+    g.add_distance_joint(Some(crank), pin, piston, (cx, piston_y)).expect("korbowód");
+    // Cylinder z komorą: ścianki x 87..89 i 110..112, dno y = 150.
+    rect(&mut g, 87, 60, 89, 150, steel);
+    rect(&mut g, 110, 60, 112, 150, steel);
+    rect(&mut g, 87, 150, 159, 150, steel);
+    rect(&mut g, 90, 115, 109, 149, water);
+    // Zawór ssący (w górę) i rura ssąca do dolnego zbiornika.
+    for x in 92..=95 {
+        g.set_material(x, 150, Material::CheckValve);
+        g.set_pump_direction(x, 150, 3);
+    }
+    rect(&mut g, 91, 151, 91, 175, steel);
+    rect(&mut g, 96, 151, 96, 175, steel);
+    rect(&mut g, 92, 151, 95, 175, water);
+    // Dolny zbiornik (otwarty).
+    rect(&mut g, 30, 190, 150, 190, steel);
+    rect(&mut g, 30, 160, 30, 190, steel);
+    rect(&mut g, 150, 160, 150, 190, steel);
+    for y in 165..190 {
+        for x in 31..150 {
+            if !(91..=96).contains(&x) || y > 175 {
+                g.set_material(x, y, water);
+            }
+        }
+    }
+    // Zawór tłoczny (w dół) do kanału pod komorą, kanał w prawo, pion w górę.
+    for x in 104..=107 {
+        g.set_material(x, 150, Material::CheckValve);
+        g.set_pump_direction(x, 150, 2);
+    }
+    rect(&mut g, 103, 151, 103, 155, steel);
+    rect(&mut g, 103, 155, 164, 155, steel);
+    rect(&mut g, 159, 5, 159, 150, steel);
+    rect(&mut g, 164, 30, 164, 155, steel);
+    rect(&mut g, 104, 151, 163, 154, water);
+    rect(&mut g, 160, 110, 163, 150, water);
+    // Górny zbiornik: dno y = 30 na prawo od pionu.
+    rect(&mut g, 164, 30, 205, 30, steel);
+    rect(&mut g, 205, 5, 205, 30, steel);
+    // Napęd: silnik na łożysku korby (reguła zawsze aktywna).
+    g.add_automation_rule(rule(
+        Sensor::Time,
+        ThresholdMode::ActivateAbove,
+        -1.0,
+        Actuator::JointMotor { joint: crank_joint, speed_rad_s: 2.0, max_torque: 20_000.0 },
+        None,
+    ));
+    (g, (0, 0))
+}
