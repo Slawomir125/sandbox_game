@@ -10,7 +10,10 @@
 //! - **Prismatic** — prowadnica: ruch tylko wzdłuż osi, obrót zablokowany;
 //!   opcjonalne limity skoku i tarcie (pierścienie tłoka),
 //! - **Distance** — sztywny pręt o stałej długości (korbowód),
-//! - **Weld** — sztywne spojenie dwóch brył (wał + koło zamachowe).
+//! - **Weld** — sztywne spojenie dwóch brył (wał + koło zamachowe),
+//! - **Gear** — przekładnia zębata albo pasowa/łańcuchowa (stosunek obrotów),
+//! - **RackPinion** — zębatka z listwą (obrót ↔ ruch postępowy),
+//! - **Spring** — sprężyna z tłumieniem.
 
 /// Silnik przegubu obrotowego.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -46,6 +49,31 @@ pub enum JointKind {
     Weld {
         /// Kąt B względem A przy tworzeniu [rad].
         reference_angle: f32,
+    },
+    /// Przekładnia: ω_B = ratio·ω_A. Zębatki zazębione: ratio = −r_A/r_B
+    /// (przeciwne kierunki), pasek/łańcuch: +r_A/r_B (ten sam kierunek).
+    /// Pozycyjnie θ_B − ratio·θ_A = reference (bez dryfu).
+    Gear {
+        ratio: f32,
+        reference: f32,
+        /// Sprzęgło: rozłączona przekładnia nie przenosi momentu.
+        engaged: bool,
+    },
+    /// Zębatka i listwa: A = koło (obrót), B = listwa (ruch wzdłuż osi
+    /// świata): (v_B − v_A)·oś = radius·ω_A; radius ze znakiem (strona styku).
+    RackPinion {
+        axis: (f32, f32),
+        radius_m: f32,
+        reference: f32,
+        engaged: bool,
+    },
+    /// Sprężyna z tłumieniem między kotwicami (siła, nie więz sztywny).
+    Spring {
+        rest_m: f32,
+        /// Sztywność [N/m].
+        stiffness: f32,
+        /// Tłumienie [N·s/m].
+        damping: f32,
     },
 }
 

@@ -2857,3 +2857,176 @@ fn accept_otto_stops_when_choked_or_starved() {
         assert!(rpm.abs() < 5.0, "{which}: engine should have stopped, rpm {rpm}");
     }
 }
+
+// ── Mechanika: przekładnie, listwa, sprężyna, sprzęgło ──────────────────
+
+fn disc(g: &mut Grid, cx: i32, cy: i32, r: i32) -> usize {
+    let mut cells = Vec::new();
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r * r {
+                cells.push(RotatingBodyCellSpec { dx: cx + dx, dy: cy + dy, material: Material::Iron, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0 });
+            }
+        }
+    }
+    g.spawn_rotating_body(0.0, 0.0, cells).unwrap()
+}
+
+fn omega(g: &Grid, b: usize) -> f32 {
+    g.body_kinematics(b).unwrap().3
+}
+
+#[test]
+fn gears_and_belts_keep_their_speed_ratio() {
+    for belt in [false, true] {
+        let mut g = Grid::new(120, 80);
+        g.set_gravity(0.0);
+        let a = disc(&mut g, 30, 40, 6);
+        let b = disc(&mut g, if belt { 80 } else { 30 + 6 + 12 + 1 }, 40, 12);
+        let (ax, ay, _, _) = g.body_kinematics(a).unwrap();
+        let (bx, by, _, _) = g.body_kinematics(b).unwrap();
+        let pin_a = g.add_revolute_joint(None, a, (ax, ay), Some(crate::simulation::joints::Motor { speed_rad_s: 6.0, max_torque: 1.0e5 }), 0.0).unwrap();
+        g.add_revolute_joint(None, b, (bx, by), None, 0.0).unwrap();
+        let ra = g.body_radius_cells(a);
+        let rb = g.body_radius_cells(b);
+        let ratio = if belt { ra / rb } else { -ra / rb };
+        g.add_gear_joint(a, b, ratio).unwrap();
+        let (_, _, a0, _) = g.body_kinematics(a).unwrap();
+        let (_, _, b0, _) = g.body_kinematics(b).unwrap();
+        for _ in 0..120 {
+            g.step_rotating_bodies(1.0 / 60.0);
+        }
+        let (wa, wb) = (omega(&g, a), omega(&g, b));
+        let (_, _, a1, _) = g.body_kinematics(a).unwrap();
+        let (_, _, b1, _) = g.body_kinematics(b).unwrap();
+        println!("belt={belt} ratio={ratio:.3} wa={wa:.3} wb={wb:.3} angle drift={:.4}", (b1 - b0) - ratio * (a1 - a0));
+        assert!((wa - 6.0).abs() < 0.1, "motor drives wheel A: {wa}");
+        assert!((wb - ratio * wa).abs() < 0.02 * wa.abs(), "wheel B speed {wb} vs {}", ratio * wa);
+        assert_eq!(wb.signum() == wa.signum(), belt, "gear reverses, belt keeps direction");
+        assert!(((b1 - b0) - ratio * (a1 - a0)).abs() < 0.02, "no angular drift");
+        let _ = pin_a;
+    }
+}
+
+#[test]
+fn rack_and_pinion_converts_rotation_to_travel() {
+    let mut g = Grid::new(160, 80);
+    g.set_gravity(0.0);
+    let p = disc(&mut g, 60, 30, 8);
+    let (px, py, _, _) = g.body_kinematics(p).unwrap();
+    g.add_revolute_joint(None, p, (px, py), Some(crate::simulation::joints::Motor { speed_rad_s: 2.0, max_torque: 1.0e5 }), 0.0).unwrap();
+    // Listwa 60×3 pod kołem, na prowadnicy poziomej.
+    let mut cells = Vec::new();
+    for dx in 0..60 {
+        for dy in 0..3 {
+            cells.push(RotatingBodyCellSpec { dx: 30 + dx, dy: 40 + dy, material: Material::Iron, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0 });
+        }
+    }
+    let rack = g.spawn_rotating_body(0.0, 0.0, cells).unwrap();
+    let (rx, ry, _, _) = g.body_kinematics(rack).unwrap();
+    g.add_prismatic_joint(None, rack, (rx, ry), (1.0, 0.0), None, 0.0).unwrap();
+    g.add_rack_joint(p, rack, (1.0, 0.0), (px, py + 9.0)).unwrap();
+    let a0 = g.body_kinematics(p).unwrap().2;
+    for _ in 0..60 {
+        g.step_rotating_bodies(1.0 / 60.0);
+    }
+    let a1 = g.body_kinematics(p).unwrap().2;
+    let (rx1, ry1, _, _) = g.body_kinematics(rack).unwrap();
+    let travel_m = (rx1 - rx) * heat::CELL_SIZE_M;
+    let r_m = g.body_radius_cells(p) * heat::CELL_SIZE_M;
+    println!("rotation {:.3} rad, travel {travel_m:.4} m, r = {r_m:.3} m", a1 - a0);
+    // Styk pod kołem: obwód w dole porusza się w −x przy ω > 0 (y w dół).
+    assert!((travel_m - (-r_m * (a1 - a0))).abs() < 0.02 * (r_m * (a1 - a0)).abs(), "travel {travel_m} vs {}", -r_m * (a1 - a0));
+    assert!((ry1 - ry).abs() < 0.05, "rack stays on its slide");
+}
+
+#[test]
+fn spring_oscillates_with_the_right_period() {
+    let mut g = Grid::new(80, 80);
+    g.set_gravity(0.0);
+    let m = disc(&mut g, 40, 40, 3);
+    let (mx, my, _, _) = g.body_kinematics(m).unwrap();
+    let k = 2000.0;
+    g.add_spring_joint(None, (mx, my - 20.0), m, (mx, my), k, 0.0).unwrap();
+    // Wychylenie o 0,25 m w dół i swobodne drgania.
+    g.rotating_bodies[m].pos_y += 5.0;
+    let mass = g.body_mass_kg(m);
+    let mut crossings = Vec::new();
+    let mut prev = g.body_kinematics(m).unwrap().1 - my;
+    let dt = 1.0 / 240.0;
+    for t in 0..2400 {
+        g.step_rotating_bodies(dt);
+        let y = g.body_kinematics(m).unwrap().1 - my;
+        if prev > 0.0 && y <= 0.0 {
+            crossings.push(t as f32 * dt);
+        }
+        prev = y;
+    }
+    let period = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f32;
+    let expected = std::f32::consts::TAU * (mass / k).sqrt();
+    println!("mass {mass:.2} kg period {period:.3} s expected {expected:.3} s");
+    assert!(crossings.len() >= 3);
+    assert!((period - expected).abs() < 0.05 * expected, "period {period} vs {expected}");
+}
+
+#[test]
+fn clutch_disengages_and_reengages_without_a_jolt() {
+    let mut g = Grid::new(120, 80);
+    g.set_gravity(0.0);
+    let a = disc(&mut g, 30, 40, 6);
+    let b = disc(&mut g, 80, 40, 6);
+    let (ax, ay, _, _) = g.body_kinematics(a).unwrap();
+    let (bx, by, _, _) = g.body_kinematics(b).unwrap();
+    g.add_revolute_joint(None, a, (ax, ay), Some(crate::simulation::joints::Motor { speed_rad_s: 5.0, max_torque: 1.0e5 }), 0.0).unwrap();
+    g.add_revolute_joint(None, b, (bx, by), None, 0.0).unwrap();
+    let belt = g.add_gear_joint(a, b, 1.0).unwrap();
+    for _ in 0..60 { g.step_rotating_bodies(1.0 / 60.0); }
+    assert!((omega(&g, b) - 5.0).abs() < 0.1);
+    g.set_joint_engaged(belt, false);
+    g.set_joint_motor(0, Some(crate::simulation::joints::Motor { speed_rad_s: 0.0, max_torque: 1.0e5 }));
+    for _ in 0..60 { g.step_rotating_bodies(1.0 / 60.0); }
+    println!("disengaged: wa={:.2} wb={:.2}", omega(&g, a), omega(&g, b));
+    assert!(omega(&g, a).abs() < 0.1, "driver stopped");
+    assert!(omega(&g, b) > 4.5, "free wheel keeps spinning while disengaged");
+    // Ponowne sprzęgnięcie: wspólna prędkość, bez skoku kąta.
+    let b_angle = g.body_kinematics(b).unwrap().2;
+    g.set_joint_engaged(belt, true);
+    g.step_rotating_bodies(1.0 / 60.0);
+    let jump = (g.body_kinematics(b).unwrap().2 - b_angle).abs();
+    for _ in 0..30 { g.step_rotating_bodies(1.0 / 60.0); }
+    println!("re-engaged: wb={:.3} angle jump in first tick {jump:.3}", omega(&g, b));
+    assert!(omega(&g, b).abs() < 0.2, "re-engaged wheel follows the stopped driver");
+    assert!(jump < 0.2, "no snap on engagement");
+}
+
+#[test]
+fn mechanisms_demo_works() {
+    let (mut g, _) = crate::scenes::mechanisms_demo();
+    // Bryły: 0 mała zębatka, 1 duża, 2 koło pasowe, 3 zębatka podnośnika, 4 listwa, 5 ciężar, 6 ciężarek.
+    let rack_y0 = g.body_kinematics(4).unwrap().1;
+    let bob_y0 = g.body_kinematics(6).unwrap().1;
+    let mut pulley_before = 0.0;
+    let (mut bob_min, mut bob_max) = (f32::MAX, f32::MIN);
+    for t in 0..420 {
+        g.step(1.0 / 60.0);
+        if t == 200 {
+            pulley_before = omega(&g, 2);
+        }
+        if t > 60 {
+            let y = g.body_kinematics(6).unwrap().1;
+            bob_min = bob_min.min(y);
+            bob_max = bob_max.max(y);
+        }
+    }
+    let (w_small, w_big, w_pulley) = (omega(&g, 0), omega(&g, 1), omega(&g, 2));
+    let rack_dy = g.body_kinematics(4).unwrap().1 - rack_y0;
+    println!("small {w_small:.2} big {w_big:.2} pulley before clutch {pulley_before:.2} after {w_pulley:.2} rack moved {rack_dy:.1} cells bob {bob_min:.1}..{bob_max:.1} (start {bob_y0:.1})");
+    assert!((w_small - std::f32::consts::TAU).abs() < 0.3, "motor turns the small gear at 60 rpm");
+    assert!(w_big * w_small < 0.0 && w_big.abs() < w_small.abs(), "big gear turns slower, opposite way");
+    assert!(pulley_before.abs() < 0.5, "belt disengaged before 4 s");
+    assert!(w_pulley * w_big > 0.0 && w_pulley.abs() > w_big.abs() * 2.0, "after the clutch the pulley spins faster, same way");
+    assert!(rack_dy < -5.0, "jack lifts the rack and load (moved {rack_dy})");
+    assert!(bob_max - bob_min > 1.0, "weight bounces on the spring");
+    assert!(g.temperature.iter().all(|t| t.is_finite()));
+}
+

@@ -302,3 +302,99 @@ pub fn sandbox_world() -> Grid {
     ));
     g
 }
+
+/// Koło zębate: tarcza o promieniu `r` + zęby (komórki na promieniu r+1 co
+/// ~3 komórki obwodu). Zwraca indeks bryły.
+fn gear_body(g: &mut Grid, cx: i32, cy: i32, r: i32, material: Material) -> usize {
+    let mut cells = Vec::new();
+    for dy in -(r + 1)..=(r + 1) {
+        for dx in -(r + 1)..=(r + 1) {
+            let d2 = dx * dx + dy * dy;
+            let tooth = {
+                let a = (dy as f32).atan2(dx as f32);
+                let teeth = ((std::f32::consts::TAU * r as f32) / 3.0).round().max(6.0);
+                ((a / std::f32::consts::TAU * teeth).rem_euclid(1.0)) < 0.5
+            };
+            if d2 <= r * r || (d2 <= (r + 1) * (r + 1) && tooth) {
+                cells.push(RotatingBodyCellSpec { dx: cx + dx, dy: cy + dy, material, temperature: 293.15, fuel_fraction: 0.0 });
+            }
+        }
+    }
+    g.spawn_rotating_body(0.0, 0.0, cells).expect("koło zębate")
+}
+
+fn block_body(g: &mut Grid, x0: i32, y0: i32, w: i32, h: i32, material: Material) -> usize {
+    let mut cells = Vec::new();
+    for dy in 0..h {
+        for dx in 0..w {
+            cells.push(RotatingBodyCellSpec { dx: x0 + dx, dy: y0 + dy, material, temperature: 293.15, fuel_fraction: 0.0 });
+        }
+    }
+    g.spawn_rotating_body(0.0, 0.0, cells).expect("bryła")
+}
+
+/// Demo mechanizmów (tylko części gracza): silnik → mała zębatka → duża
+/// (redukcja, odwrócony kierunek) → pasek ze sprzęgłem (włącza się po 4 s)
+/// → szybkie koło pasowe; zębatka z listwą podnosząca ciężar; ciężarek na
+/// sprężynie.
+pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
+    let (w, h) = (240usize, 135usize);
+    let mut g = empty_world(w, h);
+    let steel = Material::SteelPipe;
+    let tau = std::f32::consts::TAU;
+    // Przekładnia zębata: napędowa R=6 i duża R=14, zazębione.
+    let small = gear_body(&mut g, 40, 60, 6, Material::Iron);
+    let big = gear_body(&mut g, 40 + 6 + 14 + 2, 60, 14, Material::Copper);
+    let pin_small = g.add_revolute_joint(None, small, (40.0, 60.0), None, 5.0).expect("oś");
+    g.add_revolute_joint(None, big, (62.0, 60.0), None, 20.0).expect("oś");
+    let ratio = -g.body_radius_cells(small) / g.body_radius_cells(big);
+    g.add_gear_joint(small, big, ratio).expect("zębatki");
+    // Silnik napędowy: stale włączony regułą (czas > 0).
+    g.add_automation_rule(rule(
+        Sensor::Time,
+        ThresholdMode::ActivateAbove,
+        0.0,
+        Actuator::JointMotor { joint: pin_small, speed_rad_s: 60.0 * tau / 60.0, max_torque: 4000.0 },
+        None,
+    ));
+    // Pasek: duża zębatka → koło pasowe R=5 daleko w prawo, przez sprzęgło.
+    let pulley = gear_body(&mut g, 140, 60, 5, Material::Aluminium);
+    g.add_revolute_joint(None, pulley, (140.0, 60.0), None, 2.0).expect("oś");
+    let belt_ratio = g.body_radius_cells(big) / g.body_radius_cells(pulley);
+    let belt = g.add_gear_joint(big, pulley, belt_ratio).expect("pasek");
+    g.set_joint_engaged(belt, false);
+    g.add_automation_rule(rule(Sensor::Time, ThresholdMode::ActivateAbove, 4.0, Actuator::Clutch { joint: belt }, None));
+    // Podnośnik: zębatka R=6 z silnikiem, listwa pionowa na prowadnicy z
+    // ciężarem; ograniczony moment — staje i trzyma, gdy listwa dojdzie do
+    // ogranicznika.
+    let jack = gear_body(&mut g, 190, 90, 6, Material::Iron);
+    let jack_pin = g.add_revolute_joint(None, jack, (190.0, 90.0), None, 50.0).expect("oś");
+    let rack = block_body(&mut g, 198, 60, 3, 50, Material::Iron);
+    let (rx, ry, _, _) = g.body_kinematics(rack).unwrap();
+    g.add_prismatic_joint(None, rack, (rx, ry), (0.0, 1.0), Some((-0.8, 0.4)), 50.0).expect("prowadnica");
+    g.add_rack_joint(jack, rack, (0.0, 1.0), (197.0, 90.0)).expect("listwa");
+    let load = block_body(&mut g, 194, 56, 11, 4, Material::Iron);
+    g.add_weld_joint(Some(rack), load).expect("ciężar");
+    g.add_automation_rule(rule(
+        Sensor::Time,
+        ThresholdMode::ActivateAbove,
+        1.0,
+        Actuator::JointMotor { joint: jack_pin, speed_rad_s: -1.0, max_torque: 6000.0 },
+        None,
+    ));
+    // Ciężarek na sprężynie zawieszony na wsporniku.
+    for x in 96..=110 {
+        g.set_material(x, 20, steel);
+    }
+    let bob = block_body(&mut g, 100, 44, 6, 6, Material::Iron);
+    g.add_spring_joint(None, (103.0, 21.0), bob, (102.5, 44.0), 3000.0, 30.0).expect("sprężyna");
+    // Podłoga pod całością już jest (empty_world); wsporniki osi dla oka.
+    for (x, y) in [(40, 60), (62, 60), (140, 60), (190, 90)] {
+        for yy in y + 2..h - 1 {
+            if g.material_at(x, yy) == Material::Empty && yy > y + 16 {
+                g.set_material(x, yy, steel);
+            }
+        }
+    }
+    (g, (0, 0))
+}

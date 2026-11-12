@@ -48,6 +48,8 @@ pub enum Actuator {
     Injector { x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32 },
     /// Silnik przegubu (np. rozrusznik): aktywny = włączony.
     JointMotor { joint: usize, speed_rad_s: f32, max_torque: f32 },
+    /// Sprzęgło przekładni (zębatej, pasowej, listwowej): aktywne = sprzęgnięte.
+    Clutch { joint: usize },
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]

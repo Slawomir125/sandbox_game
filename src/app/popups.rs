@@ -61,7 +61,7 @@ fn actuator_rules(grid: &Grid, x: usize, y: usize) -> Vec<usize> {
             Actuator::Heater { x: ax, y: ay, radius, .. } | Actuator::Pump { x: ax, y: ay, radius, .. } => {
                 (ax as isize - x as isize).abs() <= radius && (ay as isize - y as isize).abs() <= radius
             }
-            Actuator::JointMotor { .. } => false,
+            Actuator::JointMotor { .. } | Actuator::Clutch { .. } => false,
         })
         .map(|(k, _)| k)
         .collect()
@@ -132,7 +132,7 @@ impl Popup {
                 .automation_rules()
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| matches!(r.actuator, Actuator::JointMotor { joint, .. } if joint == j))
+                .filter(|(_, r)| matches!(r.actuator, Actuator::JointMotor { joint, .. } | Actuator::Clutch { joint } if joint == j))
                 .map(|(k, _)| k)
                 .collect(),
         }
@@ -440,6 +440,15 @@ impl App {
                         JointKind::Prismatic { friction_force, .. } => format!("SLIDE, FRICTION {friction_force:.0} N"),
                         JointKind::Distance { length_m } => format!("ROD {length_m:.2} M"),
                         JointKind::Weld { .. } => "WELD".into(),
+                        JointKind::Gear { ratio, engaged, .. } => format!(
+                            "{} RATIO {ratio:.2}X, {}",
+                            if ratio < 0.0 { "GEAR" } else { "BELT" },
+                            if engaged { "ENGAGED" } else { "DISENGAGED" }
+                        ),
+                        JointKind::RackPinion { radius_m, engaged, .. } => {
+                            format!("RACK {:.2} M/RAD, {}", radius_m.abs(), if engaged { "ENGAGED" } else { "DISENGAGED" })
+                        }
+                        JointKind::Spring { rest_m, stiffness, damping } => format!("SPRING K {stiffness:.0} N/M, C {damping:.0}, REST {rest_m:.2} M"),
                     };
                     lines.push((txt, COL_TEXT));
                     lines.push((format!("BODY {} TO {}", jt.body_b, jt.body_a.map_or("WORLD".into(), |a| format!("BODY {a}"))), COL_DIM));

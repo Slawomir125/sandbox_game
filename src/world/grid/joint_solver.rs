@@ -158,6 +158,116 @@ impl Grid {
         Some(self.joints.len() - 1)
     }
 
+    /// Przekładnia między bryłami `a` i `b`: ω_b = ratio·ω_a (ratio < 0 —
+    /// zębatki zazębione, > 0 — pasek/łańcuch). Bryły zwykle mają własne
+    /// przeguby do świata (osie).
+    pub fn add_gear_joint(&mut self, a: usize, b: usize, ratio: f32) -> Option<usize> {
+        if a == b || a >= self.rotating_bodies.len() || b >= self.rotating_bodies.len() || !ratio.is_finite() || ratio == 0.0 {
+            return None;
+        }
+        let reference = self.rotating_bodies[b].angle - ratio * self.rotating_bodies[a].angle;
+        self.joints.push(Joint::new(Some(a), b, (0.0, 0.0), (0.0, 0.0), JointKind::Gear { ratio, reference, engaged: true }));
+        self.wake_bodies(Some(a), b);
+        Some(self.joints.len() - 1)
+    }
+
+    /// Zębatka `pinion` napędza listwę `rack` wzdłuż osi (świat). Promień i
+    /// kierunek z punktu styku `contact` [komórki, świat] — tak, jak toczy się
+    /// obwód koła w tym miejscu.
+    pub fn add_rack_joint(&mut self, pinion: usize, rack: usize, axis_world: (f32, f32), contact: (f32, f32)) -> Option<usize> {
+        if pinion == rack || pinion >= self.rotating_bodies.len() || rack >= self.rotating_bodies.len() {
+            return None;
+        }
+        let len = (axis_world.0 * axis_world.0 + axis_world.1 * axis_world.1).sqrt();
+        if len < 1e-6 {
+            return None;
+        }
+        let axis = (axis_world.0 / len, axis_world.1 / len);
+        let cs = heat::CELL_SIZE_M;
+        let p = &self.rotating_bodies[pinion];
+        let d = (contact.0 - p.pos_x, contact.1 - p.pos_y);
+        let dl = (d.0 * d.0 + d.1 * d.1).sqrt().max(1e-6);
+        let r = self.body_radius_cells(pinion) * cs;
+        // Prędkość obwodu w punkcie styku dla ω = 1: (−d_y, d_x)·r/|d|.
+        let radius_m = (-d.1 * axis.0 + d.0 * axis.1) / dl * r;
+        let reference = self.rack_coordinate(pinion, rack, axis) - radius_m * p.angle;
+        self.joints.push(Joint::new(Some(pinion), rack, (0.0, 0.0), (0.0, 0.0), JointKind::RackPinion { axis, radius_m, reference, engaged: true }));
+        self.wake_bodies(Some(pinion), rack);
+        Some(self.joints.len() - 1)
+    }
+
+    fn rack_coordinate(&self, pinion: usize, rack: usize, axis: (f32, f32)) -> f32 {
+        let cs = heat::CELL_SIZE_M;
+        let (p, r) = (&self.rotating_bodies[pinion], &self.rotating_bodies[rack]);
+        ((r.pos_x - p.pos_x) * axis.0 + (r.pos_y - p.pos_y) * axis.1) * cs
+    }
+
+    /// Sprężyna z tłumieniem; długość swobodna = obecna odległość kotwic.
+    pub fn add_spring_joint(&mut self, a: Option<usize>, pa: (f32, f32), b: usize, pb: (f32, f32), stiffness: f32, damping: f32) -> Option<usize> {
+        if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
+            return None;
+        }
+        let cs = heat::CELL_SIZE_M;
+        let rest_m = ((pb.0 - pa.0).powi(2) + (pb.1 - pa.1).powi(2)).sqrt() * cs;
+        let aa = self.anchor_from_world(a, pa.0, pa.1);
+        let ab = self.anchor_from_world(Some(b), pb.0, pb.1);
+        self.joints.push(Joint::new(a, b, aa, ab, JointKind::Spring { rest_m, stiffness: stiffness.max(0.0), damping: damping.max(0.0) }));
+        self.wake_bodies(a, b);
+        Some(self.joints.len() - 1)
+    }
+
+    /// Sprzęgło: łączy/rozłącza przekładnię (zębatą, pasową, listwową). Przy
+    /// sprzęganiu punkt odniesienia = obecne położenie (bez szarpnięcia).
+    pub fn set_joint_engaged(&mut self, joint: usize, on: bool) {
+        let Some(j) = self.joints.get(joint).copied() else { return };
+        let new_kind = match j.kind {
+            JointKind::Gear { ratio, engaged, .. } if engaged != on => {
+                let a = j.body_a.map(|i| self.rotating_bodies[i].angle).unwrap_or(0.0);
+                Some(JointKind::Gear { ratio, reference: self.rotating_bodies[j.body_b].angle - ratio * a, engaged: on })
+            }
+            JointKind::RackPinion { axis, radius_m, engaged, .. } if engaged != on => {
+                let p = j.body_a.unwrap_or(0);
+                let reference = self.rack_coordinate(p, j.body_b, axis) - radius_m * self.rotating_bodies[p].angle;
+                Some(JointKind::RackPinion { axis, radius_m, reference, engaged: on })
+            }
+            _ => None,
+        };
+        if let Some(k) = new_kind {
+            let jm = &mut self.joints[joint];
+            jm.kind = k;
+            jm.impulse = [0.0; 5];
+            let (a, b) = (jm.body_a, jm.body_b);
+            self.wake_bodies(a, b);
+        }
+    }
+
+    /// Zmienia stosunek przekładni albo sztywność/tłumienie sprężyny (UI).
+    pub fn set_joint_params(&mut self, joint: usize, ratio_or_k: f32, damping: f32) {
+        let Some(j) = self.joints.get(joint).copied() else { return };
+        match j.kind {
+            JointKind::Gear { engaged, .. } => {
+                let a = j.body_a.map(|i| self.rotating_bodies[i].angle).unwrap_or(0.0);
+                let ratio = if ratio_or_k.abs() < 1e-3 { 1e-3f32.copysign(ratio_or_k) } else { ratio_or_k };
+                self.joints[joint].kind = JointKind::Gear { ratio, reference: self.rotating_bodies[j.body_b].angle - ratio * a, engaged };
+            }
+            JointKind::Spring { rest_m, .. } => {
+                self.joints[joint].kind = JointKind::Spring { rest_m, stiffness: ratio_or_k.max(0.0), damping: damping.max(0.0) };
+            }
+            _ => {}
+        }
+        self.wake_bodies(j.body_a, j.body_b);
+    }
+
+    /// Pary brył, które nie zderzają się ze sobą (zazębione koła i listwy —
+    /// zęby wizualnie na siebie nachodzą).
+    pub(super) fn no_collide_pairs(joints: &[Joint]) -> Vec<(usize, usize)> {
+        joints
+            .iter()
+            .filter(|j| matches!(j.kind, JointKind::Gear { ratio, .. } if ratio < 0.0) || matches!(j.kind, JointKind::RackPinion { .. }))
+            .filter_map(|j| j.body_a.map(|a| (a.min(j.body_b), a.max(j.body_b))))
+            .collect()
+    }
+
     /// Zmienia silnik przegubu obrotowego (np. rozrusznik: włącz/wyłącz).
     pub fn set_joint_motor(&mut self, joint: usize, motor: Option<Motor>) {
         if let Some(j) = self.joints.get_mut(joint) {
@@ -184,7 +294,7 @@ impl Grid {
         self.joints.remove(joint);
         let mut k = 0;
         while k < self.automation_rules.len() {
-            if let Actuator::JointMotor { joint: j, .. } = &mut self.automation_rules[k].actuator {
+            if let Actuator::JointMotor { joint: j, .. } | Actuator::Clutch { joint: j } = &mut self.automation_rules[k].actuator {
                 if *j == joint {
                     self.remove_automation_rule(k);
                     continue;
@@ -294,6 +404,18 @@ impl Grid {
                         Self::apply_impulse(bodies, Some(j.body_b), b.r, imp[0] * u.0, imp[0] * u.1, 0.0);
                     }
                 }
+                JointKind::Gear { ratio, engaged, .. } => {
+                    if engaged {
+                        Self::apply_impulse(bodies, j.body_a, a.r, 0.0, 0.0, -ratio * imp[2]);
+                        Self::apply_impulse(bodies, Some(j.body_b), b.r, 0.0, 0.0, imp[2]);
+                    }
+                }
+                JointKind::RackPinion { axis, radius_m, engaged, .. } => {
+                    if engaged {
+                        Self::apply_rack(bodies, j.body_a, j.body_b, axis, radius_m, imp[2]);
+                    }
+                }
+                JointKind::Spring { .. } => {}
                 JointKind::Prismatic { axis, .. } => {
                     let axis = match j.body_a {
                         Some(i) => bodies[i].rotate(axis.0, axis.1),
@@ -323,9 +445,89 @@ impl Grid {
         }
     }
 
+    /// Sprężyny: siła raz na podkrok (przed iteracjami więzów).
+    pub(super) fn apply_springs(joints: &[Joint], bodies: &mut [RotatingBody], h: f32) {
+        for j in joints {
+            let JointKind::Spring { rest_m, stiffness, damping } = j.kind else { continue };
+            let a = Self::side(bodies, j.body_a, j.anchor_a);
+            let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+            let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
+            let len = (d.0 * d.0 + d.1 * d.1).sqrt();
+            if len < 1e-9 {
+                continue;
+            }
+            let u = (d.0 / len, d.1 / len);
+            let vb = (b.v.0 - b.w * b.r.1, b.v.1 + b.w * b.r.0);
+            let va = (a.v.0 - a.w * a.r.1, a.v.1 + a.w * a.r.0);
+            let vrel = (vb.0 - va.0) * u.0 + (vb.1 - va.1) * u.1;
+            // Tłumienie ograniczone do krytycznego dla jawnego kroku.
+            let ra_u = cross(a.r.0, a.r.1, u.0, u.1);
+            let rb_u = cross(b.r.0, b.r.1, u.0, u.1);
+            let k_eff = a.im + b.im + a.ii * ra_u * ra_u + b.ii * rb_u * rb_u;
+            if k_eff <= 0.0 {
+                continue;
+            }
+            let c = damping.min(0.9 / (k_eff * h));
+            let f = -stiffness * (len - rest_m) - c * vrel;
+            let imp = f * h;
+            Self::apply_impulse(bodies, j.body_a, a.r, -imp * u.0, -imp * u.1, 0.0);
+            Self::apply_impulse(bodies, Some(j.body_b), b.r, imp * u.0, imp * u.1, 0.0);
+        }
+    }
+
+    /// Impuls przekładni listwowej: λ wzdłuż osi na listwę, −λ na koło
+    /// (liniowo) i −radius·λ (obrotowo).
+    fn apply_rack(bodies: &mut [RotatingBody], pinion: Option<usize>, rack: usize, axis: (f32, f32), radius: f32, lambda: f32) {
+        if let Some(p) = pinion {
+            let b = &mut bodies[p];
+            let (im, ii) = (b.inv_mass(), b.inv_inertia());
+            b.vel_x -= im * lambda * axis.0;
+            b.vel_y -= im * lambda * axis.1;
+            b.angular_vel -= ii * radius * lambda;
+        }
+        let b = &mut bodies[rack];
+        let im = b.inv_mass();
+        b.vel_x += im * lambda * axis.0;
+        b.vel_y += im * lambda * axis.1;
+    }
+
     pub(super) fn solve_joints_velocity(joints: &mut [Joint], bodies: &mut [RotatingBody], h: f32) {
         for j in joints.iter_mut() {
             match j.kind {
+                JointKind::Gear { ratio, engaged, .. } => {
+                    if !engaged {
+                        j.impulse = [0.0; 5];
+                        continue;
+                    }
+                    let a = Self::side(bodies, j.body_a, j.anchor_a);
+                    let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
+                    let k = b.ii + ratio * ratio * a.ii;
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let cdot = b.w - ratio * a.w;
+                    let lambda = -cdot / k;
+                    j.impulse[2] += lambda;
+                    Self::apply_impulse(bodies, j.body_a, a.r, 0.0, 0.0, -ratio * lambda);
+                    Self::apply_impulse(bodies, Some(j.body_b), b.r, 0.0, 0.0, lambda);
+                }
+                JointKind::RackPinion { axis, radius_m, engaged, .. } => {
+                    if !engaged {
+                        j.impulse = [0.0; 5];
+                        continue;
+                    }
+                    let a = Self::side(bodies, j.body_a, (0.0, 0.0));
+                    let b = Self::side(bodies, Some(j.body_b), (0.0, 0.0));
+                    let k = a.im + b.im + a.ii * radius_m * radius_m;
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let cdot = (b.v.0 - a.v.0) * axis.0 + (b.v.1 - a.v.1) * axis.1 - radius_m * a.w;
+                    let lambda = -cdot / k;
+                    j.impulse[2] += lambda;
+                    Self::apply_rack(bodies, j.body_a, j.body_b, axis, radius_m, lambda);
+                }
+                JointKind::Spring { .. } => {}
                 JointKind::Revolute { motor, friction_torque } => {
                     Self::solve_angular_drive(j, bodies, h, motor, friction_torque);
                     Self::solve_point(j, bodies, h);
@@ -389,6 +591,43 @@ impl Grid {
                 shift(bodies, Some(j.body_b), b.r, 0.0, 0.0, l);
             };
             match j.kind {
+                JointKind::Gear { ratio, reference, engaged } => {
+                    if !engaged {
+                        continue;
+                    }
+                    let k = b.ii + ratio * ratio * a.ii;
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let c = (b.angle - ratio * a.angle - reference).clamp(-0.2, 0.2);
+                    let l = -c / k;
+                    shift(bodies, j.body_a, a.r, 0.0, 0.0, -ratio * l);
+                    shift(bodies, Some(j.body_b), b.r, 0.0, 0.0, l);
+                }
+                JointKind::RackPinion { axis, radius_m, reference, engaged } => {
+                    let Some(p) = j.body_a else { continue };
+                    if !engaged {
+                        continue;
+                    }
+                    let (pb, rb) = (&bodies[p], &bodies[j.body_b]);
+                    let k = pb.inv_mass() + rb.inv_mass() + pb.inv_inertia() * radius_m * radius_m;
+                    if k <= 0.0 {
+                        continue;
+                    }
+                    let coord = ((rb.pos_x - pb.pos_x) * axis.0 + (rb.pos_y - pb.pos_y) * axis.1) * cs;
+                    let c = (coord - radius_m * pb.angle - reference).clamp(-MAX_CORRECTION_M, MAX_CORRECTION_M);
+                    let l = -c / k;
+                    let (pim, pii) = (pb.inv_mass(), pb.inv_inertia());
+                    let rim = rb.inv_mass();
+                    let pbm = &mut bodies[p];
+                    pbm.pos_x -= pim * l * axis.0 / cs;
+                    pbm.pos_y -= pim * l * axis.1 / cs;
+                    pbm.angle -= pii * radius_m * l;
+                    let rbm = &mut bodies[j.body_b];
+                    rbm.pos_x += rim * l * axis.0 / cs;
+                    rbm.pos_y += rim * l * axis.1 / cs;
+                }
+                JointKind::Spring { .. } => {}
                 JointKind::Revolute { .. } => point(bodies, a, b),
                 JointKind::Weld { reference_angle } => {
                     angle(bodies, a, b, reference_angle);

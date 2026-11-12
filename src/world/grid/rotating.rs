@@ -232,6 +232,18 @@ impl Grid {
             .collect()
     }
 
+    /// Promień "roboczy" bryły [komórki]: średnia odległość punktów brzegu
+    /// od środka masy (dla koła zębatego ≈ promień podziałowy).
+    pub fn body_radius_cells(&self, idx: usize) -> f32 {
+        let cs = heat::CELL_SIZE_M;
+        let Some(b) = self.rotating_bodies.get(idx) else { return 1.0 };
+        if b.surface_points.is_empty() {
+            return b.bounding_radius_cells.max(0.5);
+        }
+        let sum: f32 = b.surface_points.iter().map(|&(lx, ly, _, _)| (lx * lx + ly * ly).sqrt()).sum();
+        (sum / b.surface_points.len() as f32 / cs).max(0.5)
+    }
+
     pub fn body_is_fixed(&self, idx: usize) -> bool {
         self.rotating_bodies.get(idx).is_some_and(|b| b.fixed)
     }
@@ -463,7 +475,7 @@ impl Grid {
         }
     }
 
-    fn generate_contacts(&self, bodies: &[RotatingBody], out: &mut Vec<Contact>) {
+    fn generate_contacts(&self, bodies: &[RotatingBody], out: &mut Vec<Contact>, no_collide: &[(usize, usize)]) {
         out.clear();
         let cs = heat::CELL_SIZE_M;
         for (ia, a) in bodies.iter().enumerate() {
@@ -480,7 +492,7 @@ impl Grid {
                     });
                 }
                 for (ib, b) in bodies.iter().enumerate() {
-                    if ib == ia {
+                    if ib == ia || no_collide.contains(&(ia.min(ib), ia.max(ib))) {
                         continue;
                     }
                     let (dx, dy) = (b.pos_x - a.pos_x, b.pos_y - a.pos_y);
@@ -537,6 +549,7 @@ impl Grid {
 
         let mut contacts: Vec<Contact> = Vec::new();
         let mut manifolds: Vec<Manifold> = Vec::new();
+        let no_collide = Self::no_collide_pairs(&joints);
         for _ in 0..BODY_SUBSTEPS {
             // Siły zewnętrzne.
             for b in bodies.iter_mut() {
@@ -556,7 +569,7 @@ impl Grid {
                 b.angular_vel /= 1.0 + b.drag_k_ang * b.angular_vel.abs() * h * ii;
             }
             // Kontakty → rozmaitości.
-            self.generate_contacts(&bodies, &mut contacts);
+            self.generate_contacts(&bodies, &mut contacts, &no_collide);
             Self::build_manifolds(&contacts, &mut manifolds);
             for c in manifolds.iter_mut().flat_map(|m| m.pts[..m.count].iter_mut()) {
                 let a = &bodies[c.a];
@@ -590,6 +603,7 @@ impl Grid {
                     }
                 }
             }
+            Self::apply_springs(&joints, &mut bodies, h);
             Self::prepare_joints(&mut joints, &mut bodies);
             for _ in 0..SOLVER_ITERATIONS {
                 Self::solve_joints_velocity(&mut joints, &mut bodies, h);

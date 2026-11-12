@@ -507,31 +507,50 @@ impl Grid {
         const MAX_SUBSTEPS: usize = 8;
         /// Maks. przesunięcie powierzchni (wzdłuż normalnej) na podkrok [komórki].
         const BODY_MAX_SHIFT_CELLS: f32 = 0.5;
-        const SMOOTH_R2: f32 = 2.5 * 2.5;
         let cs = heat::CELL_SIZE_M;
+        // Przewidywana prędkość kątowa i liniowa: silnik może w tym ticku
+        // rozpędzić bryłę od zera do swojej prędkości, a przekładnie i listwy
+        // przenoszą ją dalej — podkroki muszą to uwzględnić z góry.
+        let nb = self.rotating_bodies.len();
+        let mut w_pred: Vec<f32> = self.rotating_bodies.iter().map(|b| b.angular_vel.abs()).collect();
+        let mut v_pred: Vec<f32> = vec![0.0; nb];
+        for j in &self.joints {
+            if let crate::simulation::joints::JointKind::Revolute { motor: Some(m), .. } = j.kind {
+                let rel = m.speed_rad_s.abs() + j.body_a.map(|a| w_pred[a]).unwrap_or(0.0);
+                w_pred[j.body_b] = w_pred[j.body_b].max(rel);
+            }
+        }
+        for _ in 0..3 {
+            for j in &self.joints {
+                match j.kind {
+                    crate::simulation::joints::JointKind::Gear { ratio, engaged: true, .. } => {
+                        if let Some(a) = j.body_a {
+                            let r = ratio.abs().max(1e-3);
+                            w_pred[j.body_b] = w_pred[j.body_b].max(r * w_pred[a]);
+                            w_pred[a] = w_pred[a].max(w_pred[j.body_b] / r);
+                        }
+                    }
+                    crate::simulation::joints::JointKind::RackPinion { radius_m, engaged: true, .. } => {
+                        if let Some(a) = j.body_a {
+                            v_pred[j.body_b] = v_pred[j.body_b].max(radius_m.abs() * w_pred[a]);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut v_max = 0.0f32;
-        for b in &self.rotating_bodies {
+        for (bi, b) in self.rotating_bodies.iter().enumerate() {
             if b.sleeping || b.fixed {
                 continue;
             }
-            let pts = &b.surface_points;
-            let r2 = SMOOTH_R2 * cs * cs;
-            for &(lx, ly, _, _) in pts {
-                let (mut nx, mut ny) = (0.0f32, 0.0f32);
-                for &(qx, qy, qnx, qny) in pts {
-                    let (dx, dy) = (qx - lx, qy - ly);
-                    if dx * dx + dy * dy <= r2 {
-                        nx += qnx;
-                        ny += qny;
-                    }
-                }
-                let len = (nx * nx + ny * ny).sqrt();
-                if len < 1e-6 {
-                    continue;
-                }
-                let (wnx, wny) = b.rotate(nx / len, ny / len);
+            let w_eff = if b.angular_vel >= 0.0 { w_pred[bi] } else { -w_pred[bi] };
+            v_max = v_max.max(v_pred[bi]);
+            for &(lx, ly, _, _) in &b.surface_points {
+                let Some((nx, ny)) = b.shape_normal(lx, ly, cs) else { continue };
+                let (wnx, wny) = b.rotate(nx, ny);
                 let (rx, ry) = b.rotate(lx, ly);
-                let (vx, vy) = b.point_velocity(rx, ry);
+                let (vx, vy) = (b.vel_x - w_eff * ry, b.vel_y + w_eff * rx);
                 v_max = v_max.max((vx * wnx + vy * wny).abs());
             }
         }

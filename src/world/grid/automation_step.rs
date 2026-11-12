@@ -158,6 +158,7 @@ impl Grid {
                 let motor = active.then_some(crate::simulation::joints::Motor { speed_rad_s, max_torque });
                 self.set_joint_motor(joint, motor);
             }
+            Actuator::Clutch { joint } => self.set_joint_engaged(joint, active),
         }
     }
 

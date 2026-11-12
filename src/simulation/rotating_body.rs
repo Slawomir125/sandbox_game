@@ -120,6 +120,11 @@ impl RotatingBody {
     /// się tarcza prawie nie zmienia zajęcia komórek siatki (schodki "zamiatały"
     /// komórki i wymuszały drobne podkroki).
     pub(crate) fn inside_smooth(&self, lx: f32, ly: f32, cell_size: f32) -> bool {
+        self.shape_field(lx, ly, cell_size) >= 0.5
+    }
+
+    /// Pole kształtu: interpolacja dwuliniowa zajętości komórek (0..1).
+    pub(crate) fn shape_field(&self, lx: f32, ly: f32, cell_size: f32) -> f32 {
         let gx = self.com_local.0 + lx / cell_size;
         let gy = self.com_local.1 + ly / cell_size;
         let (fx, fy) = (gx.floor(), gy.floor());
@@ -133,11 +138,18 @@ impl RotatingBody {
             if self.bmp[(iy * self.bmp_w + ix) as usize] >= 0 { 1.0 } else { 0.0 }
         };
         let (x0, y0) = (fx as i32, fy as i32);
-        let v = occ(x0, y0) * (1.0 - tx) * (1.0 - ty)
-            + occ(x0 + 1, y0) * tx * (1.0 - ty)
-            + occ(x0, y0 + 1) * (1.0 - tx) * ty
-            + occ(x0 + 1, y0 + 1) * tx * ty;
-        v >= 0.5
+        occ(x0, y0) * (1.0 - tx) * (1.0 - ty) + occ(x0 + 1, y0) * tx * (1.0 - ty) + occ(x0, y0 + 1) * (1.0 - tx) * ty + occ(x0 + 1, y0 + 1) * tx * ty
+    }
+
+    /// Normalna zewnętrzna gładkiego kształtu w punkcie lokalnym (−∇pola,
+    /// różnice centralne ±0,5 komórki). Okrąg — promieniowo, zęby koła
+    /// zębatego — po bokach zębów.
+    pub(crate) fn shape_normal(&self, lx: f32, ly: f32, cell_size: f32) -> Option<(f32, f32)> {
+        let e = 0.5 * cell_size;
+        let gx = self.shape_field(lx + e, ly, cell_size) - self.shape_field(lx - e, ly, cell_size);
+        let gy = self.shape_field(lx, ly + e, cell_size) - self.shape_field(lx, ly - e, cell_size);
+        let len = (gx * gx + gy * gy).sqrt();
+        (len > 1e-6).then(|| (-gx / len, -gy / len))
     }
 
     /// Klasyfikacja zgrubna komórki świata o środku w punkcie lokalnym

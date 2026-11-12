@@ -78,6 +78,10 @@ enum JointTool {
     Slide,
     Rod,
     Weld,
+    Gear,
+    Belt,
+    Rack,
+    Spring,
     Delete,
 }
 
@@ -118,15 +122,17 @@ enum ActKind {
     Spark,
     Injector,
     Motor,
+    Clutch,
 }
 
-const ACT_KINDS: [(ActKind, &str); 6] = [
+const ACT_KINDS: [(ActKind, &str); 7] = [
     (ActKind::Valve, "VALVE"),
     (ActKind::Spark, "SPARK"),
     (ActKind::Injector, "INJECT"),
     (ActKind::Heater, "HEATER"),
     (ActKind::Fan, "FAN"),
     (ActKind::Motor, "MOTOR"),
+    (ActKind::Clutch, "CLUTCH"),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -152,6 +158,12 @@ struct JointState {
     motor_torque: f32,
     /// Pierwszy klik dwuklikowych narzędzi: punkt świata i bryła pod nim.
     pending: Option<((f32, f32), Option<usize>)>,
+    /// Przekładnia: stosunek z promieni brył (auto) albo ręczny.
+    auto_ratio: bool,
+    ratio: f32,
+    /// Sprężyna: sztywność [N/m] i tłumienie [N·s/m].
+    stiffness: f32,
+    damping: f32,
 }
 
 struct AutoState {
@@ -273,7 +285,18 @@ impl App {
             body_buffer: HashMap::new(),
             body_spin: true,
             body_fixed: false,
-            joint: JointState { tool: JointTool::Pin, friction: 10.0, motor: false, motor_rpm: 60.0, motor_torque: 5000.0, pending: None },
+            joint: JointState {
+                tool: JointTool::Pin,
+                friction: 10.0,
+                motor: false,
+                motor_rpm: 60.0,
+                motor_torque: 5000.0,
+                pending: None,
+                auto_ratio: true,
+                ratio: 2.0,
+                stiffness: 20000.0,
+                damping: 500.0,
+            },
             auto: AutoState {
                 sensor: SensorKind::Angle,
                 mode: ModeKind::Window,
@@ -387,6 +410,10 @@ impl App {
     pub(crate) fn load_arg(&mut self, arg: &str) {
         match arg {
             "otto" => self.load_engine(false),
+            "gears" => {
+                let (g, cam) = scenes::mechanisms_demo();
+                self.set_world(g, cam);
+            }
             "diesel" => self.load_engine(true),
             path => match Grid::load_scene_file(std::path::Path::new(path)) {
                 Ok((g, cam)) => {
@@ -783,6 +810,65 @@ impl App {
                     None => self.warn("PIN FAILED"),
                 }
             }
+            JointTool::Gear | JointTool::Belt | JointTool::Rack | JointTool::Spring => {
+                if let Some(((px, py), first)) = self.joint.pending {
+                    self.joint.pending = None;
+                    let Some(a) = first else { return };
+                    let res = match self.joint.tool {
+                        JointTool::Gear | JointTool::Belt => {
+                            let Some(b) = top.filter(|&t| t != a) else {
+                                self.warn("SECOND CLICK MUST BE ON ANOTHER BODY");
+                                return;
+                            };
+                            let mag = if self.joint.auto_ratio {
+                                let ra = self.grid.body_radius_cells(a);
+                                let rb = self.grid.body_radius_cells(b);
+                                ra / rb.max(0.5)
+                            } else {
+                                self.joint.ratio
+                            };
+                            // Zazębione koła kręcą się w przeciwne strony, pasek w tę samą.
+                            let ratio = if self.joint.tool == JointTool::Gear { -mag } else { mag };
+                            let name = if self.joint.tool == JointTool::Gear { "GEAR" } else { "BELT" };
+                            self.grid.add_gear_joint(a, b, ratio).map(|j| format!("{name} J{j}: BODY {b} TURNS {:.2}X BODY {a}", ratio))
+                        }
+                        JointTool::Rack => {
+                            let Some(b) = top.filter(|&t| t != a) else {
+                                self.warn("SECOND CLICK MUST BE ON THE RACK BODY");
+                                return;
+                            };
+                            // Oś listwy: styczna do koła w punkcie styku.
+                            let (cx, cy, _, _) = self.grid.body_kinematics(a).unwrap_or((px, py, 0.0, 0.0));
+                            let d = (fx - cx, fy - cy);
+                            let axis = (-d.1, d.0);
+                            self.grid.add_rack_joint(a, b, axis, (fx, fy)).map(|j| format!("RACK J{j}"))
+                        }
+                        _ => {
+                            let b_other = bodies.iter().rev().copied().find(|&t| t != a);
+                            match b_other {
+                                Some(b) => self.grid.add_spring_joint(Some(a), (px, py), b, (fx, fy), self.joint.stiffness, self.joint.damping),
+                                None => self.grid.add_spring_joint(None, (fx, fy), a, (px, py), self.joint.stiffness, self.joint.damping),
+                            }
+                            .map(|j| format!("SPRING J{j}"))
+                        }
+                    };
+                    match res {
+                        Some(m) => self.say(m),
+                        None => self.warn("JOINT FAILED"),
+                    }
+                } else {
+                    let Some(b) = top else {
+                        self.warn("FIRST CLICK MUST BE ON A BODY");
+                        return;
+                    };
+                    self.joint.pending = Some(((fx, fy), Some(b)));
+                    self.say(match self.joint.tool {
+                        JointTool::Gear | JointTool::Belt => "NOW CLICK THE SECOND WHEEL",
+                        JointTool::Rack => "NOW CLICK THE RACK WHERE THE WHEEL TOUCHES IT",
+                        _ => "NOW CLICK THE OTHER END (BODY OR WORLD)",
+                    });
+                }
+            }
             JointTool::Weld | JointTool::Rod | JointTool::Slide => {
                 if let Some(((px, py), first)) = self.joint.pending {
                     self.joint.pending = None;
@@ -922,6 +1008,24 @@ impl App {
                             max_torque: a.motor_torque,
                         }
                     }
+                    ActKind::Clutch => {
+                        // Przekładnia (zębata/pasowa/listwowa) najbliżej kliku.
+                        let joint = (0..self.grid.joints().len())
+                            .filter(|&j| matches!(self.grid.joints()[j].kind, JointKind::Gear { .. } | JointKind::RackPinion { .. }))
+                            .filter_map(|j| {
+                                let (pa, pb) = self.grid.joint_world_points(j)?;
+                                let d = |p: (f32, f32)| ((p.0 - fx).powi(2) + (p.1 - fy).powi(2)).sqrt();
+                                Some((j, d(pa).min(d(pb))))
+                            })
+                            .filter(|&(_, d)| d < 20.0)
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            .map(|(j, _)| j);
+                        let Some(joint) = joint else {
+                            self.warn("CLICK A WHEEL OF A GEAR, BELT OR RACK JOINT");
+                            return;
+                        };
+                        Actuator::Clutch { joint }
+                    }
                 };
                 if self.auto.gate {
                     self.auto.stage = AutoStage::Gate(sensor, act);
@@ -1037,6 +1141,13 @@ impl App {
                 }
                 if ui.button("DEMO: DIESEL ENGINE", false) {
                     self.load_engine(true);
+                    self.menu = None;
+                }
+                if ui.button("DEMO: GEARS AND MECHANISMS", false) {
+                    let (g, cam) = scenes::mechanisms_demo();
+                    self.set_world(g, cam);
+                    self.show_joints = true;
+                    self.say("GEARS DEMO: MOTOR -> GEARS -> BELT (CLUTCH AT 4 S), RACK JACK, SPRING");
                     self.menu = None;
                 }
                 ui.space(6.0);
@@ -1245,6 +1356,10 @@ impl App {
             (JointTool::Rod, "ROD"),
             (JointTool::Weld, "WELD"),
             (JointTool::Delete, "DEL"),
+            (JointTool::Gear, "GEAR"),
+            (JointTool::Belt, "BELT"),
+            (JointTool::Rack, "RACK"),
+            (JointTool::Spring, "SPRING"),
         ];
         let sel = tools.iter().position(|(t, _)| *t == self.joint.tool);
         if let Some(i) = ui.choice(&tools.iter().map(|t| t.1).collect::<Vec<_>>(), sel, 5) {
@@ -1257,6 +1372,10 @@ impl App {
             JointTool::Rod => "CLICK A POINT ON BODY 1, THEN ON BODY 2 OR WORLD: RIGID ROD (CONNECTING ROD).",
             JointTool::Weld => "CLICK BODY 1, THEN BODY 2 (EMPTY = WORLD): GLUES THEM.",
             JointTool::Delete => "CLICK NEAR A JOINT MARKER.",
+            JointTool::Gear => "MESHING GEARS: CLICK WHEEL 1, THEN WHEEL 2 (EACH ON ITS OWN PIN). THEY TURN OPPOSITE WAYS, SPEED RATIO = RADIUS RATIO.",
+            JointTool::Belt => "BELT / CHAIN: CLICK PULLEY 1, THEN PULLEY 2. SAME DIRECTION, RATIO = RADIUS RATIO. CAN BE FAR APART.",
+            JointTool::Rack => "RACK AND PINION: CLICK THE WHEEL, THEN THE RACK WHERE THEY TOUCH (RACK USUALLY ON A SLIDE). ROTATION <-> LINE.",
+            JointTool::Spring => "SPRING: CLICK A POINT ON A BODY, THEN THE OTHER END (BODY OR WORLD). REST LENGTH = DISTANCE NOW.",
         };
         ui.text(help, COL_DIM);
         match self.joint.tool {
@@ -1275,6 +1394,22 @@ impl App {
                 let f = self.joint.friction;
                 ui.slider("SLIDE FRICTION", &mut self.joint.friction, 0.1, 5000.0, true, &format!("{f:.0} N"));
             }
+            JointTool::Gear | JointTool::Belt => {
+                ui.checkbox("RATIO FROM WHEEL SIZES", &mut self.joint.auto_ratio);
+                if !self.joint.auto_ratio {
+                    let r = self.joint.ratio;
+                    let txt = format!("{r:.2}X");
+                    ui.slider("SPEED RATIO (WHEEL 2 / WHEEL 1)", &mut self.joint.ratio, 0.05, 20.0, true, &txt);
+                }
+            }
+            JointTool::Spring => {
+                let k = self.joint.stiffness;
+                let txt = format!("{k:.0} N/M");
+                ui.slider("STIFFNESS", &mut self.joint.stiffness, 10.0, 1.0e6, true, &txt);
+                let c = self.joint.damping;
+                let txt = format!("{c:.0} NS/M");
+                ui.slider("DAMPING", &mut self.joint.damping, 0.0, 20000.0, false, &txt);
+            }
             _ => {}
         }
         if self.joint.pending.is_some() && ui.button("CANCEL (ESC)", false) {
@@ -1291,6 +1426,13 @@ impl App {
                 JointKind::Prismatic { .. } => "SLIDE",
                 JointKind::Distance { .. } => "ROD",
                 JointKind::Weld { .. } => "WELD",
+                JointKind::Gear { ratio, engaged, .. } => match (ratio < 0.0, engaged) {
+                    (true, true) => "GEAR",
+                    (false, true) => "BELT",
+                    _ => "OFF",
+                },
+                JointKind::RackPinion { .. } => "RACK",
+                JointKind::Spring { .. } => "SPRING",
             };
             match ui.list_row(&format!("J{k} {kind} {a}-{}", j.body_b), None, COL_TEXT, self.selected_joint == Some(k)) {
                 Some(RowHit::Delete) => del = Some(k),
@@ -1345,6 +1487,37 @@ impl App {
             }
             JointKind::Distance { length_m } => ui.text(&format!("ROD, LENGTH {:.2} M", length_m), COL_TEXT),
             JointKind::Weld { .. } => ui.text("WELD (NO PARAMETERS)", COL_TEXT),
+            JointKind::Gear { ratio, engaged, .. } => {
+                ui.text(&format!("{}: BODY {} TURNS {:.2}X BODY {}", if ratio < 0.0 { "GEAR" } else { "BELT" }, j.body_b, ratio, j.body_a.unwrap_or(0)), COL_TEXT);
+                let mut mag = ratio.abs();
+                let txt = format!("{mag:.2}X");
+                if ui.slider("SPEED RATIO", &mut mag, 0.05, 20.0, true, &txt) {
+                    self.grid.set_joint_params(k, mag.copysign(ratio), 0.0);
+                }
+                let mut on = engaged;
+                if ui.checkbox("ENGAGED (CLUTCH)", &mut on) {
+                    self.grid.set_joint_engaged(k, on);
+                }
+                ui.text("AUTO: ACTUATOR CLUTCH ENGAGES IT BY A RULE.", COL_DIM);
+            }
+            JointKind::RackPinion { radius_m, engaged, .. } => {
+                ui.text(&format!("RACK: WHEEL {} MOVES BODY {}, {:.2} M PER RADIAN", j.body_a.unwrap_or(0), j.body_b, radius_m.abs()), COL_TEXT);
+                let mut on = engaged;
+                if ui.checkbox("ENGAGED (CLUTCH)", &mut on) {
+                    self.grid.set_joint_engaged(k, on);
+                }
+            }
+            JointKind::Spring { rest_m, stiffness, damping } => {
+                ui.text(&format!("SPRING, REST LENGTH {rest_m:.2} M"), COL_TEXT);
+                let (mut kk, mut cc) = (stiffness, damping);
+                let t1 = format!("{kk:.0} N/M");
+                let t2 = format!("{cc:.0} NS/M");
+                let ch1 = ui.slider("STIFFNESS", &mut kk, 10.0, 1.0e6, true, &t1);
+                let ch2 = ui.slider("DAMPING", &mut cc, 0.0, 20000.0, false, &t2);
+                if ch1 || ch2 {
+                    self.grid.set_joint_params(k, kk, cc);
+                }
+            }
         }
         match ui.choice(&["DONE", "DELETE"], None, 2) {
             Some(0) => self.selected_joint = None,
@@ -1439,6 +1612,7 @@ impl App {
                 ui.slider("MAX TORQUE", &mut self.auto.motor_torque, 1.0, 100000.0, true, &format!("{t:.0} NM"));
             }
             ActKind::Spark => ui.text("FIRES ONCE WHEN THE CONDITION BECOMES TRUE", COL_DIM),
+            ActKind::Clutch => ui.text("ENGAGES A GEAR/BELT/RACK WHILE ACTIVE (CLICK ITS WHEEL)", COL_DIM),
             ActKind::Valve => ui.text("OPEN WHILE ACTIVE (WHOLE CONNECTED VALVE)", COL_DIM),
         }
         ui.checkbox("AND GATE (2ND CONDITION)", &mut self.auto.gate);
@@ -1645,6 +1819,12 @@ impl App {
         if ui.button("DIESEL (COMPRESSION)", false) {
             self.load_engine(true);
         }
+        if ui.button("GEARS AND MECHANISMS", false) {
+            let (g, cam) = scenes::mechanisms_demo();
+            self.set_world(g, cam);
+            self.show_joints = true;
+            self.say("GEARS DEMO: MOTOR -> GEARS -> BELT (CLUTCH AT 4 S), RACK JACK, SPRING");
+        }
         ui.text("DEMOS ARE BUILT ONLY FROM PLAYER PARTS - INSPECT THEIR JOINTS AND RULES, CHANGE THEM, OR BUILD YOUR OWN.", COL_DIM);
         ui.space(4.0);
         ui.text(
@@ -1754,6 +1934,55 @@ impl App {
                         push_line(v, bx - s, by - s, bx + s, by + s, th * 0.6, [1.0, 0.3, 0.3, 0.9], ww, wh);
                         push_line(v, bx - s, by + s, bx + s, by - s, th * 0.6, [1.0, 0.3, 0.3, 0.9], ww, wh);
                     }
+                    JointKind::Gear { ratio, engaged, .. } => {
+                        let jt = self.grid.joints()[k];
+                        let c = if engaged { [0.9, 0.5, 1.0, 0.9] } else { [0.5, 0.5, 0.55, 0.6] };
+                        if ratio < 0.0 {
+                            // Zębatki: przerywana linia między osiami.
+                            let n = 10;
+                            for i in (0..n).step_by(2) {
+                                let (t0, t1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+                                push_line(v, ax + (bx - ax) * t0, ay + (by - ay) * t0, ax + (bx - ax) * t1, ay + (by - ay) * t1, th * 0.6, c, ww, wh);
+                            }
+                        } else {
+                            // Pasek: zewnętrzne styczne obu kół.
+                            let r1 = self.grid.body_radius_cells(jt.body_a.unwrap_or(0)) * cell_px;
+                            let r2 = self.grid.body_radius_cells(jt.body_b) * cell_px;
+                            let (dx, dy) = (bx - ax, by - ay);
+                            let d = (dx * dx + dy * dy).sqrt();
+                            if d > (r1 - r2).abs() + 1.0 {
+                                let th0 = dy.atan2(dx);
+                                let al = ((r1 - r2) / d).clamp(-1.0, 1.0).acos();
+                                for sgn in [1.0f32, -1.0] {
+                                    let a = th0 + sgn * al;
+                                    let (cx, cy) = (a.cos(), a.sin());
+                                    push_line(v, ax + r1 * cx, ay + r1 * cy, bx + r2 * cx, by + r2 * cy, th * 0.8, [0.15, 0.15, 0.15, 0.95], ww, wh);
+                                    push_line(v, ax + r1 * cx, ay + r1 * cy, bx + r2 * cx, by + r2 * cy, th * 0.3, c, ww, wh);
+                                }
+                            }
+                        }
+                    }
+                    JointKind::RackPinion { axis, engaged, .. } => {
+                        let c = if engaged { [0.4, 1.0, 0.6, 0.9] } else { [0.5, 0.5, 0.55, 0.6] };
+                        push_line(v, ax, ay, bx, by, th * 0.4, c, ww, wh);
+                        let l = 5.0 * cell_px;
+                        push_line(v, bx - axis.0 * l, by - axis.1 * l, bx + axis.0 * l, by + axis.1 * l, th * 0.8, c, ww, wh);
+                    }
+                    JointKind::Spring { .. } => {
+                        // Zygzak między kotwicami.
+                        let (dx, dy) = (bx - ax, by - ay);
+                        let d = (dx * dx + dy * dy).sqrt().max(1.0);
+                        let (px, py) = (-dy / d * th * 1.5, dx / d * th * 1.5);
+                        let n = 12;
+                        let mut prev = (ax, ay);
+                        for i in 1..=n {
+                            let t = i as f32 / n as f32;
+                            let side = if i == n { 0.0 } else if i % 2 == 0 { 1.0 } else { -1.0 };
+                            let p = (ax + dx * t + px * side, ay + dy * t + py * side);
+                            push_line(v, prev.0, prev.1, p.0, p.1, th * 0.45, [0.6, 0.9, 1.0, 0.9], ww, wh);
+                            prev = p;
+                        }
+                    }
                 }
             }
         }
@@ -1802,6 +2031,7 @@ impl App {
                 mark(v, p, sz + 0.5, [1.0, 0.6, 0.2, 0.95]);
             }
             let act_pt = match r.actuator {
+                Actuator::Clutch { joint } => self.grid.joint_world_points(joint).map(|(_, pb)| (pb, 1.5)),
                 Actuator::Valve { x, y } | Actuator::Spark { x, y } | Actuator::Injector { x, y, .. } => Some(((x as f32, y as f32), 0.7)),
                 Actuator::Heater { x, y, radius, .. } | Actuator::Pump { x, y, radius, .. } => Some(((x as f32, y as f32), radius as f32 + 0.7)),
                 Actuator::JointMotor { joint, .. } => self.grid.joint_world_points(joint).map(|(_, pb)| (pb, 1.5)),
@@ -1933,6 +2163,7 @@ fn cond_desc(s: &Sensor, mode: ThresholdMode, threshold: f32) -> String {
 
 fn rule_desc(r: &AutomationRule) -> String {
     let act = match r.actuator {
+        Actuator::Clutch { joint } => format!("CLUTCH J{joint}"),
         Actuator::Valve { .. } => "VALVE".to_string(),
         Actuator::Heater { power_watts, .. } => format!("HEAT{:.1}K", power_watts / 1000.0),
         Actuator::Pump { .. } => "FAN".to_string(),
@@ -2401,6 +2632,18 @@ const GUIDE: &[(&str, &[&str])] = &[
             "- INJECTOR (PETROL): WINDOW 10 -> 160, NOZZLE 4 MM2, PRESSURE 3 BAR, AND GATE RPM BELOW 300.  SPARK: WINDOW 330 -> 355.",
             "- STARTER: SENSOR RPM, BELOW 40, ACTUATOR MOTOR 60 RPM / 20000 NM, AND GATE TIME BELOW 8 S. CLICK FLYWHEEL, ITS PIN, THEN ANYWHERE. (OR SWITCH THE RULE ON/OFF BY HAND.)",
             "CLICK ANY NUMBER NEXT TO A SLIDER TO TYPE IT EXACTLY. IF YOUR 0 DEG IS ELSEWHERE, WATCH THE PISTON AND SHIFT ALL WINDOWS. AN AND GATE ON RPM LIMITS THE SPEED.",
+        ],
+    ),
+    (
+        "MORE MACHINES: GEARS, BELTS, RACKS, SPRINGS",
+        &[
+            "JOINT TAB HAS TRANSMISSIONS. EACH WHEEL NEEDS ITS OWN PIN (AXLE) FIRST.",
+            "- GEAR: CLICK WHEEL 1, THEN WHEEL 2. MESHING GEARS TURN OPPOSITE WAYS; SMALL DRIVES BIG = SLOWER BUT STRONGER.",
+            "- BELT: SAME BUT SAME DIRECTION, WHEELS CAN BE FAR APART (PULLEYS, CHAINS).",
+            "- RACK: CLICK THE WHEEL, THEN THE RACK WHERE THEY TOUCH. PUT THE RACK ON A SLIDE: ROTATION BECOMES A LINE (JACK, STEERING, LIFT).",
+            "- SPRING: CLICK TWO POINTS. STIFFNESS AND DAMPING ARE SET IN THE PANEL.",
+            "- CLUTCH (AUTO TAB ACTUATOR): ENGAGE A GEAR/BELT/RACK BY A RULE, E.G. WHEN ENGINE RPM IS ABOVE 200.",
+            "TRY MENU > DEMO: GEARS AND MECHANISMS. ENGINE IDEA: BELT FROM THE FLYWHEEL TO A WHEEL, CLUTCH ON RPM.",
         ],
     ),
     (
