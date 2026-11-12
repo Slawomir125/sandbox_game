@@ -747,6 +747,21 @@ impl Grid {
         }
     }
 
+    /// Ustawia skład i temperaturę gazu w komórce gazowej (sceny startowe,
+    /// np. kocioł z parą pod ciśnieniem). `gas` — gęstości gatunków [kg/m³].
+    pub fn set_gas_state(&mut self, x: usize, y: usize, gas: GasState, t: f32) {
+        let i = self.idx(x, y);
+        if !properties(self.material[i]).is_gas {
+            return;
+        }
+        self.gas[i] = gas;
+        self.temperature[i] = t;
+        let p = self.cell_gas_pressure(i) as f32;
+        self.pressure[i] = p;
+        self.pressure_solved[i] = p;
+        self.wake_cell(x, y);
+    }
+
     pub fn set_temperature(&mut self, x: usize, y: usize, t: f32) {
         self.wake_cell(x, y);
         let i = self.idx(x, y);

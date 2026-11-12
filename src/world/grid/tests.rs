@@ -3092,3 +3092,94 @@ fn accept_engine_drives_machine_through_clutch() {
     assert!(machine_before_first_fire < 0.5, "machine idle while the starter cranks (clutch open)");
     assert!(engaged_ticks > 200, "clutch engages and the engine drives the machine");
 }
+
+
+
+fn max_t_in(g: &Grid, x0: usize, x1: usize, y0: usize, y1: usize) -> f32 {
+    (x0..x1).flat_map(|x| (y0..y1).map(move |y| (x, y))).filter(|&(x, y)| g.gas_open(g.idx(x, y))).map(|(x, y)| g.temperature_at(x, y)).fold(0.0f32, f32::max)
+}
+
+/// V2 (90°): zapalają oba cylindry, wał kręci się bez rozrusznika.
+#[test]
+#[ignore]
+fn accept_v2_runs() {
+    let mut sc = crate::scenes::engine_v2();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let (mut fires, mut hot) = ([0usize; 2], [false; 2]);
+    let mut tail = Vec::new();
+    for t in 0..900 {
+        g.step(1.0 / 60.0);
+        for (k, (x0, x1, y0, y1)) in [(111usize, 131usize, 135usize, 180usize), (65, 101, 190, 210)].into_iter().enumerate() {
+            let h = max_t_in(g, x0, x1, y0, y1) > 1800.0;
+            if h && !hot[k] { fires[k] += 1; }
+            hot[k] = h;
+        }
+        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        if t >= 600 { tail.push(rpm); }
+        if t % 150 == 149 { println!("t={t} rpm={rpm:.0} fires={fires:?}"); }
+    }
+    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+    println!("V2 fires {fires:?} tail rpm {mean:.0}");
+    assert!(fires[0] >= 3 && fires[1] >= 3, "both cylinders fire: {fires:?}");
+    assert!(mean > 100.0, "runs without starter: {mean}");
+}
+
+/// Sprężarka: silnik przez sprzęgło pompuje powietrze do zbiornika.
+#[test]
+#[ignore]
+fn accept_compressor_fills_tank() {
+    let mut sc = crate::scenes::engine_compressor();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let mut p_max = 0.0f32;
+    for t in 0..1200 {
+        g.step(1.0 / 60.0);
+        let p = g.absolute_pressure_at(200, 70) / 1e5;
+        p_max = p_max.max(p);
+        if t % 150 == 149 {
+            let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+            let pump_rpm = g.body_kinematics(2).map(|k| k.3 * 60.0 / std::f32::consts::TAU).unwrap_or(0.0);
+            println!("t={t} engine {rpm:.0} rpm compressor {pump_rpm:.0} rpm tank {p:.2} bar {:.0} K", g.temperature_at(200, 70));
+        }
+    }
+    let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+    let p_end = g.absolute_pressure_at(200, 70) / 1e5;
+    println!("tank max {p_max:.2} bar, end {p_end:.2} bar, engine {rpm:.0} rpm");
+    assert!(p_max > 3.0 && p_end > 3.0, "compressor fills the tank: max {p_max:.2}, end {p_end:.2} bar");
+    assert!(rpm > 150.0, "engine survives the compressor load: {rpm:.0} rpm");
+}
+
+/// Maszyna parowa: pracuje na parze z kotła po wyłączeniu rozruchu.
+#[test]
+#[ignore]
+fn accept_steam_engine_runs() {
+    let mut sc = crate::scenes::steam_engine();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let mut tail = Vec::new();
+    for t in 0..900 {
+        g.step(1.0 / 60.0);
+        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        if t >= 600 { tail.push(rpm); }
+        if t % 150 == 149 { println!("t={t} rpm={rpm:.0} boiler {:.2} bar", g.absolute_pressure_at(80, 50) / 1e5); }
+    }
+    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+    let min = tail.iter().copied().fold(f32::MAX, f32::min);
+    println!("steam tail rpm mean {mean:.0} min {min:.0}");
+    assert!(mean > 50.0 && min > 20.0, "steam keeps the engine running: mean {mean}, min {min}");
+}
+
+/// Wiatrak: dmuchawa rozkręca wirnik, pasek ×4 kręci kołem roboczym.
+#[test]
+#[ignore]
+fn accept_windmill_spins() {
+    let (mut g, _) = crate::scenes::windmill_demo();
+    for _ in 0..600 {
+        g.step(1.0 / 60.0);
+    }
+    let (wr, wp) = (omega(&g, 0), omega(&g, 1));
+    println!("rotor {:.1} rpm pulley {:.1} rpm", wr * 60.0 / std::f32::consts::TAU, wp * 60.0 / std::f32::consts::TAU);
+    assert!(wr.abs() * 60.0 / std::f32::consts::TAU > 3.0, "wind turns the rotor");
+    assert!((wp - 4.0 * wr).abs() < 0.05 * wp.abs().max(0.1), "belt multiplies speed x4");
+}

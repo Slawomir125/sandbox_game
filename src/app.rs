@@ -410,7 +410,7 @@ impl App {
     pub(crate) fn load_arg(&mut self, arg: &str) {
         match arg {
             "otto" => self.load_engine(false),
-            "inline4" | "clutch" => self.load_demo(arg),
+            "inline4" | "clutch" | "v2" | "compressor" | "steam" | "windmill" => self.load_demo(arg),
             "gears" => {
                 let (g, cam) = scenes::mechanisms_demo();
                 self.set_world(g, cam);
@@ -432,8 +432,18 @@ impl App {
     }
 
     fn load_demo(&mut self, which: &str) {
+        if which == "windmill" {
+            let (g, cam) = scenes::windmill_demo();
+            self.set_world(g, cam);
+            self.show_joints = true;
+            self.say("WINDMILL: FANS BLOW ON THE LOWER BLADES, BELT X4 TO THE WORK WHEEL");
+            return;
+        }
         let (sc, msg) = match which {
             "inline4" => (scenes::engine_inline4(), "INLINE-4: FOUR CYLINDERS ON A CHAINED CRANKSHAFT, FIRING ORDER 1-3-4-2"),
+            "v2" => (scenes::engine_v2(), "V2 (90 DEG L-TWIN): VERTICAL + HORIZONTAL CYLINDER ON ONE CRANK PIN"),
+            "compressor" => (scenes::engine_compressor(), "ENGINE + AIR COMPRESSOR: BELT 2:1, CLUTCH WHEN RPM > 200 AND TANK < 4 BAR"),
+            "steam" => (scenes::steam_engine(), "STEAM ENGINE: BOILER HEATER ON BELOW 5 BAR, STEAM CUT-OFF AT 70 DEG"),
             _ => (scenes::engine_with_clutch(), "ENGINE + CLUTCH: BELT TO A LOADED WHEEL ENGAGES ABOVE 220 RPM"),
         };
         let fly = sc.flywheel;
@@ -1165,6 +1175,17 @@ impl App {
                     self.load_demo("clutch");
                     self.menu = None;
                 }
+                for (key, label) in [
+                    ("v2", "DEMO: V2 ENGINE"),
+                    ("steam", "DEMO: STEAM ENGINE"),
+                    ("compressor", "DEMO: ENGINE + AIR COMPRESSOR"),
+                    ("windmill", "DEMO: WINDMILL"),
+                ] {
+                    if ui.button(label, false) {
+                        self.load_demo(key);
+                        self.menu = None;
+                    }
+                }
                 if ui.button("DEMO: GEARS AND MECHANISMS", false) {
                     let (g, cam) = scenes::mechanisms_demo();
                     self.set_world(g, cam);
@@ -1846,6 +1867,11 @@ impl App {
         }
         if ui.button("ENGINE DRIVING A MACHINE", false) {
             self.load_demo("clutch");
+        }
+        for (key, label) in [("v2", "V2 ENGINE"), ("steam", "STEAM ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL")] {
+            if ui.button(label, false) {
+                self.load_demo(key);
+            }
         }
         if ui.button("GEARS AND MECHANISMS", false) {
             let (g, cam) = scenes::mechanisms_demo();
@@ -2673,6 +2699,15 @@ const GUIDE: &[(&str, &[&str])] = &[
             "- CLUTCH (AUTO TAB ACTUATOR): ENGAGE A GEAR/BELT/RACK BY A RULE, E.G. WHEN ENGINE RPM IS ABOVE 200.",
             "TRY MENU > DEMO: GEARS AND MECHANISMS, DEMO: ENGINE DRIVING A MACHINE (BELT + CLUTCH ABOVE 220 RPM) AND DEMO: INLINE-4.",
             "INLINE-4 RECIPE: 4 CYLINDERS, EACH WITH ITS OWN CRANK WHEEL, WHEELS CHAINED 1:1 (BELT). CRANK PINS 0/180/180/0 DEG, TIMING WINDOWS SHIFTED BY 0/540/180/360 DEG (FIRING ORDER 1-3-4-2).",
+        ],
+    ),
+    (
+        "MORE DEMOS: V2, STEAM, COMPRESSOR, WINDMILL",
+        &[
+            "V2: TWO CYLINDERS AT 90 DEG ON ONE CRANK PIN (VERTICAL + HORIZONTAL). THE SECOND CYLINDER'S TIMING WINDOWS ARE SHIFTED BY 270 DEG.",
+            "STEAM ENGINE: NO FUEL - A WATER BOILER, HEATERS AT THE WATER SURFACE SWITCHED BY A PRESSURE RULE, A STEAM PIPE TO THE INTAKE. INTAKE OPEN 0-70 DEG (CUT-OFF), EXHAUST 180-350 DEG, EVERY REVOLUTION.",
+            "AIR COMPRESSOR: A SECOND CYLINDER WITHOUT FUEL, DRIVEN BY THE ENGINE THROUGH A 2:1 BELT AND A CLUTCH RULE. INTAKE ON THE DOWN STROKE, OUTLET TO THE TANK AT THE TOP. LIQUIDS CANNOT BE PUMPED BY A PISTON YET - ONLY GAS.",
+            "WINDMILL: A FAN ACTUATOR BLOWS THROUGH A DUCT ONTO A BLADED ROTOR; A 1:4 BELT SPEEDS UP THE WORK PULLEY.",
         ],
     ),
     (

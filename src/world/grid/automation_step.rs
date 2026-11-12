@@ -115,11 +115,17 @@ impl Grid {
                 if targets.is_empty() {
                     return;
                 }
-                let power_per_cell = power_watts / targets.len() as f32;
-                for i in targets {
-                    let c = self.cell_heat_capacity(i) as f32;
-                    if c > 0.0 {
-                        self.temperature[i] += power_per_cell * dt / c;
+                // Energia rozłożona wg pojemności cieplnej: wszystkie komórki w
+                // zasięgu ogrzewają się o to samo ΔT (wcześniej równa moc na
+                // komórkę przegrzewała gaz — mała pojemność — do ~1400 K).
+                let caps: Vec<f64> = targets.iter().map(|&i| self.cell_heat_capacity(i)).collect();
+                let total: f64 = caps.iter().sum();
+                if total > 0.0 {
+                    let dtemp = (power_watts as f64 * dt as f64 / total) as f32;
+                    for (k, &i) in targets.iter().enumerate() {
+                        if caps[k] > 0.0 {
+                            self.temperature[i] += dtemp;
+                        }
                     }
                 }
             }
