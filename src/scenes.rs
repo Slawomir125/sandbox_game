@@ -80,12 +80,28 @@ pub fn engine_diesel() -> EngineScene {
     build_engine(Ignition::Compression)
 }
 
-pub fn build_engine(ignition: Ignition) -> EngineScene {
-    let mut g = Grid::new(WORLD_W, WORLD_H);
+/// Części jednego cylindra (moduł silnika).
+pub struct CylinderParts {
+    pub flywheel: usize,
+    pub piston: usize,
+    pub crank_joint: usize,
+}
+
+/// Okno kątowe przesunięte o fazę cyklu (zawija w 720°).
+fn shifted(from: f32, to: f32, phase: f32) -> ThresholdMode {
+    ThresholdMode::Window { from: (from + phase).rem_euclid(720.0), to: (to + phase).rem_euclid(720.0) }
+}
+
+/// Moduł cylindra: tuleja, głowica z zaworami i kanałami, układ paliwowy,
+/// tarcza korby z czopem, tłok z korbowodem i reguły rozrządu ("ECU").
+/// `dx` — przesunięcie w poziomie [komórki], `crank_deg` — położenie czopu
+/// korby względem GMP przy kącie tarczy 0, `cycle_deg` — faza w cyklu 720°
+/// (kolejność zapłonów w silniku wielocylindrowym).
+pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, ignition: Ignition) -> CylinderParts {
     let steel = Material::SteelPipe;
-    for x in 0..WORLD_W {
-        g.set_material(x, WORLD_H - 1, Material::Wall);
-    }
+    let ox = |x: usize| (x as isize + dx) as usize;
+    let bx0: usize = ox(BORE_X0);
+    let cx = CX + dx as f32;
 
     // Tłok w GMP: górna krawędź na y = 150.
     let tdc_pin_y = CY - CRANK_R - ROD_L; // 152
@@ -102,25 +118,25 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
     let head_top = head_bottom - 3;
 
     // Ścianki cylindra (3 komórki grubości) od głowicy do dołu tulei.
-    rect(&mut g, BORE_X0 - 3, head_top, BORE_X0 - 1, 181, steel);
-    rect(&mut g, BORE_X0 + BORE_W, head_top, BORE_X0 + BORE_W + 2, 181, steel);
+    rect(g, bx0 - 3, head_top, bx0 - 1, 181, steel);
+    rect(g, bx0 + BORE_W, head_top, bx0 + BORE_W + 2, 181, steel);
     // Głowica.
-    rect(&mut g, BORE_X0 - 3, head_top, BORE_X0 + BORE_W + 2, head_bottom, steel);
+    rect(g, bx0 - 3, head_top, bx0 + BORE_W + 2, head_bottom, steel);
 
     // Zawory (grupy przez całą grubość głowicy) i kanały do atmosfery.
-    let intake_x = (BORE_X0 + 2, BORE_X0 + 5);
-    let exhaust_x = (BORE_X0 + 14, BORE_X0 + 17);
-    rect(&mut g, intake_x.0, head_top, intake_x.1, head_bottom, Material::Valve);
-    rect(&mut g, exhaust_x.0, head_top, exhaust_x.1, head_bottom, Material::Valve);
+    let intake_x = (bx0 + 2, bx0 + 5);
+    let exhaust_x = (bx0 + 14, bx0 + 17);
+    rect(g, intake_x.0, head_top, intake_x.1, head_bottom, Material::Valve);
+    rect(g, exhaust_x.0, head_top, exhaust_x.1, head_bottom, Material::Valve);
     let duct_top = 100;
     for (x0, x1) in [intake_x, exhaust_x] {
-        rect(&mut g, x0 - 1, duct_top, x0 - 1, head_top - 1, steel);
-        rect(&mut g, x1 + 1, duct_top, x1 + 1, head_top - 1, steel);
+        rect(g, x0 - 1, duct_top, x0 - 1, head_top - 1, steel);
+        rect(g, x1 + 1, duct_top, x1 + 1, head_top - 1, steel);
     }
 
     // Zapłon: świeca w głowicy (Otto) albo świeca żarowa + wtryskiwacz w
     // głowicy (Diesel).
-    let plug = (BORE_X0 + 9, head_bottom);
+    let plug = (bx0 + 9, head_bottom);
     let mut fuel_tank_material = Material::Gasoline;
     let injector;
     match ignition {
@@ -132,7 +148,7 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         Ignition::Compression => {
             fuel_tank_material = Material::Diesel;
             // Wtryskiwacz w głowicy nad komorą, zasilanie od góry.
-            injector = (BORE_X0 + 10, head_bottom);
+            injector = (bx0 + 10, head_bottom);
         }
     }
     g.set_material(injector.0, injector.1, Material::Injector);
@@ -160,14 +176,14 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
     }
     // Zbiornik 8×10 z odpowietrzeniem w pokrywie.
     let (tx0, tx1, ty0, ty1) = (supply_x - 7, supply_x, 70usize, 79usize);
-    rect(&mut g, tx0 - 1, ty0 - 1, tx1 + 1, ty0 - 1, steel);
+    rect(g, tx0 - 1, ty0 - 1, tx1 + 1, ty0 - 1, steel);
     g.set_material(tx0, ty0 - 1, Material::Empty); // odpowietrzenie
-    rect(&mut g, tx0 - 1, ty0, tx0 - 1, ty1 + 1, steel);
-    rect(&mut g, tx1 + 1, ty0, tx1 + 1, ty1 + 1, steel);
+    rect(g, tx0 - 1, ty0, tx0 - 1, ty1 + 1, steel);
+    rect(g, tx1 + 1, ty0, tx1 + 1, ty1 + 1, steel);
     for x in tx0 - 1..tx1 {
         g.set_material(x, ty1 + 1, steel);
     }
-    rect(&mut g, tx0, ty0, tx1, ty1, fuel_tank_material);
+    rect(g, tx0, ty0, tx1, ty1, fuel_tank_material);
     for y in ty1 + 1..=supply_y {
         g.set_material(supply_x, y, fuel_tank_material);
     }
@@ -175,15 +191,15 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
     // Koło zamachowe z czopem korby: tarcza R = 14 komórek.
     let mut fly_cells = Vec::new();
     for wy in (CY as i32 - 15)..=(CY as i32 + 15) {
-        for wx in 104..=137i32 {
-            let (dx, dy) = (wx as f32 - CX, wy as f32 - CY);
-            if dx * dx + dy * dy <= 14.0 * 14.0 {
+        for wx in (cx as i32 - 17)..=(cx as i32 + 17) {
+            let (ddx, ddy) = (wx as f32 - cx, wy as f32 - CY);
+            if ddx * ddx + ddy * ddy <= 14.0 * 14.0 {
                 fly_cells.push(RotatingBodyCellSpec { dx: wx, dy: wy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
             }
         }
     }
     let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("koło zamachowe");
-    let crank_joint = g.add_revolute_joint(None, flywheel, (CX, CY), None, CRANK_LOAD_NM).expect("łożysko wału");
+    let crank_joint = g.add_revolute_joint(None, flywheel, (cx, CY), None, CRANK_LOAD_NM).expect("łożysko wału");
 
     // Tłok 20×4 komórki, środek masy na sworzniu.
     let mut piston_cells = Vec::new();
@@ -192,36 +208,30 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
             piston_cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
         }
     }
+    // Czop korby przesunięty o `crank_deg`; tłok tam, gdzie wypada korbowód.
+    let c = crank_deg.to_radians();
+    let pin = (cx + CRANK_R * c.sin(), CY - CRANK_R * c.cos());
+    let piston_pin_y = pin.1 - (ROD_L * ROD_L - (pin.0 - cx).powi(2)).sqrt();
     let piston = g
-        .spawn_rotating_body(BORE_X0 as f32, tdc_pin_y - 1.5, piston_cells)
+        .spawn_rotating_body(bx0 as f32, piston_pin_y - 1.5, piston_cells)
         .expect("tłok");
-    g.add_prismatic_joint(None, piston, (CX, tdc_pin_y), (0.0, 1.0), None, 300.0).expect("prowadnica tłoka");
-    g.add_distance_joint(Some(flywheel), (CX, CY - CRANK_R), piston, (CX, tdc_pin_y)).expect("korbowód");
+    g.add_prismatic_joint(None, piston, (cx, piston_pin_y), (0.0, 1.0), None, 300.0).expect("prowadnica tłoka");
+    g.add_distance_joint(Some(flywheel), pin, piston, (cx, piston_pin_y)).expect("korbowód");
 
     // ECU.
     let angle = Sensor::BodyAngle { body: flywheel, period_deg: 720.0 };
     let rpm = Sensor::BodyRpm { body: flywheel };
     let governor = Some(Gate { sensor: rpm, threshold: MAX_RPM, mode: ThresholdMode::ActivateBelow });
-    let starter_rule = 0;
-    g.add_automation_rule(rule(
-        rpm,
-        ThresholdMode::ActivateBelow,
-        40.0,
-        Actuator::JointMotor { joint: crank_joint, speed_rad_s: 6.0, max_torque: 20_000.0 },
-        // Rozrusznik tylko przez pierwsze 8 s (jak przytrzymany kluczyk) —
-        // potem zdławiony albo bez paliwa silnik naprawdę staje.
-        Some(Gate { sensor: Sensor::Time, threshold: 8.0, mode: ThresholdMode::ActivateBelow }),
-    ));
     g.add_automation_rule(rule(
         angle,
-        ThresholdMode::Window { from: 700.0, to: 200.0 },
+        shifted(700.0, 200.0, cycle_deg),
         0.0,
         Actuator::Valve { x: intake_x.0, y: head_bottom },
         None,
     ));
     g.add_automation_rule(rule(
         angle,
-        ThresholdMode::Window { from: 500.0, to: 20.0 },
+        shifted(500.0, 20.0, cycle_deg),
         0.0,
         Actuator::Valve { x: exhaust_x.0, y: head_bottom },
         None,
@@ -230,7 +240,7 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         Ignition::Spark => {
             g.add_automation_rule(rule(
                 angle,
-                ThresholdMode::Window { from: 10.0, to: 160.0 },
+                shifted(10.0, 160.0, cycle_deg),
                 0.0,
                 // 4 mm²: ok. stechiometryczna mieszanka w cylindrze (1 mm² dawało
                 // φ ≈ 0,3 — zbyt ubogo, płomień od iskry gasł).
@@ -239,7 +249,7 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
             ));
             g.add_automation_rule(rule(
                 angle,
-                ThresholdMode::Window { from: 330.0, to: 355.0 },
+                shifted(330.0, 355.0, cycle_deg),
                 0.0,
                 Actuator::Spark { x: plug.0, y: plug.1 },
                 None,
@@ -248,7 +258,7 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         Ignition::Compression => {
             g.add_automation_rule(rule(
                 angle,
-                ThresholdMode::Window { from: 345.0, to: 380.0 },
+                shifted(345.0, 380.0, cycle_deg),
                 0.0,
                 Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 0.3, rail_pressure_bar: 400.0 },
                 governor,
@@ -265,8 +275,87 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
         }
     }
 
-    EngineScene { grid: g, flywheel, piston, crank_joint, starter_rule, camera: (0, 80) }
+    CylinderParts { flywheel, piston, crank_joint }
 }
+
+/// Rozrusznik: silnik przegubu wału poniżej 40 obr/min, tylko przez
+/// pierwsze 8 s (jak przytrzymany kluczyk). Zwraca indeks reguły.
+fn add_starter(g: &mut Grid, flywheel: usize, crank_joint: usize, torque: f32) -> usize {
+    g.add_automation_rule(rule(
+        Sensor::BodyRpm { body: flywheel },
+        ThresholdMode::ActivateBelow,
+        40.0,
+        Actuator::JointMotor { joint: crank_joint, speed_rad_s: 6.0, max_torque: torque },
+        Some(Gate { sensor: Sensor::Time, threshold: 8.0, mode: ThresholdMode::ActivateBelow }),
+    ));
+    g.automation_rules().len() - 1
+}
+
+fn engine_world() -> Grid {
+    let mut g = Grid::new(WORLD_W, WORLD_H);
+    for x in 0..WORLD_W {
+        g.set_material(x, WORLD_H - 1, Material::Wall);
+    }
+    g
+}
+
+pub fn build_engine(ignition: Ignition) -> EngineScene {
+    let mut g = engine_world();
+    let starter_rule = 0;
+    // Rozrusznik jako reguła 0 (testy go usuwają) — przegub powstaje w module,
+    // więc najpierw moduł, potem reguła przeniesiona na początek listy.
+    let parts = build_cylinder(&mut g, 0, 0.0, 0.0, ignition);
+    let mut rules: Vec<AutomationRule> = g.automation_rules().to_vec();
+    while !g.automation_rules().is_empty() {
+        g.remove_automation_rule(0);
+    }
+    add_starter(&mut g, parts.flywheel, parts.crank_joint, 20_000.0);
+    for r in rules.drain(..) {
+        g.add_automation_rule(r);
+    }
+    EngineScene { grid: g, flywheel: parts.flywheel, piston: parts.piston, crank_joint: parts.crank_joint, starter_rule, camera: (0, 80) }
+}
+
+/// Rzędowy silnik 4-cylindrowy z tych samych modułów: tarcze korb
+/// sprzężone 1:1 łańcuchem (wał korbowy), czopy 0°/180°/180°/0°, kolejność
+/// zapłonów 1-3-4-2 (fazy cyklu 0/540/180/360).
+pub fn engine_inline4() -> EngineScene {
+    let mut g = engine_world();
+    let layout = [(-45isize, 0.0f32, 0.0f32), (-15, 180.0, 540.0), (15, 180.0, 180.0), (45, 0.0, 360.0)];
+    let parts: Vec<CylinderParts> = layout.iter().map(|&(dx, crank, cycle)| build_cylinder(&mut g, dx, crank, cycle, Ignition::Spark)).collect();
+    for w in parts.windows(2) {
+        g.add_gear_joint(w[0].flywheel, w[1].flywheel, 1.0).expect("łańcuch wału");
+    }
+    let starter_rule = add_starter(&mut g, parts[0].flywheel, parts[0].crank_joint, 60_000.0);
+    EngineScene { grid: g, flywheel: parts[0].flywheel, piston: parts[0].piston, crank_joint: parts[0].crank_joint, starter_rule, camera: (0, 80) }
+}
+
+/// Silnik napędzający maszynę: jednocylindrowy Otto + pasek z koła
+/// zamachowego do obciążonego koła roboczego, sprzęgany regułą CLUTCH
+/// powyżej 220 obr/min (rozłącza się, gdy obroty spadną).
+pub fn engine_with_clutch() -> EngineScene {
+    let mut sc = build_engine(Ignition::Spark);
+    let g = &mut sc.grid;
+    let mut cells = Vec::new();
+    let (mx, my, r) = (200i32, 200i32, 18i32);
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if dx * dx + dy * dy <= r * r {
+                let m = if dx * dx + dy * dy >= (r - 2) * (r - 2) || dx.abs() <= 1 || dy.abs() <= 1 { Material::Iron } else { Material::Aluminium };
+                cells.push(RotatingBodyCellSpec { dx: mx + dx, dy: my + dy, material: m, temperature: 293.15, fuel_fraction: 0.0 });
+            }
+        }
+    }
+    let machine = g.spawn_rotating_body(0.0, 0.0, cells).expect("koło robocze");
+    g.add_revolute_joint(None, machine, (mx as f32, my as f32), None, 400.0).expect("oś maszyny");
+    let ratio = g.body_radius_cells(sc.flywheel) / g.body_radius_cells(machine);
+    let belt = g.add_gear_joint(sc.flywheel, machine, ratio).expect("pasek");
+    g.set_joint_engaged(belt, false);
+    g.add_automation_rule(rule(Sensor::BodyRpm { body: sc.flywheel }, ThresholdMode::ActivateAbove, 220.0, Actuator::Clutch { joint: belt }, None));
+    sc
+}
+
+
 
 /// Rozmiar świata piaskownicy (bez sceny referencyjnej).
 pub const SANDBOX_W: usize = 480;

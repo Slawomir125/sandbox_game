@@ -3030,3 +3030,65 @@ fn mechanisms_demo_works() {
     assert!(g.temperature.iter().all(|t| t.is_finite()));
 }
 
+
+/// Rzędowa czwórka: każdy cylinder zapala, wał kręci się bez rozrusznika
+/// (wolny, --ignored).
+#[test]
+#[ignore]
+fn accept_inline4_runs() {
+    let mut sc = crate::scenes::engine_inline4();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let bores = [66usize, 96, 126, 156];
+    let mut fires = [0usize; 4];
+    let mut hot = [false; 4];
+    let mut rpm_tail = Vec::new();
+    let t0 = std::time::Instant::now();
+    for t in 0..900 {
+        g.step(1.0 / 60.0);
+        for (k, &bx) in bores.iter().enumerate() {
+            let tmax = (bx..bx + 20).flat_map(|x| (135..180).map(move |y| (x, y))).filter(|&(x, y)| g.gas_open(g.idx(x, y))).map(|(x, y)| g.temperature_at(x, y)).fold(0.0f32, f32::max);
+            let h = tmax > 1800.0;
+            if h && !hot[k] { fires[k] += 1; }
+            hot[k] = h;
+        }
+        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        if t >= 600 { rpm_tail.push(rpm); }
+        if t % 100 == 99 { println!("t={t} rpm={rpm:.0} fires={fires:?} [{:.0}s]", t0.elapsed().as_secs_f32()); }
+    }
+    let mean = rpm_tail.iter().sum::<f32>() / rpm_tail.len() as f32;
+    let min = rpm_tail.iter().copied().fold(f32::MAX, f32::min);
+    println!("fires per cylinder {fires:?}, tail rpm mean {mean:.0} min {min:.0}");
+    assert!(fires.iter().all(|&f| f >= 3), "every cylinder should fire: {fires:?}");
+    assert!(mean > 100.0 && min > 40.0, "crankshaft keeps turning without the starter: mean {mean}, min {min}");
+}
+
+/// Silnik z maszyną: sprzęgło łączy pasek dopiero powyżej 220 obr/min, a
+/// koło robocze kręci się razem z silnikiem (wolny, --ignored).
+#[test]
+#[ignore]
+fn accept_engine_drives_machine_through_clutch() {
+    let mut sc = crate::scenes::engine_with_clutch();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let machine = g.rotating_body_count() - 1;
+    let mut machine_before_first_fire = f32::MAX;
+    let mut engaged_ticks = 0;
+    for t in 0..900 {
+        g.step(1.0 / 60.0);
+        let w_e = g.body_kinematics(sc.flywheel).unwrap().3;
+        let w_m = g.body_kinematics(machine).unwrap().3;
+        if t == 60 {
+            machine_before_first_fire = w_m.abs();
+        }
+        if w_m.abs() > 1.0 {
+            engaged_ticks += 1;
+        }
+        if t % 100 == 99 {
+            println!("t={t} engine {:.0} rpm machine {:.0} rpm", w_e * 60.0 / std::f32::consts::TAU, w_m * 60.0 / std::f32::consts::TAU);
+        }
+    }
+    println!("machine spinning {engaged_ticks} of 900 ticks");
+    assert!(machine_before_first_fire < 0.5, "machine idle while the starter cranks (clutch open)");
+    assert!(engaged_ticks > 200, "clutch engages and the engine drives the machine");
+}

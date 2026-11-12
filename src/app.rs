@@ -410,6 +410,7 @@ impl App {
     pub(crate) fn load_arg(&mut self, arg: &str) {
         match arg {
             "otto" => self.load_engine(false),
+            "inline4" | "clutch" => self.load_demo(arg),
             "gears" => {
                 let (g, cam) = scenes::mechanisms_demo();
                 self.set_world(g, cam);
@@ -428,6 +429,19 @@ impl App {
     pub(crate) fn set_tab_view(&mut self, tab: Tab, view: ViewMode) {
         self.tab = tab;
         self.view = view;
+    }
+
+    fn load_demo(&mut self, which: &str) {
+        let (sc, msg) = match which {
+            "inline4" => (scenes::engine_inline4(), "INLINE-4: FOUR CYLINDERS ON A CHAINED CRANKSHAFT, FIRING ORDER 1-3-4-2"),
+            _ => (scenes::engine_with_clutch(), "ENGINE + CLUTCH: BELT TO A LOADED WHEEL ENGAGES ABOVE 220 RPM"),
+        };
+        let fly = sc.flywheel;
+        self.set_world(sc.grid, sc.camera);
+        self.selected_body = Some(fly);
+        self.probe = Probe::Body(fly);
+        self.show_joints = true;
+        self.say(msg);
     }
 
     fn load_engine(&mut self, diesel: bool) {
@@ -1143,6 +1157,14 @@ impl App {
                     self.load_engine(true);
                     self.menu = None;
                 }
+                if ui.button("DEMO: INLINE-4 ENGINE", false) {
+                    self.load_demo("inline4");
+                    self.menu = None;
+                }
+                if ui.button("DEMO: ENGINE DRIVING A MACHINE", false) {
+                    self.load_demo("clutch");
+                    self.menu = None;
+                }
                 if ui.button("DEMO: GEARS AND MECHANISMS", false) {
                     let (g, cam) = scenes::mechanisms_demo();
                     self.set_world(g, cam);
@@ -1818,6 +1840,12 @@ impl App {
         }
         if ui.button("DIESEL (COMPRESSION)", false) {
             self.load_engine(true);
+        }
+        if ui.button("INLINE-4 ENGINE", false) {
+            self.load_demo("inline4");
+        }
+        if ui.button("ENGINE DRIVING A MACHINE", false) {
+            self.load_demo("clutch");
         }
         if ui.button("GEARS AND MECHANISMS", false) {
             let (g, cam) = scenes::mechanisms_demo();
@@ -2643,7 +2671,8 @@ const GUIDE: &[(&str, &[&str])] = &[
             "- RACK: CLICK THE WHEEL, THEN THE RACK WHERE THEY TOUCH. PUT THE RACK ON A SLIDE: ROTATION BECOMES A LINE (JACK, STEERING, LIFT).",
             "- SPRING: CLICK TWO POINTS. STIFFNESS AND DAMPING ARE SET IN THE PANEL.",
             "- CLUTCH (AUTO TAB ACTUATOR): ENGAGE A GEAR/BELT/RACK BY A RULE, E.G. WHEN ENGINE RPM IS ABOVE 200.",
-            "TRY MENU > DEMO: GEARS AND MECHANISMS. ENGINE IDEA: BELT FROM THE FLYWHEEL TO A WHEEL, CLUTCH ON RPM.",
+            "TRY MENU > DEMO: GEARS AND MECHANISMS, DEMO: ENGINE DRIVING A MACHINE (BELT + CLUTCH ABOVE 220 RPM) AND DEMO: INLINE-4.",
+            "INLINE-4 RECIPE: 4 CYLINDERS, EACH WITH ITS OWN CRANK WHEEL, WHEELS CHAINED 1:1 (BELT). CRANK PINS 0/180/180/0 DEG, TIMING WINDOWS SHIFTED BY 0/540/180/360 DEG (FIRING ORDER 1-3-4-2).",
         ],
     ),
     (
