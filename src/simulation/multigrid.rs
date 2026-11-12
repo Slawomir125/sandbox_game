@@ -75,23 +75,26 @@ impl Level {
 
     fn finalize_diag(&mut self) {
         let (w, h) = (self.w, self.h);
-        for y in 0..h {
-            for x in 0..w {
+        let Level { unk, extra, kx, ky, diag, .. } = self;
+        let (unk, extra, kx, ky) = (&*unk, &*extra, &*kx, &*ky);
+        diag.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, dg) in row.iter_mut().enumerate() {
                 let i = y * w + x;
-                if !self.unk[i] {
-                    self.diag[i] = 1.0;
+                if !unk[i] {
+                    *dg = 1.0;
                     continue;
                 }
-                let mut d = self.extra[i] + self.kx[i] + self.ky[i];
+                let mut d = extra[i] + kx[i] + ky[i];
                 if x > 0 {
-                    d += self.kx[i - 1];
+                    d += kx[i - 1];
                 }
                 if y > 0 {
-                    d += self.ky[i - w];
+                    d += ky[i - w];
                 }
-                self.diag[i] = d.max(1e-30);
+                *dg = d.max(1e-30);
             }
-        }
+        });
+        let _ = h;
     }
 
     /// Σ k·x sąsiadów komórki i = (x, y) (bez dzielenia — x, y podane).
@@ -212,34 +215,49 @@ impl Multigrid {
             self.levels[li].resize(lw, lh);
             if li == 0 {
                 let l = &mut self.levels[0];
-                for i in 0..w * h {
-                    l.unk[i] = unk[i];
-                    l.extra[i] = extra[i] as f32;
-                    l.kx[i] = kx[i] as f32;
-                    l.ky[i] = ky[i] as f32;
-                }
+                let n = w * h;
+                l.unk[..n].copy_from_slice(&unk[..n]);
+                l.extra.par_iter_mut().zip(&extra[..n]).for_each(|(o, &v)| *o = v as f32);
+                l.kx.par_iter_mut().zip(&kx[..n]).for_each(|(o, &v)| *o = v as f32);
+                l.ky.par_iter_mut().zip(&ky[..n]).for_each(|(o, &v)| *o = v as f32);
             } else {
+                // Zbieranie od dzieci (równolegle po wierszach grubych) w tej
+                // samej kolejności sumowania co dawne rozpraszanie — wynik
+                // identyczny bit w bit.
                 let (fine, coarse) = self.levels.split_at_mut(li);
                 let f = &fine[li - 1];
                 let c = &mut coarse[0];
-                for fy in 0..f.h {
-                    for fx in 0..f.w {
-                        let fi = fy * f.w + fx;
-                        if !f.unk[fi] {
-                            continue;
+                let Level { unk: cu, extra: ce, kx: ckx, ky: cky, .. } = c;
+                cu.par_chunks_mut(lw)
+                    .zip(ce.par_chunks_mut(lw))
+                    .zip(ckx.par_chunks_mut(lw))
+                    .zip(cky.par_chunks_mut(lw))
+                    .enumerate()
+                    .for_each(|(cy, (((u_row, e_row), kx_row), ky_row))| {
+                        for cx in 0..lw {
+                            let (mut u, mut e, mut kxs, mut kys) = (false, 0.0f32, 0.0f32, 0.0f32);
+                            for fy in 2 * cy..(2 * cy + 2).min(f.h) {
+                                for fx in 2 * cx..(2 * cx + 2).min(f.w) {
+                                    let fi = fy * f.w + fx;
+                                    if !f.unk[fi] {
+                                        continue;
+                                    }
+                                    u = true;
+                                    e += f.extra[fi];
+                                    if fx + 1 < f.w && f.kx[fi] != 0.0 && fx % 2 == 1 {
+                                        kxs += f.kx[fi];
+                                    }
+                                    if fy + 1 < f.h && f.ky[fi] != 0.0 && fy % 2 == 1 {
+                                        kys += f.ky[fi];
+                                    }
+                                }
+                            }
+                            u_row[cx] = u;
+                            e_row[cx] = e;
+                            kx_row[cx] = kxs;
+                            ky_row[cx] = kys;
                         }
-                        let ci = (fy / 2) * lw + fx / 2;
-                        c.unk[ci] = true;
-                        c.extra[ci] += f.extra[fi];
-                        // Ścianka +x: między blokami → gruba ścianka; wewnątrz bloku znika.
-                        if fx + 1 < f.w && f.kx[fi] != 0.0 && fx % 2 == 1 {
-                            c.kx[ci] += f.kx[fi];
-                        }
-                        if fy + 1 < f.h && f.ky[fi] != 0.0 && fy % 2 == 1 {
-                            c.ky[ci] += f.ky[fi];
-                        }
-                    }
-                }
+                    });
             }
             self.levels[li].finalize_diag();
             let cells = self.levels[li].unk.iter().filter(|&&u| u).count();

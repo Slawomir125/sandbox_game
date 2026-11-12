@@ -980,8 +980,12 @@ impl Grid {
         // Tolerancja per komórka: tam, gdzie prawa strona jest ogromna (komora
         // spalania, wydmuch przy 10 bar), wystarcza błąd 1e-6 jej wartości;
         // w spokojnym gazie zostaje pełne 0,05 Pa.
+        // Tylko pełne komórki: w komórkach ciętych przez bryłę duża prawa
+        // strona pochodzi ze zmiany φ i luźniejsza tolerancja dawała tam
+        // skoki ciśnienia (setki barów przy brzegu koła zamachowego).
         for i in r0..r1 {
-            ps.wt[i] = 1.0 / tolerance.max(CELL_RELATIVE_RESIDUAL * ps.wt[i]);
+            let rel = if ps.phi[i] >= 0.99 && ps.phi_old[i] >= 0.99 { CELL_RELATIVE_RESIDUAL * ps.wt[i] } else { 0.0 };
+            ps.wt[i] = 1.0 / tolerance.max(rel);
         }
         let weighted_max = |ps: &PressureScratch| -> f64 { (r0..r1).map(|i| ps.r[i].abs() * ps.wt[i]).fold(0.0, f64::max) };
         // Prekondycjoner wielosiatkowy (patrz simulation::multigrid) na
@@ -1012,30 +1016,41 @@ impl Grid {
         }
         ps.mg_unk.clear();
         ps.mg_unk.resize(nl, false);
-        for y in by0..by1 {
-            for x in bx0..bx1 {
-                let i = y * w + x;
-                let li = (y - by0) * wl + (x - bx0);
-                ps.mg_unk[li] = ps.unknown[i];
-                if !ps.unknown[i] {
-                    ps.mg_extra[li] = 0.0;
-                    ps.mg_kx[li] = 0.0;
-                    ps.mg_ky[li] = 0.0;
-                    continue;
-                }
-                let kx = if x + 1 < bx1 { -ps.ax[i] } else { 0.0 };
-                let ky = if y + 1 < by1 { -ps.ay[i] } else { 0.0 };
-                let mut incident = -ps.ax[i] + if y + 1 < y1 { -ps.ay[i] } else { 0.0 };
-                if x > 0 {
-                    incident += -ps.ax[i - 1];
-                }
-                if y > y0 {
-                    incident += -ps.ay[i - w];
-                }
-                ps.mg_extra[li] = ps.adiag[i] - incident;
-                ps.mg_kx[li] = kx;
-                ps.mg_ky[li] = ky;
-            }
+        {
+            let PressureScratch { mg_unk, mg_extra, mg_kx, mg_ky, unknown, ax, ay, adiag, .. } = &mut *ps;
+            let (unknown, ax, ay, adiag) = (&*unknown, &*ax, &*ay, &*adiag);
+            mg_unk[..nl]
+                .par_chunks_mut(wl)
+                .zip(mg_extra[..nl].par_chunks_mut(wl))
+                .zip(mg_kx[..nl].par_chunks_mut(wl))
+                .zip(mg_ky[..nl].par_chunks_mut(wl))
+                .enumerate()
+                .for_each(|(ly, (((u_row, e_row), kx_row), ky_row))| {
+                    let y = by0 + ly;
+                    for lx in 0..wl {
+                        let x = bx0 + lx;
+                        let i = y * w + x;
+                        u_row[lx] = unknown[i];
+                        if !unknown[i] {
+                            e_row[lx] = 0.0;
+                            kx_row[lx] = 0.0;
+                            ky_row[lx] = 0.0;
+                            continue;
+                        }
+                        let kx = if x + 1 < bx1 { -ax[i] } else { 0.0 };
+                        let ky = if y + 1 < by1 { -ay[i] } else { 0.0 };
+                        let mut incident = -ax[i] + if y + 1 < y1 { -ay[i] } else { 0.0 };
+                        if x > 0 {
+                            incident += -ax[i - 1];
+                        }
+                        if y > y0 {
+                            incident += -ay[i - w];
+                        }
+                        e_row[lx] = adiag[i] - incident;
+                        kx_row[lx] = kx;
+                        ky_row[lx] = ky;
+                    }
+                });
         }
         {
             let PressureScratch { mg, mg_unk, mg_extra, mg_kx, mg_ky, .. } = &mut *ps;
@@ -1323,21 +1338,26 @@ impl Grid {
             .collect();
 
         // Podkroki wg CFL.
-        let mut max_vel = 0.0f32;
-        for y in y0..y1 {
-            for x in 0..=w {
-                if Self::u_face_active(&self.process_mask, w, x, y) && Self::u_face_open(&self.open_gas_scratch, w, x, y) {
-                    max_vel = max_vel.max(self.face_u[self.u_idx(x, y)].abs());
-                }
-            }
-        }
-        for y in y0..(y1 + 1).min(h + 1) {
-            for x in 0..w {
-                if Self::v_face_active(&self.process_mask, w, h, x, y) && Self::v_face_open(&self.open_gas_scratch, w, h, x, y) {
-                    max_vel = max_vel.max(self.face_v[self.v_idx(x, y)].abs());
-                }
-            }
-        }
+        let (pm, og, fu_all, fv_all) = (&self.process_mask, &self.open_gas_scratch, &self.face_u, &self.face_v);
+        let max_u = (y0..y1)
+            .into_par_iter()
+            .map(|y| {
+                (0..=w)
+                    .filter(|&x| Self::u_face_active(pm, w, x, y) && Self::u_face_open(og, w, x, y))
+                    .map(|x| fu_all[y * (w + 1) + x].abs())
+                    .fold(0.0f32, f32::max)
+            })
+            .reduce(|| 0.0, f32::max);
+        let max_v = (y0..(y1 + 1).min(h + 1))
+            .into_par_iter()
+            .map(|y| {
+                (0..w)
+                    .filter(|&x| Self::v_face_active(pm, w, h, x, y) && Self::v_face_open(og, w, h, x, y))
+                    .map(|x| fv_all[y * w + x].abs())
+                    .fold(0.0f32, f32::max)
+            })
+            .reduce(|| 0.0, f32::max);
+        let max_vel = max_u.max(max_v);
         // Transport z jednakowymi podkrokami dla wszystkich ścianek (CFL ≤
         // TRANSPORT_CFL). Próby wielotempowe (wolne ścianki raz na krok,
         // szybkie w podkrokach) zachowywały masę, ale strumień wolnej ścianki
@@ -1352,15 +1372,24 @@ impl Grid {
         let ye = yb;
         // Gatunki obecne gdziekolwiek w obszarze (łącznie z atmosferą za
         // brzegiem) — pozostałe pomijamy w strumieniach (zawsze zero).
-        let mut present = [false; NQ];
-        present[NS] = true;
-        for q in &self.pressure_scratch.state[ys * w..ye * w] {
-            for k in 0..NS {
-                if q[k] != 0.0 {
-                    present[k] = true;
+        let mut present = self.pressure_scratch.state[ys * w..ye * w]
+            .par_chunks(w)
+            .map(|row| {
+                let mut pr = [false; NQ];
+                for q in row {
+                    for k in 0..NS {
+                        pr[k] |= q[k] != 0.0;
+                    }
                 }
-            }
-        }
+                pr
+            })
+            .reduce(|| [false; NQ], |mut a, b| {
+                for k in 0..NQ {
+                    a[k] |= b[k];
+                }
+                a
+            });
+        present[NS] = true;
         for q in &amb {
             for k in 0..NS {
                 if q[k] != 0.0 {
@@ -1374,6 +1403,7 @@ impl Grid {
             if let Some(gpu) = self.gpu.as_mut() {
                 let ps = &mut self.pressure_scratch;
                 let cell: Vec<[f32; 4]> = (0..w * h)
+                    .into_par_iter()
                     .map(|i| {
                         [
                             ps.phi_old[i],
@@ -1635,39 +1665,41 @@ impl Grid {
                     prow[x] = (species::pressure(&g, t) / phi[i].max(PHI_MIN) as f64) as f32;
                 }
             });
-        let mut write = vec![false; (ye - ys) * w];
-        for y in ys..ye {
-            for x in 0..w {
-                write[(y - ys) * w + x] = self.open_gas_scratch[y * w + x] && touched(x, y);
-            }
-        }
-        for y in ys..ye {
-            for x in 0..w {
-                let i = y * w + x;
-                let k = (y - ys) * w + x;
-                if !write[k] {
-                    continue;
+        // Zapis (równolegle po wierszach). Szczyt ciśnienia (kumulowany do
+        // odczytu przez `step_destruction`) = ciśnienie z rozwiązania implicit
+        // — nie p* (źródła dodane "przy stałej objętości" dałyby sztuczny
+        // skok) ani ciśnienie z równania stanu po transporcie (przejściowe
+        // przestrzelenie linearyzacji). Detonacje zapisują swój szczyt same.
+        let ps = &self.pressure_scratch;
+        let og = &self.open_gas_scratch;
+        let pm = &self.process_mask;
+        let rows = ys * w..ye * w;
+        self.gas[rows.clone()]
+            .par_chunks_mut(w)
+            .zip(self.temperature[rows.clone()].par_chunks_mut(w))
+            .zip(self.pressure[rows.clone()].par_chunks_mut(w))
+            .zip(self.phi_prev[rows.clone()].par_chunks_mut(w))
+            .zip(self.pressure_peak[rows.clone()].par_chunks_mut(w))
+            .zip(self.pressure_solved[rows].par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(ly, (((((g_row, t_row), p_row), phi_row), peak_row), solved_row))| {
+                let y = ys + ly;
+                for x in 0..w {
+                    let i = y * w + x;
+                    if !(og[i] && pm[i]) {
+                        continue;
+                    }
+                    let k = ly * w + x;
+                    g_row[x] = new_gas[k];
+                    t_row[x] = new_t[k];
+                    p_row[x] = new_p[k];
+                    // Gaz zajmuje teraz geometrię po ruchu brył.
+                    phi_row[x] = ps.phi[i];
+                    let p_solved = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
+                    peak_row[x] = peak_row[x].max(p_solved as f32);
+                    solved_row[x] = if ps.unknown[i] { p_solved as f32 } else { new_p[k] };
                 }
-                self.gas[i] = new_gas[k];
-                self.temperature[i] = new_t[k];
-                self.pressure[i] = new_p[k];
-                // Gaz zajmuje teraz geometrię po ruchu brył.
-                self.phi_prev[i] = self.pressure_scratch.phi[i];
-                let ps = &self.pressure_scratch;
-                let p_solved = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
-                // Szczyt (kumulowany do odczytu przez `step_destruction`) =
-                // ciśnienie z rozwiązania implicit (uwzględnia rozprężanie w
-                // trakcie kroku). NIE wchodzą: stan przed krokiem (p*) —
-                // wolne źródła ciepła/masy dodane "przy stałej objętości"
-                // dałyby sztuczny skok — ani ciśnienie z równania stanu po
-                // transporcie, które przy dużych skokach zawiera przejściowe
-                // przestrzelenie z linearyzacji (gaszone w kolejnych krokach).
-                // Natychmiastowe detonacje zapisują swój szczyt same
-                // (`inject_blast`).
-                self.pressure_peak[i] = self.pressure_peak[i].max(p_solved as f32);
-                self.pressure_solved[i] = if ps.unknown[i] { p_solved as f32 } else { new_p[k] };
-            }
-        }
+            });
     }
 
     // ── 6. Dyfuzja gatunków ──────────────────────────────────────────────
