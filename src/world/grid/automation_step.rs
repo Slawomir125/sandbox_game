@@ -217,30 +217,39 @@ impl Grid {
         // sztucznych skoków ciśnienia (wcześniej otwarcie robiło w zaworze
         // prawie próżnię, a jej gwałtowne wypełnienie dawało ~30 bar).
         for i in group {
-            let (cx, cy) = (i % self.width, i / self.width);
             match (self.material[i], open) {
                 (Material::Valve, true) => {
-                    self.material[i] = Material::ValveOpen;
-                    if species::total_density(&self.gas[i]) <= 1e-9 {
-                        // Zawór nigdy nieotwarty (np. świeżo postawiony):
-                        // powietrze otoczenia w jego objętości.
-                        let p = self.ambient_pressure_row(cy as isize);
-                        self.gas[i] = species::air_state(p, self.temperature[i].max(1.0) as f64);
-                    }
                     self.fuel_fraction[i] = 0.0;
-                    self.phi_prev[i] = 1.0 - self.body_fraction[i];
-                    self.pressure[i] = self.cell_gas_pressure(i) as f32;
-                    self.pressure_solved[i] = self.pressure[i];
-                    self.wake_cell(cx, cy);
+                    self.open_valve_cell(i, Material::ValveOpen);
                 }
-                (Material::ValveOpen, false) => {
-                    self.material[i] = Material::Valve;
-                    self.set_cell_face_velocity(cx, cy, 0.0, 0.0);
-                    self.wake_cell(cx, cy);
-                }
+                (Material::ValveOpen, false) => self.close_valve_cell(i, Material::Valve),
                 _ => {}
             }
         }
+    }
+
+    /// Komórka zaworu staje się przepuszczająca (`open` — materiał otwarty).
+    pub(super) fn open_valve_cell(&mut self, i: usize, open: Material) {
+        let (cx, cy) = (i % self.width, i / self.width);
+        self.material[i] = open;
+        if species::total_density(&self.gas[i]) <= 1e-9 {
+            // Zawór nigdy nieotwarty (np. świeżo postawiony): powietrze
+            // otoczenia w jego objętości.
+            let p = self.ambient_pressure_row(cy as isize);
+            self.gas[i] = species::air_state(p, self.temperature[i].max(1.0) as f64);
+        }
+        self.phi_prev[i] = 1.0 - self.body_fraction[i];
+        self.pressure[i] = self.cell_gas_pressure(i) as f32;
+        self.pressure_solved[i] = self.pressure[i];
+        self.wake_cell(cx, cy);
+    }
+
+    /// Komórka zaworu staje się ścianą (gaz w niej zostaje jako kieszeń).
+    pub(super) fn close_valve_cell(&mut self, i: usize, closed: Material) {
+        let (cx, cy) = (i % self.width, i / self.width);
+        self.material[i] = closed;
+        self.set_cell_face_velocity(cx, cy, 0.0, 0.0);
+        self.wake_cell(cx, cy);
     }
 
     /// Gorące jądro zapłonu w gazie przy świecy: gaz doprowadzony do

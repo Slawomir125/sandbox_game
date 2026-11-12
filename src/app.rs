@@ -442,7 +442,7 @@ impl App {
         let (sc, msg) = match which {
             "inline4" => (scenes::engine_inline4(), "INLINE-4: FOUR CYLINDERS ON A CHAINED CRANKSHAFT, FIRING ORDER 1-3-4-2"),
             "v2" => (scenes::engine_v2(), "V2 (90 DEG L-TWIN): VERTICAL + HORIZONTAL CYLINDER ON ONE CRANK PIN"),
-            "compressor" => (scenes::engine_compressor(), "ENGINE + AIR COMPRESSOR: BELT 2:1, CLUTCH WHEN RPM > 200 AND TANK < 4 BAR"),
+            "compressor" => (scenes::engine_compressor(), "ENGINE + AIR COMPRESSOR: BELT 2:1, CHECK VALVES, CLUTCH WHEN RPM > 200 AND TANK < 4 BAR"),
             "steam" => (scenes::steam_engine(), "STEAM ENGINE: BOILER HEATER ON BELOW 5 BAR, STEAM CUT-OFF AT 70 DEG"),
             _ => (scenes::engine_with_clutch(), "ENGINE + CLUTCH: BELT TO A LOADED WHEEL ENGAGES ABOVE 220 RPM"),
         };
@@ -577,7 +577,7 @@ impl App {
             K::KeyR => {
                 self.brush.pump_dir = (self.brush.pump_dir + 1) % 4;
                 let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
-                self.say(format!("FAN DIRECTION: {d}"));
+                self.say(format!("FAN / CHECK VALVE DIRECTION: {d}"));
             }
             K::KeyW | K::ArrowUp => self.cam.1 -= 8,
             K::KeyS | K::ArrowDown => self.cam.1 += 8,
@@ -719,6 +719,22 @@ impl App {
 
     fn paint(&mut self, gx: isize, gy: isize, r: isize) {
         match self.brush.paint {
+            PaintKind::Material(Material::CheckValve) => {
+                // Kierunek przepływu z pędzla (R obraca), tylko dla nowych komórek
+                // (istniejący zawór w zasięgu zachowuje swój kierunek i stan).
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let (px, py) = (gx + dx, gy + dy);
+                        if dx * dx + dy * dy <= r * r && px >= 0 && py >= 0 && (px as usize) < self.grid.width && (py as usize) < self.grid.height {
+                            let (ux, uy) = (px as usize, py as usize);
+                            if !matches!(self.grid.material_at(ux, uy), Material::CheckValve | Material::CheckValveOpen) {
+                                self.grid.set_material(ux, uy, Material::CheckValve);
+                                self.grid.set_pump_direction(ux, uy, self.brush.pump_dir);
+                            }
+                        }
+                    }
+                }
+            }
             PaintKind::Material(m) => self.grid.paint_circle(gx, gy, r, m),
             PaintKind::Mash => {
                 self.grid.paint_liquid_mixture(gx, gy, r, composition::binary_mix(SubstanceId::Water, 0.7, SubstanceId::Ethanol))
@@ -1321,6 +1337,10 @@ impl App {
         if self.brush.paint == PaintKind::PumpPlace {
             let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
             ui.text(&format!("FAN BLOWS {d} (R ROTATES)"), COL_TEXT);
+        }
+        if self.brush.paint == PaintKind::Material(Material::CheckValve) {
+            let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
+            ui.text(&format!("CHECK VALVE LETS GAS FLOW {d} ONLY (R ROTATES). OPENS BY ITSELF AT 0.01 BAR, CLOSES ON BACKFLOW. LIGHT EDGE = OUTLET.", ), COL_TEXT);
         }
         ui.text("LMB PAINT  RMB HEAT  MMB BLAST", COL_DIM);
         ui.text("VALVE: OPENED/CLOSED BY RULES. SPARK/INJECT: FIRED BY RULES (AUTO TAB)", COL_DIM);
@@ -2706,7 +2726,8 @@ const GUIDE: &[(&str, &[&str])] = &[
         &[
             "V2: TWO CYLINDERS AT 90 DEG ON ONE CRANK PIN (VERTICAL + HORIZONTAL). THE SECOND CYLINDER'S TIMING WINDOWS ARE SHIFTED BY 270 DEG.",
             "STEAM ENGINE: NO FUEL - A WATER BOILER, HEATERS AT THE WATER SURFACE SWITCHED BY A PRESSURE RULE, A STEAM PIPE TO THE INTAKE. INTAKE OPEN 0-70 DEG (CUT-OFF), EXHAUST 180-350 DEG, EVERY REVOLUTION.",
-            "AIR COMPRESSOR: A SECOND CYLINDER WITHOUT FUEL, DRIVEN BY THE ENGINE THROUGH A 2:1 BELT AND A CLUTCH RULE. INTAKE ON THE DOWN STROKE, OUTLET TO THE TANK AT THE TOP. LIQUIDS CANNOT BE PUMPED BY A PISTON YET - ONLY GAS.",
+            "AIR COMPRESSOR: A SECOND CYLINDER WITHOUT FUEL, DRIVEN BY THE ENGINE THROUGH A 2:1 BELT AND A CLUTCH RULE. NO TIMING RULES: TWO CHECK VALVES (INTAKE LETS AIR DOWN INTO THE CYLINDER, OUTLET LETS IT UP INTO THE TANK) OPEN BY THEMSELVES.",
+            "CHECK VALVE (MAT TAB, CHECK): GAS FLOWS ONE WAY ONLY. R ROTATES THE DIRECTION BEFORE PAINTING; THE LIGHT EDGE IS THE OUTLET. OPENS AT +0.01 BAR, CLOSES ON BACKFLOW.",
             "WINDMILL: A FAN ACTUATOR BLOWS THROUGH A DUCT ONTO A BLADED ROTOR; A 1:4 BELT SPEEDS UP THE WORK PULLEY.",
         ],
     ),

@@ -24,14 +24,35 @@ impl Grid {
                 let base = composition::weighted_liquid_color(&self.composition[i]);
                 crate::materials::tint_with_heat(base, self.temperature[i])
             }
-            Material::ValveOpen => {
+            m @ (Material::ValveOpen | Material::CheckValveOpen) => {
                 // Otwarty zawór: kolor gazu przemieszany z kolorem zaworu.
                 let g = self.gas_color(i, visual_smoke_scale);
-                let v = properties(Material::ValveOpen).base_color;
+                let v = self.check_valve_tint(i, properties(m).base_color);
                 [((g[0] as u16 + v[0] as u16) / 2) as u8, ((g[1] as u16 + v[1] as u16) / 2) as u8, ((g[2] as u16 + v[2] as u16) / 2) as u8, 255]
+            }
+            Material::CheckValve => {
+                let c = crate::materials::color_for(Material::CheckValve, self.temperature[i]);
+                self.check_valve_tint(i, c)
             }
             m if properties(m).is_gas => self.gas_color(i, visual_smoke_scale),
             _ => crate::materials::color_for(self.material[i], self.temperature[i]),
+        }
+    }
+
+    /// Zawór zwrotny: brzeg od strony wylotu jaśniejszy (widać kierunek).
+    fn check_valve_tint(&self, i: usize, c: [u8; 4]) -> [u8; 4] {
+        if !matches!(self.material[i], Material::CheckValve | Material::CheckValveOpen) {
+            return c;
+        }
+        let dir = self.fuel_fraction[i].round().clamp(0.0, 3.0) as u8;
+        let (dx, dy) = super::check_valves::direction_offset(dir);
+        let (x, y) = ((i % self.width) as isize + dx, (i / self.width) as isize + dy);
+        let outlet_edge = x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height
+            || !matches!(self.material[y as usize * self.width + x as usize], Material::CheckValve | Material::CheckValveOpen);
+        if outlet_edge {
+            [c[0].saturating_add(70), c[1].saturating_add(70), c[2].saturating_add(50), c[3]]
+        } else {
+            c
         }
     }
 

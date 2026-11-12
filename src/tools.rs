@@ -55,6 +55,7 @@ impl PaintKind {
                 Material::Diesel => "DIESEL",
                 Material::Coal => "COAL",
                 Material::Valve => "VALVE",
+                Material::CheckValve => "CHECK",
                 Material::SparkPlug => "SPARK",
                 Material::Injector => "INJECT",
                 Material::Rubble => "RUBBLE",
@@ -69,7 +70,7 @@ impl PaintKind {
     }
 }
 
-pub(crate) const PAINT_OPTIONS: [PaintKind; 26] = [
+pub(crate) const PAINT_OPTIONS: [PaintKind; 27] = [
     PaintKind::Material(Material::Sand),
     PaintKind::Material(Material::Water),
     PaintKind::Material(Material::Wall),
@@ -89,6 +90,7 @@ pub(crate) const PAINT_OPTIONS: [PaintKind; 26] = [
     PaintKind::Material(Material::Ice),
     PaintKind::Material(Material::LiquidNitrogen),
     PaintKind::Material(Material::Valve),
+    PaintKind::Material(Material::CheckValve),
     PaintKind::Material(Material::SparkPlug),
     PaintKind::Material(Material::Injector),
     PaintKind::PumpPlace,

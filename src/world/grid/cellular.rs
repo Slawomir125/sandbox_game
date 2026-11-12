@@ -386,7 +386,7 @@ impl Grid {
     /// Gaz, w który może wejść ciecz/sypki materiał (otwarty zawór nie —
     /// zamiana miejsc przesunęłaby sam zawór).
     pub(super) fn open_for_movers(m: Material) -> bool {
-        properties(m).is_gas && m != Material::ValveOpen
+        properties(m).is_gas && !crate::materials::is_open_valve(m)
     }
 
     /// Czy komórka (x, y) przyjmie poruszający się materiał: wolno ją wyprzeć

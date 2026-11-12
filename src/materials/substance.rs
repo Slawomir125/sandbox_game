@@ -46,6 +46,18 @@ pub enum Material {
     /// Wtryskiwacz (pompowtryskiwacz) — na sygnał rozpyla ciekłe paliwo z
     /// sąsiedniej komórki do gazu po drugiej stronie.
     Injector = 22,
+    /// Zawór zwrotny — zamknięty. Otwiera się sam, gdy ciśnienie przed nim
+    /// przewyższa ciśnienie za nim (kierunek przepływu w fuel_fraction:
+    /// 0=prawo 1=lewo 2=dół 3=góra), zamyka przy odwróceniu przepływu.
+    CheckValve = 23,
+    /// Zawór zwrotny otwarty — przepuszcza gaz w kierunku przepływu.
+    CheckValveOpen = 24,
+}
+
+/// Zawór dowolnego rodzaju w stanie otwartym (komórka gazowa, która pamięta,
+/// że jest zaworem).
+pub fn is_open_valve(m: Material) -> bool {
+    matches!(m, Material::ValveOpen | Material::CheckValveOpen)
 }
 
 /// Ciecze: poruszają się automatem cieczy, parują, mogą wrzeć.

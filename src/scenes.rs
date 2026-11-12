@@ -319,15 +319,27 @@ fn build_cylinder_mechanics(
     tdc_pin_y: f32,
 ) -> CylinderParts {
     let parts = cylinder_bodies(g, cx, bx0, crank_deg, tdc_pin_y);
+    if ignition == Ignition::Pump {
+        // Sprężarka: samoczynne zawory zwrotne zamiast rozrządu — ssący
+        // przepuszcza w dół (do cylindra), tłoczny w górę (do zbiornika).
+        // Otwierają się same od różnicy ciśnień, jak zaworki płytkowe.
+        for y in head_bottom - 3..=head_bottom {
+            for x in intake_x.0..=intake_x.1 {
+                g.set_material(x, y, Material::CheckValve);
+                g.set_pump_direction(x, y, 2);
+            }
+            for x in exhaust_x.0..=exhaust_x.1 {
+                g.set_material(x, y, Material::CheckValve);
+                g.set_pump_direction(x, y, 3);
+            }
+        }
+        return parts;
+    }
     let angle = Sensor::BodyAngle { body: parts.flywheel, period_deg: 360.0 };
     let win = |from: f32, to: f32| ThresholdMode::Window { from: (from + cycle_deg).rem_euclid(360.0), to: (to + cycle_deg).rem_euclid(360.0) };
-    let (intake_win, exhaust_win) = match ignition {
-        // Para: dolot od GMP przez 70° (odcięcie — dalej rozprężanie), wylot
-        // w suwie powrotnym.
-        Ignition::Steam => (win(2.0, 70.0), win(180.0, 350.0)),
-        // Sprężarka: zasysanie w suwie w dół, tłoczenie pod koniec sprężania.
-        _ => (win(10.0, 175.0), win(290.0, 358.0)),
-    };
+    // Para: dolot od GMP przez 70° (odcięcie — dalej rozprężanie), wylot
+    // w suwie powrotnym.
+    let (intake_win, exhaust_win) = (win(2.0, 70.0), win(180.0, 350.0));
     g.add_automation_rule(rule(angle, intake_win, 0.0, Actuator::Valve { x: intake_x.0, y: head_bottom }, None));
     g.add_automation_rule(rule(angle, exhaust_win, 0.0, Actuator::Valve { x: exhaust_x.0, y: head_bottom }, None));
     parts

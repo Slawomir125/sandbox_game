@@ -3190,3 +3190,42 @@ fn accept_windmill_spins() {
 }
 
 
+
+/// Zawór zwrotny: zbiornik 3 bar z zaworem w prawej ścianie. Zawór skierowany
+/// na zewnątrz wypuszcza gaz (otwiera się sam), skierowany do środka trzyma.
+#[test]
+fn check_valve_passes_one_way_only() {
+    use crate::simulation::species;
+    let run = |dir: u8| -> (f32, bool) {
+        let mut g = Grid::new(48, 32);
+        let steel = Material::SteelPipe;
+        for x in 4..=24 {
+            g.set_material(x, 4, steel);
+            g.set_material(x, 24, steel);
+        }
+        for y in 4..=24 {
+            g.set_material(4, y, steel);
+            g.set_material(24, y, steel);
+        }
+        for y in 12..=15 {
+            g.set_material(24, y, Material::CheckValve);
+            g.set_pump_direction(24, y, dir);
+        }
+        for y in 5..24 {
+            for x in 5..24 {
+                g.set_gas_state(x, y, species::air_state(3.0e5, 293.15), 293.15);
+            }
+        }
+        let mut opened = false;
+        for _ in 0..90 {
+            g.step(1.0 / 60.0);
+            opened |= g.material_at(24, 13) == Material::CheckValveOpen;
+        }
+        (g.absolute_pressure_at(14, 14), opened)
+    };
+    let (p_out, opened_out) = run(0);
+    let (p_in, opened_in) = run(1);
+    println!("outward: {:.2} bar (opened {opened_out}), inward: {:.2} bar (opened {opened_in})", p_out / 1e5, p_in / 1e5);
+    assert!(opened_out && p_out < 1.3e5, "outward valve vents the tank: {p_out}");
+    assert!(!opened_in && p_in > 2.9e5, "inward valve holds the pressure: {p_in}");
+}

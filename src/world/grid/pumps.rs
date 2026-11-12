@@ -82,9 +82,9 @@ impl Grid {
         }
     }
 
-    /// Ustaw kierunek pompy (0=prawo 1=lewo 2=dół 3=góra).
+    /// Ustaw kierunek pompy albo zaworu zwrotnego (0=prawo 1=lewo 2=dół 3=góra).
     pub fn set_pump_direction(&mut self, x: usize, y: usize, dir: u8) {
-        if self.material_at(x, y) == Material::Pump {
+        if matches!(self.material_at(x, y), Material::Pump | Material::CheckValve | Material::CheckValveOpen) {
             self.wake_cell(x, y);
             let i = self.idx(x, y);
             self.fuel_fraction[i] = dir as f32;

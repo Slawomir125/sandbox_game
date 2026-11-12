@@ -147,6 +147,10 @@ impl Popup {
                     Material::SparkPlug => (neighbours(grid, x, y).map(|(nx, ny)| grid.temperature_at(nx, ny)).fold(0.0, f32::max), "GAS T NEXT TO PLUG [K]"),
                     Material::Injector => (neighbours(grid, x, y).map(|(nx, ny)| fuel_density(grid, nx, ny)).fold(0.0, f32::max) * 1000.0, "FUEL IN SPRAY [G/M3]"),
                     Material::Valve | Material::ValveOpen => (if m == Material::ValveOpen { 1.0 } else { 0.0 }, "OPEN (1) / CLOSED (0)"),
+                    Material::CheckValve | Material::CheckValveOpen => match grid.check_valve_state(x, y) {
+                        Some(st) => ((st.p_in - st.p_out) / 1e5, "INLET - OUTLET [BAR]"),
+                        None => (0.0, "INLET - OUTLET [BAR]"),
+                    },
                     _ => {
                         if let Some(&k) = sensor_rules(grid, x, y).first() {
                             let r = grid.automation_rules()[k];
@@ -327,6 +331,7 @@ impl App {
                     Material::SparkPlug => "SPARK PLUG".to_string(),
                     Material::Injector => "INJECTOR".to_string(),
                     Material::Valve | Material::ValveOpen => "VALVE".to_string(),
+                    Material::CheckValve | Material::CheckValveOpen => "CHECK VALVE".to_string(),
                     Material::Pump => "FAN".to_string(),
                     _ if !sensor_rules(&self.grid, x, y).is_empty() => "SENSOR".to_string(),
                     m if materials::properties(m).is_gas => "GAS".to_string(),
@@ -391,6 +396,20 @@ impl App {
                         lines.push((format!("OPENINGS SEEN: {}", self.popups[k].events), COL_TEXT));
                         if acts.is_empty() {
                             lines.push(("NO RULE OPENS THIS VALVE - IT STAYS CLOSED".into(), COL_WARN));
+                        }
+                    }
+                    Material::CheckValve | Material::CheckValveOpen => {
+                        if let Some(st) = g.check_valve_state(x, y) {
+                            lines.push((if st.open { "OPEN - GAS FLOWS THROUGH".into() } else { "CLOSED".into() }, if st.open { COL_OK } else { COL_DIM }));
+                            let d = ["RIGHT", "LEFT", "DOWN", "UP"][st.dir as usize];
+                            lines.push((format!("LETS GAS FLOW {d} ONLY ({} CELLS)", st.cells.len()), COL_TEXT));
+                            if st.p_in > 0.0 && st.p_out > 0.0 {
+                                lines.push((format!("INLET {:.3} BAR / OUTLET {:.3} BAR", st.p_in / 1e5, st.p_out / 1e5), COL_TEXT));
+                                lines.push((format!("FLOW THROUGH OUTLET: {:.1} M/S", st.flow), COL_TEXT));
+                            } else {
+                                lines.push(("NEEDS GAS ON BOTH SIDES (INLET BEHIND, OUTLET AT THE LIGHT EDGE)".into(), COL_WARN));
+                            }
+                            lines.push((format!("OPENS AT +{:.2} BAR, CLOSES WHEN FLOW REVERSES", crate::world::grid::check_valves::CHECK_VALVE_CRACK_PA / 1e5), COL_DIM));
                         }
                     }
                     _ => {

@@ -26,6 +26,7 @@ mod falling;
 mod rotating;
 mod joint_solver;
 mod pumps;
+pub mod check_valves;
 mod automation_step;
 mod render;
 pub use render::ViewMode;
@@ -481,6 +482,7 @@ impl Grid {
             self.step_pressure(h);
             self.step_rotating_bodies(h);
             self.step_automation(h);
+            self.step_check_valves();
         }
         self.step_radiation(dt);
         self.step_phase_transitions(dt);
