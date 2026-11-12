@@ -57,6 +57,8 @@ pub(super) const PHI_MIN: f32 = 0.05;
 const PRESSURE_ERROR_PA: f64 = 0.05;
 /// Względny próg reszty (wobec największego członu prawej strony).
 const RELATIVE_RESIDUAL: f64 = 1e-9;
+/// Względna tolerancja reszty komórki wobec jej własnej prawej strony.
+const CELL_RELATIVE_RESIDUAL: f64 = 1e-6;
 /// Obszar (komórki prostokąta niewiadomych), od którego opłaca się GPU.
 const GPU_MIN_CELLS: usize = 4096;
 /// Maks. rund poprawiania (każda = jedno rozwiązanie na GPU).
@@ -85,6 +87,8 @@ pub(crate) struct PressureScratch {
     mg_ky: Vec<f64>,
     mg: crate::simulation::multigrid::Multigrid,
     pub(super) q: Vec<f64>,
+    /// Waga reszty komórki: 1 / tolerancja komórki (zbieżność ⇔ max |rᵢ|·wᵢ ≤ 1).
+    wt: Vec<f64>,
     r: Vec<f64>,
     z: Vec<f64>,
     s: Vec<f64>,
@@ -128,6 +132,7 @@ impl PressureScratch {
             mg_ky: vec![0.0; n],
             mg: Default::default(),
             q: vec![0.0; n],
+            wt: vec![0.0; n],
             r: vec![0.0; n],
             z: vec![0.0; n],
             s: vec![0.0; n],
@@ -170,6 +175,8 @@ fn minmod(a: f32, b: f32) -> f32 {
 
 /// Profilowanie etapów kroku gazu [ns]: thermo, advect, visc, solve, transport, diffuse.
 pub(crate) static STAGE_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+/// Statystyka ścieżki GPU: (rozwiązania, rundy, iteracje).
+pub(crate) static SOLVE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 fn stage_add(k: usize, t: &mut std::time::Instant) {
     let now = std::time::Instant::now();
     STAGE_NS[k].fetch_add((now - *t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -924,6 +931,11 @@ impl Grid {
         // r ← b − A·q. Między podkrokami przepływ zmienia się niewiele.
         let (qr0, qr1) = ps.q_range;
         let max_b = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
+        // |bᵢ| zapamiętane w wagach (zamienione na wagi niżej, gdy znana
+        // jest tolerancja bazowa).
+        for i in r0..r1 {
+            ps.wt[i] = ps.r[i].abs();
+        }
         let scale = if ps.q_dt > 0.0 { dtd / ps.q_dt } else { 0.0 };
         let mut warm = false;
         for i in r0..r1 {
@@ -965,6 +977,13 @@ impl Grid {
             ps.last_iterations = 0;
             return;
         }
+        // Tolerancja per komórka: tam, gdzie prawa strona jest ogromna (komora
+        // spalania, wydmuch przy 10 bar), wystarcza błąd 1e-6 jej wartości;
+        // w spokojnym gazie zostaje pełne 0,05 Pa.
+        for i in r0..r1 {
+            ps.wt[i] = 1.0 / tolerance.max(CELL_RELATIVE_RESIDUAL * ps.wt[i]);
+        }
+        let weighted_max = |ps: &PressureScratch| -> f64 { (r0..r1).map(|i| ps.r[i].abs() * ps.wt[i]).fold(0.0, f64::max) };
         // Prekondycjoner wielosiatkowy (patrz simulation::multigrid) na
         // prostokącie obejmującym niewiadome (nie całych wierszach — przy
         // kilku aktywnych chunkach to rząd wielkości mniej pracy):
@@ -1034,9 +1053,10 @@ impl Grid {
                 let mut iters = 0;
                 let mut rate = GPU_RATE;
                 let mut prev: Option<(f64, usize)> = None;
+                let mut rounds = 0;
                 for round in 0..GPU_MAX_OUTER {
-                    let max_r = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
-                    if max_r <= tolerance {
+                    let max_r = weighted_max(ps);
+                    if max_r <= 1.0 {
                         break;
                     }
                     // Tempo zbieżności zmierzone w poprzedniej rundzie.
@@ -1047,10 +1067,11 @@ impl Grid {
                         ps.mg_r[(y - by0) * wl..(y - by0 + 1) * wl].copy_from_slice(&ps.r[y * w + bx0..y * w + bx1]);
                     }
                     // Iteracje dobrane do potrzebnej redukcji reszty (≈0,47/iterację).
-                    let ratio = (0.5 * tolerance / max_r).clamp(1e-12, 1.0);
+                    let ratio = (0.5 / max_r).clamp(1e-12, 1.0);
                     let min_it = if round == 0 { 2.0 } else { 6.0 };
                     let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
                     prev = Some((max_r, inner));
+                    rounds += 1;
                     if round == 0 {
                         gpu.set_matrix(&ps.mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
                     }
@@ -1073,6 +1094,9 @@ impl Grid {
                     iters += inner;
                 }
                 ps.last_iterations = iters;
+                SOLVE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                SOLVE_STATS[1].fetch_add(rounds as u64, std::sync::atomic::Ordering::Relaxed);
+                SOLVE_STATS[2].fetch_add(iters as u64, std::sync::atomic::Ordering::Relaxed);
                 stage_add(8, &mut tt);
                 return;
             }
@@ -1109,24 +1133,25 @@ impl Grid {
             }
             let alpha = sigma / denom;
             let max_res = {
-                let PressureScratch { q, r, s, as_, .. } = &mut *ps;
+                let PressureScratch { q, r, s, as_, wt, .. } = &mut *ps;
                 q[r0..r1]
                     .par_chunks_mut(w)
                     .zip(r[r0..r1].par_chunks_mut(w))
                     .zip(s[r0..r1].par_chunks(w))
                     .zip(as_[r0..r1].par_chunks(w))
-                    .map(|(((qr, rr), sr), ar)| {
+                    .zip(wt[r0..r1].par_chunks(w))
+                    .map(|((((qr, rr), sr), ar), wr)| {
                         let mut m = 0.0f64;
                         for k in 0..qr.len() {
                             qr[k] += alpha * sr[k];
                             rr[k] -= alpha * ar[k];
-                            m = m.max(rr[k].abs());
+                            m = m.max(rr[k].abs() * wr[k]);
                         }
                         m
                     })
                     .reduce(|| 0.0, f64::max)
             };
-            if max_res <= tolerance {
+            if max_res <= 1.0 {
                 break;
             }
             apply_precond(ps);

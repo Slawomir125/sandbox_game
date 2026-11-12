@@ -2261,6 +2261,10 @@ fn profile_engine() {
     }
     let (a, tot) = g.active_chunk_stats();
     println!("active chunks {a}/{tot}, iters={}", g.last_pressure_iterations());
+    let st: Vec<u64> = super::fluid::SOLVE_STATS.iter().map(|v| v.load(Ordering::Relaxed)).collect();
+    if st[0] > 0 {
+        println!("gpu solves {} avg rounds {:.2} avg iters {:.1}", st[0], st[1] as f64 / st[0] as f64, st[2] as f64 / st[0] as f64);
+    }
     for k in 0..12 { println!("{:>10}: {:8.2} ms", names[k], acc[k].as_secs_f64() * 1000.0 / n as f64); }
 }
 

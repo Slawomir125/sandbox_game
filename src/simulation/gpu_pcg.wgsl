@@ -275,7 +275,9 @@ var<workgroup> tky: array<f32, 324>;
 fn mg_smooth_block(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     // Kafelki w szachownicę (p.slot = kolor kafelków w tej dyspozycji):
     // kafelki jednego koloru nie dzielą krawędzi, więc halo czytane przez
-    // kafelek nie jest w tej samej chwili pisane przez sąsiada.
+    // kafelek nie jest w tej samej chwili pisane przez sąsiada. (Wariant z
+    // dwiema kopiami x i wszystkimi kafelkami naraz — blokowy Jacobi —
+    // potrzebował ~40% więcej iteracji PCG; wolniejszy w sumie.)
     if (((wid.x + wid.y) & 1u) != p.slot) { return; }
     let ox = i32(wid.x * T) - 1;
     let oy = i32(wid.y * T) - 1;
@@ -332,4 +334,88 @@ fn mg_smooth_block(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgr
     if (inside && unk) {
         xs[p.off + u32(gy) * p.w + u32(gx)] = tx[s];
     }
+}
+
+// ── Kernele scalone (mniej dyspozycji na iterację) ────────────────────────
+// Skalary: sigma w slocie p.coff, wynik iloczynu / sigma_new w p.slot
+// (sloty 0 i 2 na zmianę między iteracjami — bez osobnego "rotate").
+
+fn s_at(i: u32) -> f32 { return v[2u * p.n + i]; }
+
+// a = A·s oraz suma częściowa s·a.
+@compute @workgroup_size(256)
+fn matvec_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var val = 0.0;
+    if (i < p.n) {
+        let c = coef[i];
+        var a = 0.0;
+        if (c.unk != 0.0) {
+            let x = i % p.w;
+            let y = i / p.w;
+            var s = 0.0;
+            if (x + 1u < p.w) { s += c.kx * s_at(i + 1u); }
+            if (x > 0u) { s += coef[i - 1u].kx * s_at(i - 1u); }
+            if (y + 1u < p.h) { s += c.ky * s_at(i + p.w); }
+            if (y > 0u) { s += coef[i - p.w].ky * s_at(i - p.w); }
+            a = c.diag * s_at(i) - s;
+        }
+        v[4u * p.n + i] = a;
+        val = s_at(i) * a;
+    }
+    reduce_store(lid.x, wid.x, val);
+}
+
+// q += α s, r −= α a, wejście prekondycjonera: b = r, x = 0.
+@compute @workgroup_size(256)
+fn update_qr_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    let d = sc[DENOM];
+    var alpha = 0.0;
+    if (abs(d) > 1e-30) { alpha = sc[p.coff] / d; }
+    v[i] += alpha * v[2u * p.n + i];
+    let r = v[1u * p.n + i] - alpha * v[4u * p.n + i];
+    v[1u * p.n + i] = r;
+    bs[i] = r;
+    xs[i] = 0.0;
+}
+
+// z = M r (wynik V-cyklu) i suma częściowa z·r.
+@compute @workgroup_size(256)
+fn post_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var val = 0.0;
+    if (i < p.n) {
+        let z = xs[i] * coef[i].unk;
+        v[3u * p.n + i] = z;
+        val = z * v[1u * p.n + i];
+    }
+    reduce_store(lid.x, wid.x, val);
+}
+
+// Pierwsza iteracja: z = M r, s = z, q = 0, suma częściowa z·r.
+@compute @workgroup_size(256)
+fn post_first_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var val = 0.0;
+    if (i < p.n) {
+        let z = xs[i] * coef[i].unk;
+        v[3u * p.n + i] = z;
+        v[2u * p.n + i] = z;
+        v[i] = 0.0;
+        val = z * v[1u * p.n + i];
+    }
+    reduce_store(lid.x, wid.x, val);
+}
+
+// s = z + β s, β = sigma_new (p.slot) / sigma (p.coff).
+@compute @workgroup_size(256)
+fn update_s2(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= p.n) { return; }
+    let sg = sc[p.coff];
+    var beta = 0.0;
+    if (abs(sg) > 1e-30) { beta = sc[p.slot] / sg; }
+    v[2u * p.n + i] = v[3u * p.n + i] + beta * v[2u * p.n + i];
 }

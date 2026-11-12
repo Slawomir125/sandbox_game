@@ -48,6 +48,7 @@ struct Coef {
 /// Dyspozycja: potok, blok parametrów, grupy (x, y).
 type Cmd<'a> = (&'a wgpu::ComputePipeline, usize, (u32, u32));
 
+#[allow(dead_code)] // starsze, niescalone kernele zostają do porównań
 struct Pipes {
     #[allow(dead_code)] // zwykły półkrok red-black (zastąpiony blokowym)
     smooth: wgpu::ComputePipeline,
@@ -66,6 +67,11 @@ struct Pipes {
     update_s: wgpu::ComputePipeline,
     rotate: wgpu::ComputePipeline,
     load_r: wgpu::ComputePipeline,
+    matvec_dot: wgpu::ComputePipeline,
+    update_qr_pre: wgpu::ComputePipeline,
+    post_dot: wgpu::ComputePipeline,
+    post_first_dot: wgpu::ComputePipeline,
+    update_s2: wgpu::ComputePipeline,
     extract_q: wgpu::ComputePipeline,
 }
 
@@ -172,6 +178,11 @@ impl GpuPcg {
             update_s: mk("update_s"),
             rotate: mk("rotate_scalars"),
             load_r: mk("load_r"),
+            matvec_dot: mk("matvec_dot"),
+            update_qr_pre: mk("update_qr_pre"),
+            post_dot: mk("post_dot"),
+            post_first_dot: mk("post_first_dot"),
+            update_s2: mk("update_s2"),
             extract_q: mk("extract_q"),
         };
         let align = device.limits().min_uniform_buffer_offset_alignment as u64;
@@ -271,6 +282,8 @@ impl GpuPcg {
         let mut params: Vec<Params> = Vec::new();
         // Na poziom 4 bloki wygładzania: (kolejność, kolor kafelków) =
         // przed korektą (0,0),(0,1); po korekcie (1,1),(1,0).
+        // Na poziom 4 bloki wygładzania: (kolejność, kolor kafelków) =
+        // przed korektą (0,0),(0,1); po korekcie (1,1),(1,0).
         for l in 0..nl {
             for (order, tile) in [(0u32, 0u32), (0, 1), (1, 1), (1, 0)] {
                 let (off, w, h) = lv(l);
@@ -288,10 +301,13 @@ impl GpuPcg {
             let (off, w, h) = lv(nl - 1);
             params.push(Params { off, w, h, sweeps: COARSE_SWEEPS, ..Default::default() });
         }
+        // Bloki PCG: [początkowe sigma → slot 0], potem dla parzystych i
+        // nieparzystych iteracji (sigma w slocie 0 / 2): mianownik (slot 1)
+        // i sigma_new (drugi slot).
         let pcg_base = params.len();
-        for slot in 0..3u32 {
-            let (_, w, h) = lv(0);
-            params.push(Params { off: 0, w, h, n: n as u32, slot, ..Default::default() });
+        let (_, w0, h0) = lv(0);
+        for (slot, coff) in [(0u32, 0u32), (1, 0), (2, 0), (1, 2), (0, 2)] {
+            params.push(Params { off: 0, w: w0, h: h0, n: n as u32, slot, coff, ..Default::default() });
         }
         self.ensure_buffers(total, n, params.len());
         let b = self.bufs.as_ref().unwrap();
@@ -332,25 +348,21 @@ impl GpuPcg {
         let pipes = &self.pipes;
         let mut cmds: Vec<Cmd> = Vec::new();
         let g = (groups(n), 1);
-        let (p_sigma, p_denom, p_snew) = (m.pcg_base, m.pcg_base + 1, m.pcg_base + 2);
+        let p_sigma = m.pcg_base;
         cmds.push((&pipes.load_r, p_sigma, g));
         cmds.push((&pipes.pre, p_sigma, g));
         Self::push_vcycle(&mut cmds, pipes, m);
-        cmds.push((&pipes.post_first, p_sigma, g));
-        cmds.push((&pipes.dot_zr, p_sigma, g));
+        cmds.push((&pipes.post_first_dot, p_sigma, g));
         cmds.push((&pipes.dot_final, p_sigma, (1, 1)));
-        for _ in 0..iterations {
-            cmds.push((&pipes.matvec, p_denom, g));
-            cmds.push((&pipes.dot_sa, p_denom, g));
+        for it in 0..iterations {
+            let (p_denom, p_snew) = if it % 2 == 0 { (m.pcg_base + 1, m.pcg_base + 2) } else { (m.pcg_base + 3, m.pcg_base + 4) };
+            cmds.push((&pipes.matvec_dot, p_denom, g));
             cmds.push((&pipes.dot_final, p_denom, (1, 1)));
-            cmds.push((&pipes.update_qr, p_denom, g));
-            cmds.push((&pipes.pre, p_sigma, g));
+            cmds.push((&pipes.update_qr_pre, p_denom, g));
             Self::push_vcycle(&mut cmds, pipes, m);
-            cmds.push((&pipes.post, p_sigma, g));
-            cmds.push((&pipes.dot_zr, p_snew, g));
+            cmds.push((&pipes.post_dot, p_snew, g));
             cmds.push((&pipes.dot_final, p_snew, (1, 1)));
-            cmds.push((&pipes.update_s, p_snew, g));
-            cmds.push((&pipes.rotate, p_snew, (1, 1)));
+            cmds.push((&pipes.update_s2, p_snew, g));
         }
         cmds.push((&pipes.extract_q, p_sigma, g));
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_pcg") });
@@ -478,6 +490,38 @@ mod tests {
                 let _ = gpu.solve(&mg.levels(), &b, it, crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
             }
             println!("  {it} it: {:?}", t.elapsed() / 10);
+        }
+    }
+}
+
+#[cfg(test)]
+mod bench {
+    use super::*;
+    use crate::simulation::multigrid::Multigrid;
+
+    #[test]
+    #[ignore]
+    fn bench_pcg_scaling() {
+        let Some(mut gpu) = GpuPcg::new() else { return };
+        for (w, h) in [(60usize, 68usize), (120, 135), (240, 270), (480, 540)] {
+            let n = w * h;
+            let unk = vec![true; n];
+            let extra: Vec<f64> = (0..n).map(|i| 0.0046 + if i / w == 0 { 1.0 } else { 0.0 }).collect();
+            let kx: Vec<f64> = (0..n).map(|i| if i % w + 1 < w { 1.0 } else { 0.0 }).collect();
+            let ky: Vec<f64> = (0..n).map(|i| if i / w + 1 < h { 1.0 } else { 0.0 }).collect();
+            let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 / 1000.0 - 0.5).collect();
+            let mut mg = Multigrid::default();
+            mg.build(w, h, &unk, &extra, &kx, &ky);
+            gpu.set_matrix(&mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+            let _ = gpu.solve_rhs(&b, 4);
+            let time = |it: usize, gpu: &mut GpuPcg| {
+                let t = std::time::Instant::now();
+                for _ in 0..10 { let _ = gpu.solve_rhs(&b, it); }
+                t.elapsed().as_secs_f64() * 100.0
+            };
+            let t0 = time(0, &mut gpu);
+            let t24 = time(24, &mut gpu);
+            println!("{w}x{h}: fixed {t0:.2} ms, per iteration {:.3} ms, levels {}", (t24 - t0) / 24.0, mg.levels().len());
         }
     }
 }
