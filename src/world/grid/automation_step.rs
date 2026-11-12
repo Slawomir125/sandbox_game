@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Najwyższa temperatura elementu grzejnego (świeca żarowa, grzałka) [K].
+pub const HEATER_MAX_T: f32 = 1300.0;
+
 impl Grid {
     // ---------------------------------------------------------------
     // Faza 3 pipeline (specyfikacja, sekcja 9): automatyka —
@@ -115,18 +118,34 @@ impl Grid {
                 if targets.is_empty() {
                     return;
                 }
-                // Energia rozłożona wg pojemności cieplnej: wszystkie komórki w
-                // zasięgu ogrzewają się o to samo ΔT (wcześniej równa moc na
-                // komórkę przegrzewała gaz — mała pojemność — do ~1400 K).
+                // Grzałka = element o temperaturze najwyżej HEATER_MAX_T:
+                // równa moc na komórkę, ale żadna komórka nie przekracza
+                // temperatury elementu; nadwyżka trafia do pozostałych
+                // (gaz — mała pojemność — szybko dochodzi do limitu, reszta
+                // energii idzie w wodę/ścianki). Energia zachowana, póki
+                // jest komórka poniżej limitu.
                 let caps: Vec<f64> = targets.iter().map(|&i| self.cell_heat_capacity(i)).collect();
-                let total: f64 = caps.iter().sum();
-                if total > 0.0 {
-                    let dtemp = (power_watts as f64 * dt as f64 / total) as f32;
-                    for (k, &i) in targets.iter().enumerate() {
-                        if caps[k] > 0.0 {
-                            self.temperature[i] += dtemp;
+                let mut open: Vec<usize> = (0..targets.len()).filter(|&k| caps[k] > 0.0 && self.temperature[targets[k]] < HEATER_MAX_T).collect();
+                let mut energy = power_watts as f64 * dt as f64;
+                for _ in 0..8 {
+                    if open.is_empty() || energy <= 0.0 {
+                        break;
+                    }
+                    let share = energy / open.len() as f64;
+                    let mut next = Vec::with_capacity(open.len());
+                    for &k in &open {
+                        let i = targets[k];
+                        let room = (HEATER_MAX_T - self.temperature[i]) as f64 * caps[k];
+                        if share >= room {
+                            self.temperature[i] = HEATER_MAX_T;
+                            energy -= room;
+                        } else {
+                            self.temperature[i] += (share / caps[k]) as f32;
+                            energy -= share;
+                            next.push(k);
                         }
                     }
+                    open = next;
                 }
             }
             Actuator::Pump { x, y, radius, vx, vy } => {
