@@ -24,6 +24,9 @@ fn air_conductivity(t: f64) -> f64 {
     0.0257 * (t.max(50.0) / 293.15).powf(0.8)
 }
 
+/// Profil kroku ciepła [ns]: ciało→siatka, dyfuzja, siatka→ciało, spalanie stałych, spalanie gazu.
+pub(crate) static HEAT_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 impl Grid {
     pub fn step_heat_and_combustion(&mut self, dt: f32) {
         for (hr, &p) in self.heat_release.iter_mut().zip(&self.process_mask) {
@@ -31,11 +34,22 @@ impl Grid {
                 *hr = 0.0;
             }
         }
+        let mut t = std::time::Instant::now();
+        let mut lap = |k: usize| {
+            let now = std::time::Instant::now();
+            HEAT_NS[k].fetch_add((now - t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            t = now;
+        };
         self.body_temps_to_grid();
+        lap(0);
         self.diffuse_temperature(dt);
+        lap(1);
         self.grid_temps_to_bodies();
+        lap(2);
         self.step_combustion(dt);
+        lap(3);
         self.step_gas_combustion(dt);
+        lap(4);
     }
 
     /// Pojemność cieplna komórki [J/K].
@@ -90,8 +104,31 @@ impl Grid {
         let h = self.height;
         let dx = heat::CELL_SIZE_M as f64;
         let dtd = dt as f64;
+        // Właściwości komórek (pojemność, przewodność, temperatura wrzenia)
+        // liczone RAZ na komórkę — wcześniej każda komórka liczyła je też dla
+        // 4 sąsiadów (5× ta sama praca, m.in. sumy po 12 gatunkach).
+        let n = w * h;
+        let mut props = std::mem::take(&mut self.heat_props_scratch);
+        props.resize(n, (0.0, 0.0, f64::NAN));
+        {
+            let this = &*self;
+            props.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                for (x, pr) in row.iter_mut().enumerate() {
+                    let i = y * w + x;
+                    let near = this.process_mask[i]
+                        || (x > 0 && this.process_mask[i - 1])
+                        || (x + 1 < w && this.process_mask[i + 1])
+                        || (y > 0 && this.process_mask[i - w])
+                        || (y + 1 < h && this.process_mask[i + w]);
+                    if near {
+                        *pr = (this.cell_heat_capacity(i), this.cell_conductivity(i), this.liquid_boiling_point(i).unwrap_or(f64::NAN));
+                    }
+                }
+            });
+        }
         let mut out = std::mem::take(&mut self.temp_scratch);
         let this = &*self;
+        let props_ref = &props;
         out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             for (x, o) in row.iter_mut().enumerate() {
                 let i = y * w + x;
@@ -100,9 +137,8 @@ impl Grid {
                 if !this.process_mask[i] {
                     continue;
                 }
-                let c_i = this.cell_heat_capacity(i);
-                let k_i = this.cell_conductivity(i);
-                let boil_i = this.liquid_boiling_point(i);
+                let (c_i, k_i, boil_raw) = props_ref[i];
+                let boil_i = (!boil_raw.is_nan()).then_some(boil_raw);
                 let mut flux = 0.0f64;
                 for (nx, ny) in [(x as isize - 1, y as isize), (x as isize + 1, y as isize), (x as isize, y as isize - 1), (x as isize, y as isize + 1)] {
                     let (t_n, k_n, c_n, boil_n, m_n) =
@@ -111,7 +147,8 @@ impl Grid {
                             (AMBIENT_TEMPERATURE as f64, air_conductivity(AMBIENT_TEMPERATURE as f64), f64::INFINITY, None, Material::Empty)
                         } else {
                             let n = ny as usize * w + nx as usize;
-                            (this.temperature[n] as f64, this.cell_conductivity(n), this.cell_heat_capacity(n), this.liquid_boiling_point(n), this.material[n])
+                            let (c_n, k_n, b_n) = props_ref[n];
+                            (this.temperature[n] as f64, k_n, c_n, (!b_n.is_nan()).then_some(b_n), this.material[n])
                         };
                     let ts = t_self as f64;
                     let mut g = heat::harmonic_mean(k_i as f32, k_n as f32) as f64 * dx;
@@ -135,6 +172,7 @@ impl Grid {
             }
         });
         self.temp_scratch = std::mem::replace(&mut self.temperature, out);
+        self.heat_props_scratch = props;
     }
 
     /// Spalanie paliw stałych (drewno, węgiel, plastik) tlenem z sąsiedniego

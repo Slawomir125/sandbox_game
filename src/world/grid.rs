@@ -49,6 +49,8 @@ pub struct Grid {
     material: Vec<Material>,
     temperature: Vec<f32>,
     temp_scratch: Vec<f32>,
+    /// Właściwości cieplne komórek liczone raz na krok dyfuzji.
+    heat_props_scratch: Vec<(f64, f64, f64)>,
     /// Ułamek pozostałego paliwa (0..1) — tylko dla Material::Wood.
     fuel_fraction: Vec<f32>,
     /// J — ciepło utajone zgromadzone przy topnieniu lodu.
@@ -186,6 +188,7 @@ impl Grid {
             material: vec![Material::Empty; width * height],
             temperature: vec![AMBIENT_TEMPERATURE; width * height],
             temp_scratch: vec![AMBIENT_TEMPERATURE; width * height],
+            heat_props_scratch: Vec::new(),
             fuel_fraction: vec![0.0; width * height],
             latent_energy_buffer: vec![0.0; width * height],
             composition: vec![EMPTY_COMPOSITION; width * height],

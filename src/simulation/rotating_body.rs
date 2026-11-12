@@ -140,6 +140,29 @@ impl RotatingBody {
         v >= 0.5
     }
 
+    /// Klasyfikacja zgrubna komórki świata o środku w punkcie lokalnym
+    /// (lx, ly): Some(true) — całkiem wewnątrz gładkiego kształtu, Some(false)
+    /// — całkiem na zewnątrz, None — brzeg (trzeba próbkować). Komórka świata
+    /// sięga ≤ 0,71 komórki od środka w dowolnym obrocie, więc wystarcza
+    /// blok 4×4 komórek mapy wokół floor(g).
+    pub(crate) fn coarse_class(&self, lx: f32, ly: f32, cell_size: f32) -> Option<bool> {
+        let gx = (self.com_local.0 + lx / cell_size).floor() as i32;
+        let gy = (self.com_local.1 + ly / cell_size).floor() as i32;
+        let (mut any_in, mut any_out) = (false, false);
+        for y in gy - 1..=gy + 2 {
+            for x in gx - 1..=gx + 2 {
+                let ix = x - self.bmp_min.0;
+                let iy = y - self.bmp_min.1;
+                let occ = ix >= 0 && iy >= 0 && ix < self.bmp_w && iy < self.bmp_h && self.bmp[(iy * self.bmp_w + ix) as usize] >= 0;
+                if occ { any_in = true } else { any_out = true }
+                if any_in && any_out {
+                    return None;
+                }
+            }
+        }
+        Some(any_in)
+    }
+
     /// Wektor obrócony z układu bryły do świata.
     pub(crate) fn rotate(&self, x: f32, y: f32) -> (f32, f32) {
         let (s, c) = self.angle.sin_cos();

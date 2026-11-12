@@ -775,19 +775,31 @@ impl Grid {
         for (bi, body) in self.rotating_bodies.iter().enumerate() {
             let r = body.bounding_radius_cells.ceil() as isize + 1;
             let (cx, cy) = (body.pos_x.round() as isize, body.pos_y.round() as isize);
+            let (rs, rc) = body.angle.sin_cos();
             for wy in (cy - r).max(0)..=(cy + r).min(self.height as isize - 1) {
                 for wx in (cx - r).max(0)..=(cx + r).min(self.width as isize - 1) {
-                    let mut count = 0u32;
-                    for sy in 0..RASTER_SAMPLES {
-                        for sx in 0..RASTER_SAMPLES {
-                            let px = wx as f32 - 0.5 + (sx as f32 + 0.5) / n;
-                            let py = wy as f32 - 0.5 + (sy as f32 + 0.5) / n;
-                            let (lx, ly) = body.world_cells_to_local(px, py, cs);
-                            if body.inside_smooth(lx, ly, cs) {
-                                count += 1;
+                    // Środek komórki w układzie bryły; próbki przesunięte o
+                    // obrócone wektory bazy (jeden sin/cos na bryłę).
+                    let (clx, cly) = body.world_cells_to_local(wx as f32, wy as f32, cs);
+                    let count = match body.coarse_class(clx, cly, cs) {
+                        Some(true) => RASTER_SAMPLES as u32 * RASTER_SAMPLES as u32,
+                        Some(false) => 0,
+                        None => {
+                            let mut count = 0u32;
+                            for sy in 0..RASTER_SAMPLES {
+                                for sx in 0..RASTER_SAMPLES {
+                                    let dx = (sx as f32 + 0.5) / n - 0.5;
+                                    let dy = (sy as f32 + 0.5) / n - 0.5;
+                                    let lx = clx + (dx * rc + dy * rs) * cs;
+                                    let ly = cly + (-dx * rs + dy * rc) * cs;
+                                    if body.inside_smooth(lx, ly, cs) {
+                                        count += 1;
+                                    }
+                                }
                             }
+                            count
                         }
-                    }
+                    };
                     if count == 0 {
                         continue;
                     }

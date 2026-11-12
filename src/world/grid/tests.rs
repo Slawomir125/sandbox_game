@@ -2252,12 +2252,16 @@ fn profile_engine() {
     }
     use std::sync::atomic::Ordering;
     for s in super::fluid::STAGE_NS.iter() { s.store(0, Ordering::Relaxed); }
+    for s in super::thermal::HEAT_NS.iter() { s.store(0, Ordering::Relaxed); }
     let t = Instant::now();
     let mut subs = 0;
     for _ in 0..n { subs += g.body_substeps_needed(dt); g.step(dt); }
     println!("full step: {:.2} ms/tick, avg substeps {:.2}", t.elapsed().as_secs_f64() * 1000.0 / n as f64, subs as f64 / n as f64);
     for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  gpu transport"].iter().enumerate() {
         println!("  gas {name:>10}: {:8.2} ms/tick", super::fluid::STAGE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
+    }
+    for (k, name) in ["body->grid", "diffuse T", "grid->body", "comb solid", "comb gas"].iter().enumerate() {
+        println!("  heat {name:>11}: {:8.2} ms/tick", super::thermal::HEAT_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
     }
     let (a, tot) = g.active_chunk_stats();
     println!("active chunks {a}/{tot}, iters={}", g.last_pressure_iterations());

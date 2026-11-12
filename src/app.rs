@@ -244,7 +244,8 @@ fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f
 impl App {
     pub(crate) fn new() -> Self {
         let mut grid = scenes::sandbox_world();
-        if std::env::var_os("SBX_CPU").is_none() {
+        // W testach UI bez GPU (wiele równoległych urządzeń bywało zawodne).
+        if !cfg!(test) && std::env::var_os("SBX_CPU").is_none() {
             grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
         }
         let (t, f, to) = default_threshold(SensorKind::Angle, 720.0, &grid);
