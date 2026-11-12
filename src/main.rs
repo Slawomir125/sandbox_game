@@ -74,6 +74,9 @@ fn main() {
                 WindowEvent::Resized(size) => gpu.resize(size.width, size.height),
                 WindowEvent::CursorMoved { position, .. } => {
                     cursor_pos = position;
+                    if left_down {
+                        app.popup_drag_to(position.x as f32, position.y as f32, ww, wh);
+                    }
                     app.cursor_world = cursor_to_world(position.x as f32, position.y as f32, ww, wh, app.cam);
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
@@ -92,6 +95,9 @@ fn main() {
                                     if app.quit {
                                         elwt.exit();
                                     }
+                                } else if app.popup_press(cx, cy, ww, wh) {
+                                    // Okienko podglądu nad światem i panelem.
+                                    press_in_panel = true;
                                 } else {
                                     press_in_panel = cx < PANEL_WIDTH_PX;
                                     if press_in_panel {
@@ -107,6 +113,7 @@ fn main() {
                                 }
                                 dragging_slider = None;
                                 press_in_panel = false;
+                                app.popup_drag = None;
                             }
                         }
                         MouseButton::Right => right_down = pressed && cx >= PANEL_WIDTH_PX && app.menu.is_none(),
@@ -122,6 +129,7 @@ fn main() {
                     }
                 }
                 WindowEvent::RedrawRequested => {
+                    app.win = (ww, wh);
                     let now = Instant::now();
                     let frame_dt = (now - last_frame).as_secs_f64();
                     last_frame = now;
@@ -147,6 +155,7 @@ fn main() {
                     } else {
                         app.run_panel(&mut verts, input, ww, wh);
                         app.overlay(&mut verts, ww, wh);
+                        app.draw_popups(&mut verts, ww, wh);
                     }
                     gpu.upload_ui(&verts);
 

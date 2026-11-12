@@ -14,7 +14,13 @@ use crate::simulation::automation::{Actuator, AutomationRule, Gate, Sensor, Thre
 use crate::simulation::joints::{JointKind, Motor};
 use crate::tools::*;
 use crate::ui::*;
+use crate::simulation::species::{self, Species};
 use crate::world::grid::{Grid, ViewMode};
+
+mod popups;
+use popups::Popup;
+#[cfg(test)]
+use popups::PopupTarget;
 
 /// Rozmiar widoku [komórki] — tekstura świata na ekranie.
 pub(crate) const VIEWPORT_W: usize = 240;
@@ -226,6 +232,13 @@ pub(crate) struct App {
     scene_files: Vec<String>,
     /// Gracz wybrał "QUIT".
     pub(crate) quit: bool,
+    /// Narzędzie INSPECT: klik w świecie otwiera okienko podglądu.
+    pub(crate) inspect: bool,
+    popups: Vec<Popup>,
+    /// Przeciągane okienko: (indeks, przesunięcie kursora w okienku).
+    pub(crate) popup_drag: Option<(usize, f32, f32)>,
+    /// Rozmiar okna [px] (ostatnia klatka).
+    pub(crate) win: (f32, f32),
 }
 
 fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f32) {
@@ -302,6 +315,10 @@ impl App {
             save_name: "my_engine".into(),
             scene_files: Vec::new(),
             quit: false,
+            inspect: false,
+            popups: Vec::new(),
+            popup_drag: None,
+            win: (1280.0, 720.0),
         }
     }
 
@@ -330,6 +347,8 @@ impl App {
         self.selected_body = None;
         self.selected_rule = None;
         self.selected_joint = None;
+        self.popups.clear();
+        self.popup_drag = None;
         self.sim_accumulator = 0.0;
     }
 
@@ -417,6 +436,7 @@ impl App {
             self.sim_accumulator -= SIM_DT;
             ticks += 1;
             self.sample_probe();
+            self.sample_popups();
             if start.elapsed().as_secs_f64() > PHYSICS_BUDGET_S {
                 break;
             }
@@ -494,6 +514,10 @@ impl App {
             }
             K::BracketLeft => self.brush.radius = (self.brush.radius - 1).max(0),
             K::BracketRight => self.brush.radius = (self.brush.radius + 1).min(30),
+            K::KeyI => {
+                self.inspect = !self.inspect;
+                self.say(if self.inspect { "INSPECT ON: CLICK ANY PART TO SEE HOW IT WORKS" } else { "INSPECT OFF" });
+            }
             K::KeyB => {
                 let i = SHAPES.iter().position(|(sh, _)| *sh == self.shape).unwrap_or(0);
                 self.shape = SHAPES[(i + 1) % SHAPES.len()].0;
@@ -540,8 +564,8 @@ impl App {
         if !left {
             return;
         }
-        if self.shape != BrushShape::Circle && self.draws_in_world() {
-            return; // figura: rysowana przy puszczeniu przycisku
+        if self.inspect || (self.shape != BrushShape::Circle && self.draws_in_world()) {
+            return; // INSPECT nie maluje; figura rysowana przy puszczeniu
         }
         let r = self.brush.radius;
         self.stamp(gx, gy, r);
@@ -679,6 +703,11 @@ impl App {
     /// Pojedynczy klik LPM w świecie (narzędzia zakładek).
     pub(crate) fn world_press(&mut self) {
         let Some((fx, fy)) = self.cursor_world else { return };
+        if self.inspect {
+            let (ww, wh) = self.win;
+            self.inspect_at(fx, fy, ww, wh);
+            return;
+        }
         if self.shape != BrushShape::Circle && self.draws_in_world() {
             self.drag_start = Some((fx.round() as isize, fy.round() as isize));
             return;
@@ -1098,6 +1127,10 @@ impl App {
     // ── Panel ────────────────────────────────────────────────────────────
 
     pub(crate) fn panel(&mut self, ui: &mut ImUi) {
+        let label = if self.inspect { "INSPECT ON (I)" } else { "INSPECT (I)" };
+        if ui.button(label, self.inspect) {
+            self.inspect = !self.inspect;
+        }
         let labels: Vec<&str> = TABS.iter().map(|(_, l)| *l).collect();
         let sel = TABS.iter().position(|(t, _)| *t == self.tab);
         if let Some(i) = ui.choice(&labels, sel, 3) {
@@ -2180,6 +2213,112 @@ mod tests {
         assert_eq!(app.body_buffer.len(), 40);
     }
 
+
+    /// Komórki dema Otto: świeca, wtryskiwacz, zawór dolotowy (z reguł).
+    fn otto_parts(app: &App) -> ((usize, usize), (usize, usize), (usize, usize)) {
+        let mut spark = (0, 0);
+        let mut inj = (0, 0);
+        let mut valve = (0, 0);
+        for r in app.grid.automation_rules() {
+            match r.actuator {
+                Actuator::Spark { x, y } => spark = (x, y),
+                Actuator::Injector { x, y, .. } => inj = (x, y),
+                Actuator::Valve { x, y } if valve == (0, 0) => valve = (x, y),
+                _ => {}
+            }
+        }
+        (spark, inj, valve)
+    }
+
+    #[test]
+    fn inspect_popups_open_for_every_part_and_can_be_moved_and_closed() {
+        let mut app = App::new();
+        app.load_engine(false);
+        app.menu = None;
+        app.win = (1280.0, 720.0);
+        app.inspect = true;
+        let (spark, inj, valve) = otto_parts(&app);
+        for (x, y) in [spark, inj, valve, (60, 30)] {
+            app.cursor_world = Some((x as f32, y as f32));
+            app.world_press();
+        }
+        // Bryła (koło zamachowe) i przegub (czop korby przy osi).
+        let (bx, by, _, _) = app.grid.body_kinematics(0).unwrap();
+        app.cursor_world = Some((bx + 5.0, by + 5.0));
+        app.world_press();
+        let (_, pb) = app.grid.joint_world_points(0).unwrap();
+        app.cursor_world = Some(pb);
+        app.world_press();
+        assert_eq!(app.popups.len(), 6);
+        let kinds: Vec<PopupTarget> = app.popups.iter().map(|p| p.target).collect();
+        assert!(kinds.iter().any(|t| matches!(t, PopupTarget::Body(_))));
+        assert!(kinds.iter().any(|t| matches!(t, PopupTarget::Joint(_))));
+        // Ponowny klik w ten sam element nie dubluje okienka.
+        app.cursor_world = Some((spark.0 as f32, spark.1 as f32));
+        app.world_press();
+        assert_eq!(app.popups.len(), 6);
+        assert_eq!(app.popups.last().unwrap().target, PopupTarget::Cell(spark.0, spark.1));
+        // Rysowanie wszystkich okienek + próbkowanie po krokach fizyki.
+        for _ in 0..3 {
+            app.grid.step(SIM_DT as f32);
+            app.sample_popups();
+        }
+        let mut v = Vec::new();
+        app.draw_popups(&mut v, 1280.0, 720.0);
+        assert!(v.len() > 1000);
+        assert!(app.popups.iter().all(|p| p.h > 40.0), "popups measured their height");
+        // Przeciąganie za pasek tytułu.
+        let top = app.popups.len() - 1;
+        let (x, y) = (app.popups[top].x, app.popups[top].y);
+        assert!(app.popup_press(x + 20.0, y + 5.0, 1280.0, 720.0));
+        app.popup_drag_to(x + 120.0, y + 65.0, 1280.0, 720.0);
+        app.popup_drag = None;
+        let p = app.popups.last().unwrap();
+        assert!((p.x - (x + 100.0)).abs() < 1e-3 && (p.y - (y + 60.0)).abs() < 1e-3);
+        // Przycisk reguły w okienku świecy przenosi do edytora reguły.
+        let p = app.popups.last().unwrap();
+        let (px, py, ph) = (p.x, p.y, p.h);
+        let mut yy = py + 16.0;
+        while yy < py + ph && app.tab != Tab::Auto {
+            app.popup_press(px + 100.0, yy, 1280.0, 720.0);
+            yy += 3.0;
+        }
+        assert_eq!(app.tab, Tab::Auto);
+        assert!(app.selected_rule.is_some());
+        // Zamknięcie "X".
+        let n = app.popups.len();
+        let p = app.popups.last().unwrap();
+        let (px, py) = (p.x, p.y);
+        assert!(app.popup_press(px + popups::POPUP_W - 5.0, py + 5.0, 1280.0, 720.0));
+        assert_eq!(app.popups.len(), n - 1);
+        // Inspect nie maluje.
+        app.tab = Tab::Mat;
+        app.cursor_world = Some((50.0, 50.0));
+        let before = app.grid.material_at(50, 50);
+        app.world_hold(true, false);
+        assert_eq!(app.grid.material_at(50, 50), before);
+    }
+
+    /// Okienko świecy liczy iskry podczas pracy silnika (wolny, --ignored).
+    #[test]
+    #[ignore]
+    fn spark_popup_counts_sparks() {
+        let mut app = App::new();
+        app.load_engine(false);
+        app.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+        app.inspect = true;
+        let (spark, _, _) = otto_parts(&app);
+        app.cursor_world = Some((spark.0 as f32, spark.1 as f32));
+        app.world_press();
+        for _ in 0..240 {
+            app.grid.step(SIM_DT as f32);
+            app.sample_popups();
+        }
+        let p = &app.popups[0];
+        println!("sparks seen: {}", p.events_seen());
+        assert!(p.events_seen() >= 2, "spark plug should fire repeatedly");
+    }
+
 }
 
 const CONTROLS_TEXT: &[&str] = &[
@@ -2193,6 +2332,7 @@ const CONTROLS_TEXT: &[&str] = &[
     "B - BRUSH SHAPE: BRUSH / LINE / RECT / BOX (DRAG TO DRAW)",
     "ENTER - CREATE DRAWN BODY    SPACE - PAUSE    . - ONE STEP",
     "F5 / F9 - QUICK SAVE / LOAD    PGUP/PGDN - AIR PRESSURE",
+    "I - INSPECT: CLICK ANY PART (SPARK, INJECTOR, VALVE, SENSOR, GAS, BODY, JOINT) FOR A LIVE WINDOW. DRAG BY TITLE, X CLOSES",
     "ESC - CANCEL TOOL / MENU",
 ];
 
@@ -2267,7 +2407,8 @@ const GUIDE: &[(&str, &[&str])] = &[
         "RUN AND DEBUG",
         &[
             "- PRESS F5 TO SAVE, THEN WATCH. THE STARTER TURNS THE CRANK; ONCE IT FIRES, RPM RISES ABOVE 40 AND THE STARTER STOPS.",
-            "- VIEW TAB: PRESSURE MAP SHOWS COMPRESSION AND THE BANG; FUEL MAP SHOWS THE MIXTURE; CLICK THE FLYWHEEL TO GRAPH RPM.",
+            "- PRESS I (INSPECT) AND CLICK THE SPARK PLUG, INJECTOR, VALVES AND THE CHAMBER GAS: EACH OPENS A LIVE WINDOW (SPARK COUNT, SPRAY, OPEN/CLOSED, MIXTURE PHI, GRAPH).",
+            "- VIEW TAB: PRESSURE MAP SHOWS COMPRESSION AND THE BANG; FUEL MAP SHOWS THE MIXTURE.",
             "STOP IT LIKE A REAL ENGINE: PLUG THE INTAKE OR EXHAUST WITH STEEL (BOX/LINE SHAPE), CUT THE FUEL (SWITCH THE INJECTOR RULE OFF) OR THE SPARK.",
             "NO FIRE? CHECK: VALVES CLOSED DURING COMPRESSION (LEAK), FUEL REACHING THE CHAMBER (VIEW > FUEL: TOO LEAN WILL NOT LIGHT, TOO RICH FLOODS), SPARK AT THE RIGHT ANGLE.",
             "THE SIMULATION IS HEAVY: THE HUD SHOWS HOW FAST IT RUNS COMPARED TO REAL TIME.",

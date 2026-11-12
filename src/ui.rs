@@ -246,6 +246,41 @@ impl<'a> ImUi<'a> {
         }
     }
 
+    /// Okienko pływające (podgląd): bez przyciemnienia i bez przechwytywania
+    /// kliknięć poza nim; tło rysuje wołający.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn floating(v: &'a mut Vec<UiVertex>, state: &'a mut UiState, input: UiInput, ww: f32, wh: f32, x: f32, y: f32, w: f32, id_base: u32) -> Self {
+        Self { v, input, y: y + 3.0, ww, wh, x0: x, wdt: w, next_id: id_base, consumed: false, grabbed_slider: None, state }
+    }
+
+    /// Wykres przebiegu (ostatnie próbki) z etykietą i zakresem.
+    pub(crate) fn graph(&mut self, label: &str, values: &[f32]) {
+        draw_text(self.v, label, self.left(), self.y, 1.1, COL_DIM, self.ww, self.wh);
+        self.y += 8.0;
+        let (x, y, w, h) = (self.left(), self.y, self.inner_w(), 40.0);
+        self.y += h + 4.0;
+        push_rect(self.v, x, y, w, h, [0.11, 0.12, 0.15, 1.0], self.ww, self.wh);
+        if values.len() < 2 {
+            return;
+        }
+        let lo = values.iter().copied().fold(f32::INFINITY, f32::min);
+        let hi = values.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(lo + 1e-6);
+        let n = values.len() as f32;
+        let mut prev: Option<(f32, f32)> = None;
+        for (k, &val) in values.iter().enumerate() {
+            let px = x + k as f32 / (n - 1.0) * w;
+            let py = y + h - 2.0 - (val - lo) / (hi - lo) * (h - 4.0);
+            if let Some((qx, qy)) = prev {
+                push_line(self.v, qx, qy, px, py, 1.4, [1.0, 0.8, 0.3, 1.0], self.ww, self.wh);
+            }
+            prev = Some((px, py));
+        }
+        let fmt = |v: f32| if v.abs() >= 100.0 { format!("{v:.0}") } else { format!("{v:.2}") };
+        draw_text(self.v, &fmt(hi), x + w - 40.0, y + 2.0, 1.1, COL_DIM, self.ww, self.wh);
+        draw_text(self.v, &fmt(lo), x + w - 40.0, y + h - 8.0, 1.1, COL_DIM, self.ww, self.wh);
+        draw_text(self.v, &fmt(*values.last().unwrap()), x + 3.0, y + 2.0, 1.2, [1.0, 0.85, 0.4, 1.0], self.ww, self.wh);
+    }
+
     fn left(&self) -> f32 {
         self.x0 + MARGIN
     }
