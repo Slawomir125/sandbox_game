@@ -15,7 +15,12 @@ use crate::simulation::multigrid::LevelView;
 const COARSEST_CELLS: usize = 256;
 const COARSE_SWEEPS: u32 = 60;
 /// Przebiegi red-black w kafelku na jedno wygładzanie blokowe.
-const BLOCK_SWEEPS: u32 = 6;
+const BLOCK_SWEEPS: u32 = 3;
+/// Poziomy o tylu komórkach (lub mniej) liczone razem jednym kernelem
+/// `mg_tail` (jedna grupa robocza) zamiast osobnych dyspozycji.
+const TAIL_CELLS: usize = 512;
+/// Przebiegi red-black na poziomach ogona (przed i po korekcie).
+const TAIL_SWEEPS: u32 = 4;
 const WG: u32 = 256;
 
 #[repr(C)]
@@ -56,6 +61,7 @@ struct Pipes {
     restrict: wgpu::ComputePipeline,
     prolong: wgpu::ComputePipeline,
     coarse: wgpu::ComputePipeline,
+    tail: wgpu::ComputePipeline,
     pre: wgpu::ComputePipeline,
     post: wgpu::ComputePipeline,
     post_first: wgpu::ComputePipeline,
@@ -81,6 +87,9 @@ struct Matrix {
     dims: Vec<(usize, usize)>,
     restrict_base: usize,
     coarse_idx: usize,
+    /// Pierwszy poziom liczony w `mg_tail` i jego blok parametrów.
+    tail_start: usize,
+    tail_idx: usize,
     pcg_base: usize,
     n: usize,
 }
@@ -167,6 +176,7 @@ impl GpuPcg {
             restrict: mk("mg_restrict"),
             prolong: mk("mg_prolong"),
             coarse: mk("mg_coarse"),
+            tail: mk("mg_tail"),
             pre: mk("pre_precond"),
             post: mk("post_precond"),
             post_first: mk("post_precond_first"),
@@ -239,13 +249,15 @@ impl GpuPcg {
         let groups = |cells: usize| (cells as u32).div_ceil(WG);
         let tiles = |l: usize| ((m.dims[l].0 as u32).div_ceil(16), (m.dims[l].1 as u32).div_ceil(16));
         let nl = m.sizes.len();
-        for l in 0..nl - 1 {
+        let ts = m.tail_start.min(nl - 1);
+        let _ = m.coarse_idx;
+        for l in 0..ts {
             cmds.push((&pipes.smooth_block, 4 * l, tiles(l)));
             cmds.push((&pipes.smooth_block, 4 * l + 1, tiles(l)));
             cmds.push((&pipes.restrict, m.restrict_base + l, (groups(m.sizes[l + 1]), 1)));
         }
-        cmds.push((&pipes.coarse, m.coarse_idx, (1, 1)));
-        for l in (0..nl - 1).rev() {
+        cmds.push((&pipes.tail, m.tail_idx, (1, 1)));
+        for l in (0..ts).rev() {
             cmds.push((&pipes.prolong, m.restrict_base + l, (groups(m.sizes[l]), 1)));
             cmds.push((&pipes.smooth_block, 4 * l + 2, tiles(l)));
             cmds.push((&pipes.smooth_block, 4 * l + 3, tiles(l)));
@@ -301,6 +313,12 @@ impl GpuPcg {
             let (off, w, h) = lv(nl - 1);
             params.push(Params { off, w, h, sweeps: COARSE_SWEEPS, ..Default::default() });
         }
+        let tail_start = (0..nl).find(|&k| levels[k].w * levels[k].h <= TAIL_CELLS).unwrap_or(nl - 1);
+        let tail_idx = params.len();
+        {
+            let (off, w, h) = lv(tail_start);
+            params.push(Params { off, w, h, n: (nl - tail_start) as u32, sweeps: TAIL_SWEEPS, coff: COARSE_SWEEPS, scale: coarse_scale, ..Default::default() });
+        }
         // Bloki PCG: [początkowe sigma → slot 0], potem dla parzystych i
         // nieparzystych iteracji (sigma w slocie 0 / 2): mianownik (slot 1)
         // i sigma_new (drugi slot).
@@ -329,6 +347,8 @@ impl GpuPcg {
             dims: levels.iter().map(|l| (l.w, l.h)).collect(),
             restrict_base,
             coarse_idx,
+            tail_start,
+            tail_idx,
             pcg_base,
             n,
         });

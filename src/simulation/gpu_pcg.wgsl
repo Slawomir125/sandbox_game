@@ -135,6 +135,119 @@ fn mg_coarse(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 }
 
+// Ogon V-cyklu w jednej grupie roboczej: poziomy od (p.off, p.w, p.h)
+// w dół (p.n poziomów, każdy grubszy ma wymiary ⌈w/2⌉×⌈h/2⌉ i leży zaraz za
+// poprzednim). Grube poziomy prawie nie zajmują karty — liczone osobnymi
+// dyspozycjami kosztowały głównie opóźnienie wywołań. p.sweeps — przebiegi
+// red-black przed i po korekcie (symetrycznie), p.coff — przebiegi na
+// najgrubszym poziomie, p.scale — skala korekty grubej.
+fn tail_sweep(off: u32, w: u32, h: u32, color: u32, lid: u32) {
+    let n = w * h;
+    for (var k = lid; k < n; k += WG) {
+        let x = k % w;
+        let y = k / w;
+        if (((x + y) & 1u) == color) {
+            let i = off + k;
+            let c = coef[i];
+            if (c.unk != 0.0) {
+                xs[i] = (bs[i] + nb_sum(off, w, h, x, y)) / c.diag;
+            }
+        }
+    }
+    storageBarrier();
+    workgroupBarrier();
+}
+
+@compute @workgroup_size(256)
+fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
+    let lid = lid3.x;
+    var offs: array<u32, 16>;
+    var ws: array<u32, 16>;
+    var hs: array<u32, 16>;
+    let nl = clamp(p.n, 1u, 16u);
+    offs[0] = p.off;
+    ws[0] = p.w;
+    hs[0] = p.h;
+    for (var l = 1u; l < nl; l++) {
+        offs[l] = offs[l - 1u] + ws[l - 1u] * hs[l - 1u];
+        ws[l] = (ws[l - 1u] + 1u) / 2u;
+        hs[l] = (hs[l - 1u] + 1u) / 2u;
+    }
+    // W dół: wygładzanie, reszta → b grubszego, x grubszego = 0.
+    for (var l = 0u; l + 1u < nl; l++) {
+        let off = offs[l];
+        let w = ws[l];
+        let h = hs[l];
+        for (var it = 0u; it < p.sweeps; it++) {
+            tail_sweep(off, w, h, 0u, lid);
+            tail_sweep(off, w, h, 1u, lid);
+        }
+        let coff = offs[l + 1u];
+        let cw = ws[l + 1u];
+        let cn = cw * hs[l + 1u];
+        for (var k = lid; k < cn; k += WG) {
+            let cx = k % cw;
+            let cy = k / cw;
+            var sum = 0.0;
+            for (var dy = 0u; dy < 2u; dy++) {
+                for (var dx = 0u; dx < 2u; dx++) {
+                    let fx = 2u * cx + dx;
+                    let fy = 2u * cy + dy;
+                    if (fx < w && fy < h) {
+                        let i = off + fy * w + fx;
+                        let c = coef[i];
+                        if (c.unk != 0.0) {
+                            sum += bs[i] - (c.diag * xs[i] - nb_sum(off, w, h, fx, fy));
+                        }
+                    }
+                }
+            }
+            bs[coff + k] = sum;
+            xs[coff + k] = 0.0;
+        }
+        storageBarrier();
+        workgroupBarrier();
+    }
+    // Najgrubszy: przebiegi red-black z naprzemienną kolejnością kolorów.
+    {
+        let l = nl - 1u;
+        let off = offs[l];
+        let w = ws[l];
+        let h = hs[l];
+        for (var k = lid; k < w * h; k += WG) { xs[off + k] = 0.0; }
+        storageBarrier();
+        workgroupBarrier();
+        for (var it = 0u; it < p.coff; it++) {
+            let first = it & 1u;
+            tail_sweep(off, w, h, first, lid);
+            tail_sweep(off, w, h, 1u - first, lid);
+        }
+    }
+    // W górę: korekta z grubszego, wygładzanie w odwrotnej kolejności.
+    for (var l = nl - 1u; l > 0u; l--) {
+        let f = l - 1u;
+        let off = offs[f];
+        let w = ws[f];
+        let h = hs[f];
+        let coff = offs[l];
+        let cw = ws[l];
+        for (var k = lid; k < w * h; k += WG) {
+            let i = off + k;
+            if (coef[i].unk != 0.0) {
+                let x = k % w;
+                let y = k / w;
+                xs[i] += p.scale * xs[coff + (y / 2u) * cw + x / 2u];
+            }
+        }
+        storageBarrier();
+        workgroupBarrier();
+        for (var it = 0u; it < p.sweeps; it++) {
+            tail_sweep(off, w, h, 1u, lid);
+            tail_sweep(off, w, h, 0u, lid);
+        }
+    }
+}
+
 // b₀ = r, x₀ = 0 (wejście prekondycjonera).
 @compute @workgroup_size(256)
 fn pre_precond(@builtin(global_invocation_id) gid: vec3<u32>) {

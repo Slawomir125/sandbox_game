@@ -3189,3 +3189,4 @@ fn accept_windmill_spins() {
     assert!((wp - 4.0 * wr).abs() < 0.05 * wp.abs().max(0.1), "belt multiplies speed x4");
 }
 
+
