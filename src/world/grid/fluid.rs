@@ -73,6 +73,9 @@ const PRESSURE_MAX_ITERATIONS: usize = 600;
 pub(crate) struct PressureScratch {
     /// Transport na GPU wykonał już dyfuzję gatunków w tym kroku.
     diffused_on_gpu: bool,
+    /// Poprawka q na karcie pochodzi z poprzedniego rozwiązania (rozgrzewka
+    /// na GPU dozwolona).
+    gpu_q_fresh: bool,
     pub(super) p_star: Vec<f64>,
     pub(super) rho_tot: Vec<f32>,
     pub(super) unknown: Vec<bool>,
@@ -141,6 +144,7 @@ impl PressureScratch {
             as_: vec![0.0; n],
             nu_t: vec![0.0; n],
             diffused_on_gpu: false,
+            gpu_q_fresh: false,
             state: vec![[0.0; NQ]; n],
             state_new: vec![[0.0; NQ]; n],
             phys: vec![[0.0; NQ]; n],
@@ -911,6 +915,11 @@ impl Grid {
         for i in r0..r1 {
             self.pressure_scratch.unknown[i] = self.open_gas_scratch[i] && self.process_mask[i];
         }
+        if self.solve_pressure_gpu(dt, y0, y1) {
+            stage_add(8, &mut tt);
+            return;
+        }
+        self.pressure_scratch.gpu_q_fresh = false;
 
         // Składanie: diag, sprzężenia +x/+y, prawa strona — równolegle po
         // wierszach (każda komórka pisze tylko swoje wpisy).
@@ -1273,6 +1282,73 @@ impl Grid {
         stage_add(8, &mut tt);
     }
 
+    /// Całe rozwiązanie ciśnienia na karcie (równanie stanu, składanie,
+    /// rozgrzewka, tolerancje, PCG z poprawianiem f64), gdy jest karta z f64,
+    /// a obszar niewiadomych duży. Zwraca false, gdy zostaje ścieżka CPU.
+    fn solve_pressure_gpu(&mut self, dt: f32, y0: usize, y1: usize) -> bool {
+        let (w, h) = (self.width, self.height);
+        if std::env::var_os("SBX_GPU_SOLVE_OFF").is_some() {
+            return false;
+        }
+        let Some(gf) = self.gpu.as_ref() else { return false };
+        if gf.pressure.is_none() {
+            return false;
+        }
+        // Prostokąt niewiadomych.
+        let ps = &self.pressure_scratch;
+        let (mut bx0, mut bx1, mut by0, mut by1) = (w, 0usize, y1, y0);
+        for y in y0..y1 {
+            for x in 0..w {
+                if ps.unknown[y * w + x] {
+                    bx0 = bx0.min(x);
+                    bx1 = bx1.max(x + 1);
+                    by0 = by0.min(y);
+                    by1 = by1.max(y + 1);
+                }
+            }
+        }
+        if bx1 <= bx0 || by1 <= by0 || (bx1 - bx0) * (by1 - by0) < GPU_MIN_CELLS {
+            return false;
+        }
+        let dtd = dt as f64;
+        let ya = y0.saturating_sub(2);
+        let yb = (y1 + 2).min(h);
+        let pamb: Vec<f64> = (-1..=h as isize).map(|r| self.ambient_pressure_row(r)).collect();
+        let scale = if ps.gpu_q_fresh && ps.q_dt > 0.0 { dtd / ps.q_dt } else { 0.0 };
+        let q_range = ps.q_range;
+        let tol_base = PRESSURE_ERROR_PA / (1.4 * crate::simulation::pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64 * dtd);
+        let gf = self.gpu.as_mut().unwrap();
+        let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
+        let pr = pressure.as_mut().unwrap();
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb);
+        let mut rate = GPU_RATE;
+        let mut prev: Option<(f64, usize)> = None;
+        let res = pr.solve(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, (bx0, by0, bx1 - bx0, by1 - by0), q_range, scale, tol_base, |round, max_r| {
+            if round >= GPU_MAX_OUTER || max_r <= 1.0 {
+                return None;
+            }
+            if let Some((r_before, it)) = prev {
+                rate = (max_r / r_before).powf(1.0 / it as f64).clamp(0.3, 0.9);
+            }
+            let ratio = (0.5 / max_r).clamp(1e-12, 1.0);
+            let min_it = if round == 0 { 2.0 } else { 6.0 };
+            let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
+            prev = Some((max_r, inner));
+            Some(inner)
+        });
+        let q = pr.download_q(transport, w, y0, y1);
+        let ps = &mut self.pressure_scratch;
+        ps.q[y0 * w..y1 * w].copy_from_slice(&q);
+        ps.q_range = (y0 * w, y1 * w);
+        ps.q_dt = dtd;
+        ps.gpu_q_fresh = true;
+        ps.last_iterations = res.iterations;
+        SOLVE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SOLVE_STATS[1].fetch_add(res.rounds as u64, std::sync::atomic::Ordering::Relaxed);
+        SOLVE_STATS[2].fetch_add(res.iterations as u64, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
     /// Kontrola: równanie stanu i składanie układu na GPU wobec CPU (te same
     /// dane wejściowe), największe różnice na stderr.
     fn check_gpu_assembly(&mut self, dt: f32, y0: usize, y1: usize) {
@@ -1281,9 +1357,9 @@ impl Grid {
         let yb = (y1 + 2).min(h);
         let pamb: Vec<f64> = (-1..=h as isize).map(|r| self.ambient_pressure_row(r)).collect();
         let Some(gf) = self.gpu.as_mut() else { return };
-        let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, .. } = &mut **gf;
+        let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
         let Some(pr) = pressure.as_mut() else { return };
-        pr.assemble(transport, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb);
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb);
         let (pst, rho, a) = pr.download(transport);
         let n = w * h;
         let ps = &self.pressure_scratch;

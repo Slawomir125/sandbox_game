@@ -306,12 +306,7 @@ impl GpuPcg {
     /// do sąsiada +x/+y (0, gdy któraś strona nie jest niewiadomą).
     #[allow(clippy::too_many_arguments)]
     pub fn set_matrix_fine(&mut self, w: usize, h: usize, unk: &[bool], extra: &[f64], kx: &[f64], ky: &[f64], coarse_scale: f32) {
-        let mut dims = vec![(w, h)];
-        while dims.last().is_some_and(|&(lw, lh)| lw * lh > COARSEST_CELLS && (lw > 2 || lh > 2)) {
-            let &(lw, lh) = dims.last().unwrap();
-            dims.push((lw.div_ceil(2), lh.div_ceil(2)));
-        }
-        self.layout(&dims, coarse_scale);
+        self.layout_fine(w, h, coarse_scale);
         let n = w * h;
         let b = self.bufs.as_ref().unwrap();
         let coef: Vec<Coef> = (0..n).map(|i| Coef { kx: kx[i] as f32, ky: ky[i] as f32, diag: 0.0, unk: if unk[i] { 1.0 } else { 0.0 } }).collect();
@@ -319,6 +314,28 @@ impl GpuPcg {
         self.queue.write_buffer(&b.coef, 0, bytemuck::cast_slice(&coef));
         // Człon własny w buforze b (wolny do pierwszego rozwiązania).
         self.queue.write_buffer(&b.bs, 0, bytemuck::cast_slice(&ex));
+        self.build_hierarchy();
+    }
+
+    /// Układ hierarchii dla poziomu 0 w×h (bez wysyłania współczynników).
+    pub(crate) fn layout_fine(&mut self, w: usize, h: usize, coarse_scale: f32) {
+        let mut dims = vec![(w, h)];
+        while dims.last().is_some_and(|&(lw, lh)| lw * lh > COARSEST_CELLS && (lw > 2 || lh > 2)) {
+            let &(lw, lh) = dims.last().unwrap();
+            dims.push((lw.div_ceil(2), lh.div_ceil(2)));
+        }
+        self.layout(&dims, coarse_scale);
+    }
+
+    /// Bufor współczynników (Coef: kx, ky, diag, unk) — poziom 0 na początku.
+    pub(crate) fn coef_buffer(&self) -> &wgpu::Buffer {
+        &self.bufs.as_ref().expect("buffers").coef
+    }
+
+    /// Grubsze poziomy i przekątne z poziomu 0 leżącego w buforach
+    /// (współczynniki w `coef`, człon własny w `bs`).
+    pub(crate) fn build_hierarchy(&mut self) {
+        let b = self.bufs.as_ref().unwrap();
         let m = self.matrix.as_ref().unwrap();
         let groups = |cells: usize| (cells as u32).div_ceil(WG);
         let stride = self.param_stride as u32;

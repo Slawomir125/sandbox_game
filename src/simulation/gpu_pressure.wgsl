@@ -10,6 +10,14 @@ struct P {
     yb: u32,
     dt: f32,
     dx: f32,
+    bx0: u32,  // prostokąt niewiadomych (poziom 0 PCG): x0, y0, szer., wys.
+    by0: u32,
+    wl: u32,
+    hl: u32,
+    qr0: u32,  // zakres poprzedniego rozwiązania (rozgrzewka)
+    qr1: u32,
+    groups: u32,
+    pad: u32,
 };
 
 @group(0) @binding(0) var<uniform> p: P;
@@ -24,6 +32,20 @@ struct P {
 @group(0) @binding(8) var<storage, read_write> rho: array<f32>;
 // Układ: [diag | ax | ay | b] po n komórek.
 @group(0) @binding(9) var<storage, read_write> asm_: array<f64>;
+@group(0) @binding(10) var<storage, read_write> q: array<f64>;      // poprawka (trwała między krokami)
+@group(0) @binding(11) var<storage, read_write> r: array<f64>;      // reszta
+@group(0) @binding(12) var<storage, read_write> wt: array<f64>;     // wagi tolerancji
+@group(0) @binding(13) var<storage, read_write> part: array<f64>;   // sumy częściowe redukcji
+// [0] max|b|, [1] max|r| po rozgrzewce, [2] max|r|, [3] tolerancja bazowa,
+// [4] max |r|·wt, [5] skala rozgrzewki Δt/Δt_poprz.
+@group(0) @binding(14) var<storage, read_write> scal: array<f64>;
+@group(0) @binding(15) var<storage, read_write> e: array<f32>;      // prawa strona/wynik PCG (lokalnie)
+@group(0) @binding(16) var<storage, read_write> pcoef: array<vec4<f32>>; // poziom 0 PCG (kx, ky, diag, unk)
+
+const RELATIVE_RESIDUAL: f64 = 1e-9;
+const CELL_RELATIVE_RESIDUAL: f64 = 1e-6;
+const WG: u32 = 256u;
+var<workgroup> red: array<f64, 256>;
 
 const NQ: u32 = 13u;
 const NS: u32 = 12u;
@@ -163,4 +185,174 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
     asm_[n + i] = ax;
     asm_[2u * n + i] = ay;
     asm_[3u * n + i] = bb;
+}
+
+
+// ── Rozwiązanie: rozgrzewka, tolerancje, poziom 0 PCG, rundy poprawiania ──
+fn in_rows(i: u32) -> bool { let y = i / p.w; return y >= p.y0 && y < p.y1; }
+fn unk_i(i: u32) -> bool { return unknown(i32(i % p.w), i32(i / p.w)); }
+
+// (A·src)_i jak `fluid.rs::matvec` (sąsiedzi w wierszach [y0, y1)).
+fn a_times_q(i: u32) -> f64 {
+    let n = n_cells();
+    let x = i % p.w;
+    let y = i / p.w;
+    var v = asm_[i] * q[i];
+    if (x + 1u < p.w) { v = v + asm_[n + i] * q[i + 1u]; }
+    if (x > 0u) { v = v + asm_[n + i - 1u] * q[i - 1u]; }
+    if (y + 1u < p.y1) { v = v + asm_[2u * n + i] * q[i + p.w]; }
+    if (y > p.y0) { v = v + asm_[2u * n + i - p.w] * q[i - p.w]; }
+    return v;
+}
+
+@compute @workgroup_size(256)
+fn warm_q(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= n_cells() || !in_rows(i)) { return; }
+    if (unk_i(i) && i >= p.qr0 && i < p.qr1 && scal[5] > f64(0.0)) { q[i] = q[i] * scal[5]; } else { q[i] = f64(0.0); }
+}
+
+@compute @workgroup_size(256)
+fn resid_warm(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= n_cells() || !in_rows(i)) { return; }
+    let b = asm_[3u * n_cells() + i];
+    if (unk_i(i)) { r[i] = b - a_times_q(i); } else { r[i] = b; }
+}
+
+fn reduce_part(lid: u32, wid: u32, v: f64) {
+    red[lid] = v;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid < st) { red[lid] = max(red[lid], red[lid + st]); }
+        workgroupBarrier();
+    }
+    if (lid == 0u) { part[wid] = red[0]; }
+}
+
+fn reduce_final(lid: u32, slot: u32) {
+    var m = f64(0.0);
+    for (var k = lid; k < p.groups; k += WG) { m = max(m, part[k]); }
+    red[lid] = m;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid < st) { red[lid] = max(red[lid], red[lid + st]); }
+        workgroupBarrier();
+    }
+    if (lid == 0u) { scal[slot] = red[0]; }
+}
+
+@compute @workgroup_size(256)
+fn red_absb(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var v = f64(0.0);
+    if (i < n_cells() && in_rows(i)) { v = abs(asm_[3u * n_cells() + i]); }
+    reduce_part(lid.x, wid.x, v);
+}
+
+@compute @workgroup_size(256)
+fn red_absr(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var v = f64(0.0);
+    if (i < n_cells() && in_rows(i)) { v = abs(r[i]); }
+    reduce_part(lid.x, wid.x, v);
+}
+
+@compute @workgroup_size(256)
+fn red_wr(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let i = gid.x;
+    var v = f64(0.0);
+    if (i < n_cells() && in_rows(i)) { v = abs(r[i]) * wt[i]; }
+    reduce_part(lid.x, wid.x, v);
+}
+
+@compute @workgroup_size(256)
+fn fin0(@builtin(local_invocation_id) lid: vec3<u32>) { reduce_final(lid.x, 0u); }
+@compute @workgroup_size(256)
+fn fin1(@builtin(local_invocation_id) lid: vec3<u32>) { reduce_final(lid.x, 1u); }
+@compute @workgroup_size(256)
+fn fin2(@builtin(local_invocation_id) lid: vec3<u32>) { reduce_final(lid.x, 2u); }
+@compute @workgroup_size(256)
+fn fin4(@builtin(local_invocation_id) lid: vec3<u32>) { reduce_final(lid.x, 4u); }
+
+// Rozgrzewka pogarszająca resztę odrzucona: r = b, q = 0.
+@compute @workgroup_size(256)
+fn warm_select(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= n_cells() || !in_rows(i)) { return; }
+    if (scal[1] > scal[0]) {
+        r[i] = asm_[3u * n_cells() + i];
+        q[i] = f64(0.0);
+    }
+}
+
+// Wagi: 1/max(tolerancja, 1e-6·|b_i| tylko w pełnych komórkach).
+@compute @workgroup_size(256)
+fn weights(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= n_cells() || !in_rows(i)) { return; }
+    var tol = max(scal[3], RELATIVE_RESIDUAL * scal[0]);
+    tol = min(tol, f64(0.05) * scal[2]);
+    tol = max(tol, f64(1e-9));
+    var rel = f64(0.0);
+    if (cell[i].y >= 0.99 && cell[i].x >= 0.99) { rel = CELL_RELATIVE_RESIDUAL * abs(asm_[3u * n_cells() + i]); }
+    wt[i] = f64(1.0) / max(tol, rel);
+}
+
+fn global_of(k: u32) -> u32 { return (p.by0 + k / p.wl) * p.w + p.bx0 + k % p.wl; }
+
+// Poziom 0 PCG z układu (jak w `solve_pressure`): sprzężenia wewnątrz
+// prostokąta, człon własny = diag − Σ sprzężeń do niewiadomych.
+@compute @workgroup_size(256)
+fn fill_level0(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.wl * p.hl) { return; }
+    let n = n_cells();
+    let i = global_of(k);
+    let x = i % p.w;
+    let y = i / p.w;
+    if (!unk_i(i)) {
+        pcoef[k] = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        e[k] = 0.0;
+        return;
+    }
+    var kx = f64(0.0);
+    var ky = f64(0.0);
+    if (x + 1u < p.bx0 + p.wl) { kx = -asm_[n + i]; }
+    if (y + 1u < p.by0 + p.hl) { ky = -asm_[2u * n + i]; }
+    var incident = -asm_[n + i];
+    if (y + 1u < p.y1) { incident = incident + -asm_[2u * n + i]; }
+    if (x > 0u) { incident = incident + -asm_[n + i - 1u]; }
+    if (y > p.y0) { incident = incident + -asm_[2u * n + i - p.w]; }
+    pcoef[k] = vec4<f32>(f32(kx), f32(ky), 0.0, 1.0);
+    e[k] = f32(asm_[i] - incident);
+}
+
+@compute @workgroup_size(256)
+fn r_to_e(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.wl * p.hl) { return; }
+    e[k] = f32(r[global_of(k)]);
+}
+
+// q += e, r −= A·e (e zerowe poza prostokątem; wiersze jak w matvec).
+@compute @workgroup_size(256)
+fn update_rq(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.wl * p.hl) { return; }
+    let i = global_of(k);
+    let lx = k % p.wl;
+    let ly = k / p.wl;
+    let ek = f64(e[k]);
+    q[i] = q[i] + ek;
+    if (!unk_i(i)) { return; }
+    let n = n_cells();
+    let x = i % p.w;
+    let y = i / p.w;
+    var v = asm_[i] * ek;
+    if (x + 1u < p.w && lx + 1u < p.wl) { v = v + asm_[n + i] * f64(e[k + 1u]); }
+    if (x > 0u && lx > 0u) { v = v + asm_[n + i - 1u] * f64(e[k - 1u]); }
+    if (y + 1u < p.y1 && ly + 1u < p.hl) { v = v + asm_[2u * n + i] * f64(e[k + p.wl]); }
+    if (y > p.y0 && ly > 0u) { v = v + asm_[2u * n + i - p.w] * f64(e[k - p.wl]); }
+    r[i] = r[i] - v;
 }
