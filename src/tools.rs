@@ -101,8 +101,9 @@ pub(crate) const PAINT_OPTIONS: [PaintKind; 27] = [
 ];
 
 /// Liczba opcji faktycznie pokazywanych w palecie (ostatnia pozycja tablicy
-/// to wypełniacz do równej liczby).
-pub(crate) const PAINT_OPTION_COUNT: usize = 25;
+/// to wypełniacz do równej liczby) — liczona z tablicy, żeby nowa opcja nie
+/// wypychała ostatnich (gumki) poza paletę.
+pub(crate) const PAINT_OPTION_COUNT: usize = PAINT_OPTIONS.len() - 1;
 
 pub(crate) struct Brush {
     pub(crate) paint: PaintKind,
@@ -199,4 +200,22 @@ pub(crate) fn commit_body_buffer(
     };
     buffer.clear();
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Każda opcja z tablicy (poza wypełniaczem) jest widoczna w palecie —
+    /// nowa pozycja nie może wypchnąć gumki poza paletę.
+    #[test]
+    fn palette_shows_every_option_including_eraser() {
+        let shown = &PAINT_OPTIONS[..PAINT_OPTION_COUNT];
+        assert!(shown.contains(&PaintKind::Material(Material::Empty)), "eraser missing from the palette");
+        assert!(shown.contains(&PaintKind::Material(Material::CheckValve)));
+        for (k, opt) in shown.iter().enumerate() {
+            assert!(!shown[..k].contains(opt), "duplicate palette entry {}", opt.label());
+        }
+        assert_eq!(shown.len() % 2, 0, "palette laid out in two columns");
+    }
 }
