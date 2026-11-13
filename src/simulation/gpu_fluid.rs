@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::gpu_pcg::GpuPcg;
+use super::gpu_pressure::GpuPressure;
 use super::gpu_refine::GpuRefine;
 use super::gpu_transport::GpuTransport;
 
@@ -14,6 +15,8 @@ pub struct GpuFluid {
     /// Poprawianie w f64 na karcie (None — karta bez `SHADER_F64`; wtedy
     /// rundy poprawiania liczy CPU).
     pub refine: Option<GpuRefine>,
+    /// Równanie stanu i składanie układu na karcie (f64).
+    pub pressure: Option<GpuPressure>,
     pub adapter_name: String,
 }
 
@@ -63,7 +66,9 @@ impl GpuFluid {
         // kosztuje więcej, niż oszczędzają rundy (zmierzone). Opłaci się,
         // gdy składanie i korekta prędkości będą na GPU.
         let refine = (f64_ok && std::env::var_os("SBX_GPU_REFINE").is_some()).then(|| GpuRefine::new(&device));
+        let pressure = f64_ok.then(|| GpuPressure::new(&device, &queue));
         Some(Self {
+            pressure,
             pcg: GpuPcg::with_device(device.clone(), queue.clone(), name.clone()),
             transport: GpuTransport::with_device(device, queue),
             refine,

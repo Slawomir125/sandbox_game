@@ -445,7 +445,7 @@ impl Grid {
                 .collect();
             let g = self.gravity_m_s2;
             let gpu = self.gpu.as_mut().unwrap();
-            gpu.transport.velocity(w, h, &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
+            gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
             lap(1);
         } else {
             self.advect_face_velocities(dt, y0, y1);
@@ -944,6 +944,9 @@ impl Grid {
         }
 
         stage_add(6, &mut tt);
+        if std::env::var_os("SBX_CHECK_ASM").is_some() {
+            self.check_gpu_assembly(dt, y0, y1);
+        }
         // PCG z MIC(0) (Bridson, "Fluid Simulation for Computer Graphics").
         let ps = &mut self.pressure_scratch;
         // Rozgrzewka: q z poprzedniego rozwiązania (przeskalowane o Δt/Δt_poprz),
@@ -1268,6 +1271,45 @@ impl Grid {
         }
         ps.last_iterations = iters;
         stage_add(8, &mut tt);
+    }
+
+    /// Kontrola: równanie stanu i składanie układu na GPU wobec CPU (te same
+    /// dane wejściowe), największe różnice na stderr.
+    fn check_gpu_assembly(&mut self, dt: f32, y0: usize, y1: usize) {
+        let (w, h) = (self.width, self.height);
+        let ya = y0.saturating_sub(2);
+        let yb = (y1 + 2).min(h);
+        let pamb: Vec<f64> = (-1..=h as isize).map(|r| self.ambient_pressure_row(r)).collect();
+        let Some(gf) = self.gpu.as_mut() else { return };
+        let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, .. } = &mut **gf;
+        let Some(pr) = pressure.as_mut() else { return };
+        pr.assemble(transport, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb);
+        let (pst, rho, a) = pr.download(transport);
+        let n = w * h;
+        let ps = &self.pressure_scratch;
+        let mut worst = [(0.0f64, 0usize); 6];
+        for y in ya..yb {
+            for x in 0..w {
+                let i = y * w + x;
+                let rel = |c: f64, g: f64| (c - g).abs() / c.abs().max(1e-30);
+                let vals = [
+                    if self.open_gas_scratch[i] { rel(ps.p_star[i], pst[i]) } else { 0.0 },
+                    if self.open_gas_scratch[i] { rel(ps.rho_tot[i] as f64, rho[i] as f64) } else { 0.0 },
+                    if y >= y0 && y < y1 { rel(ps.adiag[i], a[i]) } else { 0.0 },
+                    if y >= y0 && y < y1 { rel(ps.ax[i], a[n + i]) } else { 0.0 },
+                    if y >= y0 && y < y1 { rel(ps.ay[i], a[2 * n + i]) } else { 0.0 },
+                    if y >= y0 && y < y1 { (ps.r[i] - a[3 * n + i]).abs() } else { 0.0 },
+                ];
+                for (k, v) in vals.into_iter().enumerate() {
+                    if v > worst[k].0 {
+                        worst[k] = (v, i);
+                    }
+                }
+            }
+        }
+        let names = ["p*", "rho", "diag", "ax", "ay", "b(abs)"];
+        let msg: Vec<String> = worst.iter().zip(names).map(|((v, i), nm)| format!("{nm} {v:.2e}@({},{})", i % w, i / w)).collect();
+        eprintln!("asm check: {}", msg.join("  "));
     }
 
     /// out = A·src w wierszach [r0, r1) (5-punktowy, symetryczny).

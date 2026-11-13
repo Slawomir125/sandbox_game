@@ -255,6 +255,48 @@ impl GpuTransport {
         self.bufs = Some(b);
     }
 
+    pub(crate) fn device_queue(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+
+    /// Bufory współdzielone z modułem ciśnienia: geometria, ścianki u i v,
+    /// stan gazu (AoS 13).
+    pub(crate) fn shared_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) {
+        let b = self.bufs.as_ref().expect("transport buffers");
+        (&b.cell, &b.fu, &b.fv, &b.gres)
+    }
+
+    /// Różnice stanu gazu (gatunki + T, zero w komórkach zamkniętych)
+    /// względem kopii na karcie (aktualizuje kopię).
+    fn gas_deltas(&mut self, gas: &[[f32; 12]], temp: &[f32], open: &[bool]) -> Vec<f32> {
+        // Bloki po BLK komórek: każdy zbiera swoje różnice lokalnie.
+        const BLK: usize = 1024;
+        self
+            .mirror_gas
+            .par_chunks_mut(NQ * BLK)
+            .enumerate()
+            .map(|(blk, ms)| {
+                let mut v = Vec::new();
+                for (k, m) in ms.chunks_mut(NQ).enumerate() {
+                    let i = blk * BLK + k;
+                    let mut want = [0.0f32; NQ];
+                    if open[i] {
+                        want[..12].copy_from_slice(&gas[i]);
+                        want[12] = temp[i];
+                    }
+                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                        continue;
+                    }
+                    m.copy_from_slice(&want);
+                    v.push(f32::from_bits(i as u32));
+                    v.extend_from_slice(&want);
+                }
+                v
+            })
+            .collect::<Vec<Vec<f32>>>()
+            .concat()
+    }
+
     /// Różnice geometrii względem kopii na karcie (aktualizuje kopię).
     fn cell_deltas(&mut self, cellv: &[[f32; 4]]) -> Vec<f32> {
         const BLK: usize = 1024;
@@ -300,16 +342,20 @@ impl GpuTransport {
     /// aktywne [y0, y1). Wynik do `fu`, `fv` (w miejscu) i `nu_t` (wiersze
     /// [y0−1, y1+1)).
     #[allow(clippy::too_many_arguments)]
-    pub fn velocity(&mut self, w: usize, h: usize, cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, fu: &mut [f32], fv: &mut [f32], nu_t: &mut [f32]) {
+    pub fn velocity(&mut self, w: usize, h: usize, gas: (&[[f32; 12]], &[f32], &[bool]), cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, fu: &mut [f32], fv: &mut [f32], nu_t: &mut [f32]) {
         self.ensure(w, h);
         if self.mirror_cell.len() != w * h {
             self.mirror_gas = vec![f32::NAN; w * h * NQ];
             self.mirror_cell = vec![[f32::NAN; 4]; w * h];
         }
+        // Stan gazu na karcie aktualny już na początku kroku (spalanie i
+        // ciepło zmieniły go na CPU) — potrzebny równaniu stanu na GPU.
+        let dg = self.gas_deltas(gas.0, gas.1, gas.2);
         let dc = self.cell_deltas(cell);
-        self.fit_delta_buffers(0, dc.len());
+        self.fit_delta_buffers(dg.len(), dc.len());
         let b = self.bufs.as_ref().unwrap();
         let n_dcell = dc.len() / 5;
+        let n_dgas = dg.len() / (NQ + 1);
         let p = Params {
             w: w as u32,
             h: h as u32,
@@ -322,7 +368,7 @@ impl GpuTransport {
             dt,
             d_max: 0.2 * dx * dx / dt,
             dx,
-            n_dgas: 0,
+            n_dgas: n_dgas as u32,
             n_dcell: n_dcell as u32,
             vy0: y0 as u32,
             vy1: y1 as u32,
@@ -335,6 +381,9 @@ impl GpuTransport {
         if !dc.is_empty() {
             self.queue.write_buffer(&self.dcell, 0, bytemuck::cast_slice(&dc));
         }
+        if !dg.is_empty() {
+            self.queue.write_buffer(&self.dgas, 0, bytemuck::cast_slice(&dg));
+        }
         self.queue.write_buffer(&b.fu, 0, bytemuck::cast_slice(fu));
         self.queue.write_buffer(&b.fv, 0, bytemuck::cast_slice(fv));
         let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
@@ -346,6 +395,10 @@ impl GpuTransport {
             if n_dcell > 0 {
                 pass.set_pipeline(&self.scatter_cell);
                 pass.dispatch_workgroups((n_dcell as u32).div_ceil(WG), 1, 1);
+            }
+            if n_dgas > 0 {
+                pass.set_pipeline(&self.scatter_gas);
+                pass.dispatch_workgroups((n_dgas as u32).div_ceil(WG), 1, 1);
             }
             pass.set_pipeline(&self.advect_faces);
             pass.dispatch_workgroups(gf, 1, 1);
@@ -392,32 +445,7 @@ impl GpuTransport {
             self.mirror_cell = vec![[f32::NAN; 4]; n];
         }
         let (gas, temp, open, cellv) = (inp.gas, inp.temperature, inp.open, inp.cell);
-        // Bloki po BLK komórek: każdy zbiera swoje różnice lokalnie.
-        const BLK: usize = 1024;
-        let dg: Vec<f32> = self
-            .mirror_gas
-            .par_chunks_mut(NQ * BLK)
-            .enumerate()
-            .map(|(blk, ms)| {
-                let mut v = Vec::new();
-                for (k, m) in ms.chunks_mut(NQ).enumerate() {
-                    let i = blk * BLK + k;
-                    let mut want = [0.0f32; NQ];
-                    if open[i] {
-                        want[..12].copy_from_slice(&gas[i]);
-                        want[12] = temp[i];
-                    }
-                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
-                        continue;
-                    }
-                    m.copy_from_slice(&want);
-                    v.push(f32::from_bits(i as u32));
-                    v.extend_from_slice(&want);
-                }
-                v
-            })
-            .collect::<Vec<Vec<f32>>>()
-            .concat();
+        let dg = self.gas_deltas(gas, temp, open);
         let dc = self.cell_deltas(cellv);
         let (n_dgas, n_dcell) = (dg.len() / (NQ + 1), dc.len() / 5);
         self.fit_delta_buffers(dg.len(), dc.len());
