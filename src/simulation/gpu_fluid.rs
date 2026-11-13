@@ -5,11 +5,15 @@
 use std::sync::Arc;
 
 use super::gpu_pcg::GpuPcg;
+use super::gpu_refine::GpuRefine;
 use super::gpu_transport::GpuTransport;
 
 pub struct GpuFluid {
     pub pcg: GpuPcg,
     pub transport: GpuTransport,
+    /// Poprawianie w f64 na karcie (None — karta bez `SHADER_F64`; wtedy
+    /// rundy poprawiania liczy CPU).
+    pub refine: Option<GpuRefine>,
     pub adapter_name: String,
 }
 
@@ -47,10 +51,22 @@ pub fn request_device_with(features: wgpu::Features) -> Option<(Arc<wgpu::Device
 
 impl GpuFluid {
     pub fn new() -> Option<Self> {
-        let (device, queue, name) = request_device()?;
+        let (device, queue, name, f64_ok) = match request_device_with(wgpu::Features::SHADER_F64) {
+            Some((d, q, n)) => (d, q, n, true),
+            None => {
+                let (d, q, n) = request_device()?;
+                (d, q, n, false)
+            }
+        };
+        // Poprawianie f64 na karcie: domyślnie wyłączone — dopóki macierz i
+        // reszta powstają na CPU, ich wysyłka (~12 ms/tick na scenie silnika)
+        // kosztuje więcej, niż oszczędzają rundy (zmierzone). Opłaci się,
+        // gdy składanie i korekta prędkości będą na GPU.
+        let refine = (f64_ok && std::env::var_os("SBX_GPU_REFINE").is_some()).then(|| GpuRefine::new(&device));
         Some(Self {
             pcg: GpuPcg::with_device(device.clone(), queue.clone(), name.clone()),
             transport: GpuTransport::with_device(device, queue),
+            refine,
             adapter_name: name,
         })
     }

@@ -5,6 +5,7 @@ pub mod heat;
 pub mod joints;
 pub mod gpu_fluid;
 pub mod gpu_pcg;
+pub mod gpu_refine;
 pub mod gpu_transport;
 pub mod multigrid;
 pub mod pressure;

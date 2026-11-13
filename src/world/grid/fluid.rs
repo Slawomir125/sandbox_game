@@ -1066,6 +1066,71 @@ impl Grid {
         // (reszta liczona tu dokładnie) — ten sam wynik co CPU z dokładnością
         // tolerancji, a dla dużych obszarów wielokrotnie szybciej.
         if nl >= GPU_MIN_CELLS {
+            if let Some(gf) = self.gpu.as_mut() {
+                let crate::simulation::gpu_fluid::GpuFluid { pcg, refine, .. } = &mut **gf;
+                if let Some(refine) = refine.as_mut() {
+                    // Poprawianie w f64 na karcie: układ lokalnego prostokąta
+                    // wysłany raz, na rundę wraca tylko max-norma reszty.
+                    let mut a0 = vec![0.0f64; nl];
+                    let mut axl = vec![0.0f64; nl];
+                    let mut ayl = vec![0.0f64; nl];
+                    let mut rl = vec![0.0f64; nl];
+                    let mut wl_ = vec![0.0f64; nl];
+                    for y in by0..by1 {
+                        for x in bx0..bx1 {
+                            let (i, k) = (y * w + x, (y - by0) * wl + (x - bx0));
+                            a0[k] = ps.adiag[i];
+                            axl[k] = if x + 1 < bx1 { ps.ax[i] } else { 0.0 };
+                            ayl[k] = if y + 1 < by1 { ps.ay[i] } else { 0.0 };
+                            rl[k] = ps.r[i];
+                            wl_[k] = ps.wt[i];
+                        }
+                    }
+                    // Reszta poza prostokątem (bez niewiadomych) się nie zmienia.
+                    let mut outside = 0.0f64;
+                    for i in r0..r1 {
+                        let (x, y) = (i % w, i / w);
+                        if !(bx0..bx1).contains(&x) || !(by0..by1).contains(&y) {
+                            outside = outside.max(ps.r[i].abs() * ps.wt[i]);
+                        }
+                    }
+                    pcg.set_matrix_fine(wl, hl, &ps.mg_unk[..nl], &ps.mg_extra[..nl], &ps.mg_kx[..nl], &ps.mg_ky[..nl], crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+                    refine.upload(pcg, wl, hl, &a0, &axl, &ayl, &rl, &wl_, &ps.mg_unk[..nl]);
+                    let mut max_r = weighted_max(ps);
+                    let (mut iters, mut rounds) = (0usize, 0usize);
+                    let mut rate = GPU_RATE;
+                    let mut prev: Option<(f64, usize)> = None;
+                    for round in 0..GPU_MAX_OUTER {
+                        if max_r <= 1.0 {
+                            break;
+                        }
+                        if let Some((r_before, it)) = prev {
+                            rate = (max_r / r_before).powf(1.0 / it as f64).clamp(0.3, 0.9);
+                        }
+                        let ratio = (0.5 / max_r).clamp(1e-12, 1.0);
+                        let min_it = if round == 0 { 2.0 } else { 6.0 };
+                        let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
+                        prev = Some((max_r, inner));
+                        max_r = (refine.round(pcg, inner) as f64).max(outside);
+                        iters += inner;
+                        rounds += 1;
+                    }
+                    if rounds > 0 {
+                        let ql = refine.download_q(pcg);
+                        for y in by0..by1 {
+                            for x in bx0..bx1 {
+                                ps.q[y * w + x] += ql[(y - by0) * wl + (x - bx0)];
+                            }
+                        }
+                    }
+                    ps.last_iterations = iters;
+                    SOLVE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    SOLVE_STATS[1].fetch_add(rounds as u64, std::sync::atomic::Ordering::Relaxed);
+                    SOLVE_STATS[2].fetch_add(iters as u64, std::sync::atomic::Ordering::Relaxed);
+                    stage_add(8, &mut tt);
+                    return;
+                }
+            }
             if let Some(gpu) = self.gpu.as_mut().map(|g| &mut g.pcg) {
                 let mut iters = 0;
                 let mut rate = GPU_RATE;

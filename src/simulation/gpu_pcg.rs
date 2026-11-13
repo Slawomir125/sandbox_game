@@ -406,20 +406,17 @@ impl GpuPcg {
         total
     }
 
-    /// `iterations` iteracji MG-PCG dla prawej strony r (macierz z
-    /// `set_matrix`), od q = 0.
-    pub fn solve_rhs(&mut self, r: &[f64], iterations: usize) -> Vec<f32> {
+    /// Nagrywa do przebiegu `iterations` iteracji MG-PCG od q = 0 dla prawej
+    /// strony leżącej w buforze `rhs_buffer()` (f32, n komórek); wynik q
+    /// trafia z powrotem do tego bufora.
+    pub(crate) fn encode_iterations<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>, iterations: usize) {
         let m = self.matrix.as_ref().expect("set_matrix first");
-        let n = m.n;
-        assert_eq!(r.len(), n);
         let b = self.bufs.as_ref().unwrap();
-        let rf: Vec<f32> = r.iter().map(|&v| v as f32).collect();
-        self.queue.write_buffer(&b.bs, 0, bytemuck::cast_slice(&rf));
         let groups = |cells: usize| (cells as u32).div_ceil(WG);
         let stride = self.param_stride as u32;
         let pipes = &self.pipes;
         let mut cmds: Vec<Cmd> = Vec::new();
-        let g = (groups(n), 1);
+        let g = (groups(m.n), 1);
         let p_sigma = m.pcg_base;
         cmds.push((&pipes.load_r, p_sigma, g));
         cmds.push((&pipes.pre, p_sigma, g));
@@ -437,14 +434,35 @@ impl GpuPcg {
             cmds.push((&pipes.update_s2, p_snew, g));
         }
         cmds.push((&pipes.extract_q, p_sigma, g));
+        for &(pipe, pidx, (gx, gy)) in &cmds {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &b.bind, &[pidx as u32 * stride]);
+            pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
+        }
+    }
+
+    /// Bufor prawej strony / wyniku (f32) — wspólny z `GpuRefine`.
+    pub(crate) fn rhs_buffer(&self) -> &wgpu::Buffer {
+        &self.bufs.as_ref().expect("buffers").bs
+    }
+
+    pub(crate) fn device_queue(&self) -> (&wgpu::Device, &wgpu::Queue) {
+        (&self.device, &self.queue)
+    }
+
+    /// `iterations` iteracji MG-PCG dla prawej strony r (macierz z
+    /// `set_matrix`), od q = 0.
+    pub fn solve_rhs(&mut self, r: &[f64], iterations: usize) -> Vec<f32> {
+        let m = self.matrix.as_ref().expect("set_matrix first");
+        let n = m.n;
+        assert_eq!(r.len(), n);
+        let b = self.bufs.as_ref().unwrap();
+        let rf: Vec<f32> = r.iter().map(|&v| v as f32).collect();
+        self.queue.write_buffer(&b.bs, 0, bytemuck::cast_slice(&rf));
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_pcg") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("pcg"), timestamp_writes: None });
-            for &(pipe, pidx, (gx, gy)) in &cmds {
-                pass.set_pipeline(pipe);
-                pass.set_bind_group(0, &b.bind, &[pidx as u32 * stride]);
-                pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
-            }
+            self.encode_iterations(&mut pass, iterations);
         }
         let bytes = (n * 4) as u64;
         enc.copy_buffer_to_buffer(&b.bs, 0, &b.staging, 0, bytes);
