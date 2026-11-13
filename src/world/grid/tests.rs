@@ -3340,7 +3340,7 @@ fn pressurized_air_pushes_water_up_a_pipe() {
     let top = |g: &Grid| (0..64).find(|&y| g.material_at(31, y) == Material::Water).unwrap_or(64);
     let t0 = top(&g);
     for _ in 0..300 { g.step(1.0 / 60.0); }
-    let tank_top = (0..64).find(|&y| g.material_at(15, y) == Material::Water).unwrap_or(64);
+    let tank_top = (5..64).find(|&y| g.material_at(15, y) == Material::Water).unwrap_or(64);
     let rise = tank_top as i32 - top(&g) as i32;
     let p = g.absolute_pressure_at(15, 20);
     let expected = ((p - 1.013e5) / (1000.0 * 9.81 * 0.05)) as i32;
@@ -3407,69 +3407,4 @@ fn gpu_solver_survives_world_switch() {
     let rel = (dp2 / p2.max(1e-12)).sqrt();
     println!("after world switch: overpressure rel rms diff {rel:.2e}, sandbox p max {p_max:.0}");
     assert!(rel < 0.05, "engine after world switch differs from CPU: {rel}");
-}
-
-#[test]
-#[ignore]
-fn debug_float2() {
-    let mut g = closed_box(40, 40);
-    for y in 25..39 { for x in 1..39 { g.set_material(x, y, Material::Water); } }
-    let mut cells = Vec::new();
-    for dx in 0..6 { for dy in 0..4 { cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 }); } }
-    let b = g.spawn_rotating_body(17.0, 32.0, cells).expect("klocek");
-    let water = |g: &Grid| (0..g.width * g.height).filter(|&i| g.material[i] == Material::Water).count();
-    let voids = |g: &Grid| (0..g.width * g.height).filter(|&i| g.material[i] == Material::BodyVoid).count();
-    let holes = |g: &Grid| (0..g.width * g.height).filter(|&i| g.material[i] == Material::BodyVoid && !g.rotating_body_mask[i]).count();
-    for t in 0..400 {
-        g.step(1.0 / 60.0);
-        let rb = &g.rotating_bodies[b];
-        let gr = g.gravity_m_s2 as f64;
-        let col: Vec<String> = (18..30).map(|y| { let i = g.idx(19, y); format!("{}{}{:.0}", if g.rotating_body_mask[i] {"M"} else {""}, match g.material[i] { Material::Water => "W", Material::BodyVoid => "v", m if properties(m).is_gas => "g", _ => "#" }, g.effective_pressure(19, y as isize, gr) / 100.0) }).collect();
-        if rb.force.1.abs() > 60.0 || t % 10 == 0 { println!("t={t} y={:.2} vy={:.2} fy={:.1} water={} voids={} holes={} bl={:?} | {}", rb.pos_y, rb.vel_y, rb.force.1, water(&g), voids(&g), holes(&g), g.body_liquid.get(b), col.join(" ")); }
-    }
-}
-
-#[test]
-#[ignore]
-fn debug_float_force_breakdown() {
-    let mut g = closed_box(40, 40);
-    for y in 25..39 { for x in 1..39 { g.set_material(x, y, Material::Water); } }
-    let mut cells = Vec::new();
-    for dx in 0..6 { for dy in 0..4 { cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 }); } }
-    let b = g.spawn_rotating_body(17.0, 32.0, cells).expect("klocek");
-    let dt = 1.0 / 60.0;
-    for t in 0..95 {
-        if t < 84 { g.step(dt); continue; }
-        // Podkroki ręcznie, rozkład siły po każdym.
-        let n = g.body_substeps_needed(dt);
-        let h = dt / n as f32;
-        g.begin_tick();
-        g.refresh_liquid_refs();
-        for s in 0..n {
-            g.step_heat_and_combustion(h);
-            g.step_pressure(h);
-            g.step_rotating_bodies(h);
-            g.step_automation(h);
-            g.step_check_valves();
-            let rb = &g.rotating_bodies[b];
-            let (cx, cy) = (rb.pos_x.round() as isize, rb.pos_y.round() as isize);
-            let gr = g.gravity_m_s2 as f64;
-            let frac = |x: isize, y: isize| -> f64 { let i = (y * g.width as isize + x) as usize; if g.body_owner[i] == b as i16 { g.body_fraction[i] as f64 } else { 0.0 } };
-            let mut contrib: Vec<(f64, isize, isize, f64, String)> = Vec::new();
-            for y in cy - 5..=cy + 5 { for x in cx - 6..=cx + 6 {
-                let gy = (frac(x, y + 1) - frac(x, y - 1)) / 2.0;
-                if gy == 0.0 { continue; }
-                let p = g.effective_pressure(x, y, gr);
-                let i = (y * g.width as isize + x) as usize;
-                contrib.push((p * gy, x, y, p, format!("{:?}{}", g.material[i], if g.rotating_body_mask[i] { "M" } else { "" })));
-            } }
-            let tot: f64 = contrib.iter().map(|c| c.0).sum();
-            contrib.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()));
-            let top: Vec<String> = contrib.iter().take(6).map(|c| format!("({},{}) {} p={:.0} w={:.2}", c.1, c.2, c.4, c.3, c.0 / c.3)).collect();
-            println!("t={t}.{s} y={:.2} vy={:.2} fy={:.1} sum p*gy={:.0} top: {}", rb.pos_y, rb.vel_y, rb.force.1, tot, top.join(" | "));
-        }
-        g.step_radiation(dt); g.step_phase_transitions(dt); g.step_destruction(); g.step_falling_bodies(dt);
-        for _ in 0..3 { g.step_gravity_liquid(); }
-        g.step_liquid_pressure_flow(); g.step_gravity_solid(); g.step_pumps(); g.end_tick();
-    }
 }

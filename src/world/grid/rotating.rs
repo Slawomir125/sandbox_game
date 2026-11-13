@@ -868,10 +868,9 @@ impl Grid {
             if is_liquid(m) && f_new >= 0.5 && f_old < 0.5 {
                 covers.push(i);
             } else if m == Material::BodyVoid && f_old >= 0.5 && f_new < 0.5 {
-                // Poniżej lustra zalewa ją ciecz; powyżej (albo bez cieczy
-                // obok) — gaz z sąsiadów. Gaz poniżej lustra zostawał pod
-                // bryłą jako uwięziony bąbel sprężany przy każdym ruchu.
-                if self.below_liquid_level(i) || !self.void_to_gas(i, f_new) {
+                // Przy gazie — gaz z sąsiadów; bez gazu obok — dziura,
+                // którą zaleje ciecz.
+                if !self.void_to_gas(i, f_new) {
                     holes.insert(i);
                 }
             } else {
@@ -891,41 +890,6 @@ impl Grid {
                 self.fill_hole_from_surface(h);
             }
         }
-    }
-
-    /// Czy komórka leży poniżej poziomu sąsiedniej cieczy: ciśnienie
-    /// hydrostatyczne cieczy na tej wysokości przewyższa ciśnienie gazu obok
-    /// (o pół komórki słupa). Bez cieczy obok — false.
-    fn below_liquid_level(&self, i: usize) -> bool {
-        let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
-        let (w, h) = (self.width as isize, self.height as isize);
-        let (mut liq, mut gas_p) = (None, None);
-        for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
-            let (nx, ny) = (x + dx, y + dy);
-            if nx < 0 || ny < 0 || nx >= w || ny >= h {
-                continue;
-            }
-            let j = (ny * w + nx) as usize;
-            if self.rotating_body_mask[j] {
-                continue;
-            }
-            if is_liquid(self.material[j]) && liq.is_none() {
-                liq = Some(j);
-            } else if self.gas_open(j) {
-                gas_p = Some(gas_p.map_or(self.pressure[j] as f64, |p: f64| p.max(self.pressure[j] as f64)));
-            }
-        }
-        let Some(l) = liq else { return false };
-        let Some(pg) = gas_p else { return true };
-        let r = self.liquid_ref[l];
-        if !r.is_finite() {
-            // Bez znanej hydrostatyki: ciecz pod spodem albo z boku → poniżej.
-            return y + 1 < h && is_liquid(self.material[((y + 1) * w + x) as usize]);
-        }
-        let rho = properties(self.material[l]).density as f64;
-        let cs = heat::CELL_SIZE_M as f64;
-        let g = self.gravity_m_s2 as f64;
-        r as f64 + rho * g * y as f64 * cs > pg + 0.5 * rho * g * cs
     }
 
     /// Pustka odsłonięta przez bryłę przy gazie: staje się gazem z sąsiadów
@@ -1198,6 +1162,18 @@ impl Grid {
     pub(super) fn effective_pressure(&self, x: isize, y: isize, g: f64) -> f64 {
         let w = self.width as isize;
         let i = (y * w + x) as usize;
+        if self.rotating_body_mask[i] {
+            // Komórka pod bryłą zanurzoną (choćby częściowo) w cieczy:
+            // hydrostatyka tej cieczy, nad lustrem — gaz nad cieczą. Bez
+            // względu na to, czy pod bryłą jest pustka, czy resztka gazu —
+            // inaczej przy każdym przejściu komórki siła skacze.
+            let b = self.body_owner[i];
+            if let Some(&(r, rho, pg)) = (b >= 0).then(|| self.body_liquid.get(b as usize)).flatten() {
+                if r.is_finite() && rho > 0.0 {
+                    return (r as f64 + rho as f64 * g * y as f64 * heat::CELL_SIZE_M as f64).max(pg as f64);
+                }
+            }
+        }
         if self.gas_open(i) {
             return self.pressure_solved[i] as f64;
         }
