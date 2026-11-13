@@ -29,6 +29,10 @@ pub enum Sensor {
     /// Czas symulacji od startu sceny [s] (sekwencje, np. rozrusznik tylko
     /// przez pierwsze sekundy).
     Time,
+    /// Długość przegubu [komórki]: odległość między jego punktami
+    /// zaczepienia — wysuw prowadnicy, długość sprężyny (np. położenie
+    /// ciężarków regulatora odśrodkowego na ich prowadnicach).
+    JointLength { joint: usize },
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]

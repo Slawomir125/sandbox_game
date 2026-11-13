@@ -3511,3 +3511,130 @@ fn wooden_blocks_of_any_shape_settle_at_the_surface() {
         assert!(v < 0.5, "{w}x{hgt}: settles: v {v}");
     }
 }
+
+/// Turbina parowa: strumień pary z kotła kręci wirnik, pasek przenosi
+/// obroty (1:2), presostat utrzymuje ciśnienie w kotle.
+#[test]
+#[ignore]
+fn accept_turbine_spins() {
+    let (mut g, _) = crate::scenes::turbine_demo();
+    let mut rpm_end = 0.0f32;
+    for t in 0..600 {
+        g.step(1.0 / 60.0);
+        let rpm = omega(&g, 0).abs() * 60.0 / std::f32::consts::TAU;
+        if t >= 480 {
+            rpm_end += rpm / 120.0;
+        }
+        if t % 60 == 0 {
+            println!("t={}s rotor {rpm:.0} rpm, boiler {:.2} bar, jet {:.0} m/s", t / 60, g.absolute_pressure_at(45, 60) / 1e5, g.velocity_at(140, 63).0);
+        }
+    }
+    let (wr, wp) = (omega(&g, 0), omega(&g, 1));
+    println!("rotor {rpm_end:.0} rpm (last 2 s), boiler {:.2} bar", g.absolute_pressure_at(45, 60) / 1e5);
+    assert!(rpm_end > 20.0, "steam spins the rotor: {rpm_end} rpm");
+    assert!(g.absolute_pressure_at(45, 60) > 1.5e5, "the boiler keeps pressure: {}", g.absolute_pressure_at(45, 60));
+    assert!((wp - 0.5 * wr).abs() < 0.05 * wr.abs().max(0.1), "belt 1:2: {wr} vs {wp}");
+}
+
+
+
+
+
+
+
+/// Siłownik pneumatyczny: powietrze ze zbiornika podnosi tłok z ciężarem
+/// (zawór zamyka się u góry), po otwarciu spustu ciężar wraca na dół.
+#[test]
+#[ignore]
+fn accept_pneumatic_actuator_lifts_and_lowers() {
+    let (mut g, _) = crate::scenes::pneumatic_actuator_demo();
+    let y0 = g.body_kinematics(0).unwrap().1;
+    let p0 = g.absolute_pressure_at(35, 70);
+    let (mut y_min, mut y_at_6s) = (y0, y0);
+    for t in 0..720 {
+        g.step(1.0 / 60.0);
+        let y = g.body_kinematics(0).unwrap().1;
+        y_min = y_min.min(y);
+        if t == 355 {
+            y_at_6s = y;
+        }
+        if t % 30 == 0 {
+            println!("t={:.1}s piston y {:.1} (start {y0:.1}), tank {:.2} bar, cylinder {:.2} bar", t as f32 / 60.0, y, g.absolute_pressure_at(35, 70) / 1e5, g.absolute_pressure_at(110, 118) / 1e5);
+        }
+    }
+    let y_end = g.body_kinematics(0).unwrap().1;
+    let p1 = g.absolute_pressure_at(35, 70);
+    println!("rise {:.1} cells, held at {:.1}, end {:.1}; tank {:.2} -> {:.2} bar", y0 - y_min, y0 - y_at_6s, y0 - y_end, p0 / 1e5, p1 / 1e5);
+    assert!(y0 - y_min > 30.0, "air lifts the weight: rise {}", y0 - y_min);
+    assert!(y0 - y_at_6s > 30.0, "the supply valve closes at the top and the weight stays up: {}", y0 - y_at_6s);
+    assert!(y0 - y_end < 3.0, "the exhaust valve lets the weight down: {}", y0 - y_end);
+    assert!(p1 < p0, "air is used from the tank: {p0} -> {p1}");
+}
+
+
+/// Regulator odśrodkowy: maszyna parowa z regulatorem trzyma obroty po
+/// zmniejszeniu obciążenia, bez regulatora rozpędza się.
+#[test]
+#[ignore]
+fn accept_governor_holds_speed() {
+    use crate::simulation::automation::Sensor;
+    let run = |governed: bool| -> (f32, f32, f32) {
+        let sc = if governed { crate::scenes::steam_engine_governor() } else { crate::scenes::steam_engine() };
+        let mut g = sc.grid;
+        let slide = g.joints().len().saturating_sub(4);
+        let rpm = |g: &Grid| omega(g, sc.flywheel).abs() * 60.0 / std::f32::consts::TAU;
+        let (mut before, mut after, mut peak) = (0.0f32, 0.0f32, 0.0f32);
+        for t in 0..1500 {
+            if t == 900 {
+                // Obciążenie wału zmniejszone 3×.
+                g.set_joint_friction(sc.crank_joint, 330.0);
+            }
+            g.step(1.0 / 60.0);
+            let r = rpm(&g);
+            if (720..900).contains(&t) { before += r / 180.0; }
+            if (1320..1500).contains(&t) { after += r / 180.0; }
+            if t >= 900 { peak = peak.max(r); }
+            if t % 60 == 0 {
+                let len = if governed { g.sensor_value(&Sensor::JointLength { joint: slide }) } else { 0.0 };
+                println!("{} t={}s {r:.0} rpm slide {len:.2}", if governed { "GOV" } else { "RAW" }, t / 60);
+            }
+        }
+        (before, after, peak)
+    };
+    let (gb, ga, gp) = run(true);
+    let (rb, ra, rp) = run(false);
+    println!("governed {gb:.0} -> {ga:.0} rpm (peak {gp:.0}); raw {rb:.0} -> {ra:.0} rpm (peak {rp:.0})");
+    assert!(gb > 40.0, "the governed engine runs: {gb}");
+    assert!(ra > rb * 1.3, "without a governor the engine speeds up when unloaded: {rb} -> {ra}");
+    assert!(ga < gb * 1.2, "the governor holds the speed: {gb} -> {ga}");
+}
+
+/// Maszyna parowa dwustronnego działania: para pracuje także pod tłokiem
+/// (ciśnienie w dolnej komorze rośnie w suwie w górę), a maszyna przy tym
+/// samym obciążeniu kręci się szybciej niż jednostronna.
+#[test]
+#[ignore]
+fn accept_double_acting_steam_engine() {
+    let run = |double: bool| -> (f32, f32) {
+        let sc = if double { crate::scenes::steam_engine_double_acting() } else { crate::scenes::steam_engine() };
+        let mut g = sc.grid;
+        let (mut rpm_avg, mut p_low_max) = (0.0f32, 0.0f32);
+        for t in 0..900 {
+            g.step(1.0 / 60.0);
+            let rpm = omega(&g, sc.flywheel).abs() * 60.0 / std::f32::consts::TAU;
+            if t >= 600 {
+                rpm_avg += rpm / 300.0;
+                p_low_max = p_low_max.max(g.absolute_pressure_at(120, 179));
+            }
+            if t % 60 == 0 {
+                println!("{} t={}s {rpm:.0} rpm, below piston {:.2} bar, boiler {:.2} bar, above piston {:.2}", if double { "DBL" } else { "ONE" }, t / 60, g.absolute_pressure_at(120, 179) / 1e5, g.absolute_pressure_at(80, 50) / 1e5, g.absolute_pressure_at(120, 147) / 1e5);
+            }
+        }
+        (rpm_avg, p_low_max)
+    };
+    let (dr, dp) = run(true);
+    let (sr, _) = run(false);
+    println!("double-acting {dr:.0} rpm (max {:.2} bar below the piston), single-acting {sr:.0} rpm", dp / 1e5);
+    assert!(dp > 1.8e5, "steam works below the piston: {dp}");
+    assert!(dr > sr * 1.2, "double action gives more speed at the same load: {dr} vs {sr}");
+}

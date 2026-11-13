@@ -294,6 +294,12 @@ impl Grid {
         self.joints.remove(joint);
         let mut k = 0;
         while k < self.automation_rules.len() {
+            let r = &self.automation_rules[k];
+            let uses = |s: &Sensor| matches!(*s, Sensor::JointLength { joint: j } if j == joint);
+            if uses(&r.sensor) || r.gate.as_ref().is_some_and(|g| uses(&g.sensor)) {
+                self.remove_automation_rule(k);
+                continue;
+            }
             if let Actuator::JointMotor { joint: j, .. } | Actuator::Clutch { joint: j } = &mut self.automation_rules[k].actuator {
                 if *j == joint {
                     self.remove_automation_rule(k);
@@ -301,6 +307,14 @@ impl Grid {
                 }
                 if *j > joint {
                     *j -= 1;
+                }
+            }
+            let r = &mut self.automation_rules[k];
+            for s in std::iter::once(&mut r.sensor).chain(r.gate.as_mut().map(|g| &mut g.sensor)) {
+                if let Sensor::JointLength { joint: j } = s {
+                    if *j > joint {
+                        *j -= 1;
+                    }
                 }
             }
             k += 1;

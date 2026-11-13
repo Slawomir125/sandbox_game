@@ -85,6 +85,10 @@ impl Grid {
             Sensor::BodyPositionX { body } => self.rotating_bodies.get(body).map(|b| b.pos_x).unwrap_or(0.0),
             Sensor::BodyPositionY { body } => self.rotating_bodies.get(body).map(|b| b.pos_y).unwrap_or(0.0),
             Sensor::Time => self.sim_time_s as f32,
+            Sensor::JointLength { joint } => self
+                .joint_world_points(joint)
+                .map(|((ax, ay), (bx, by))| ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt())
+                .unwrap_or(0.0),
         }
     }
 

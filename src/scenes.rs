@@ -800,6 +800,143 @@ pub fn water_wheel_demo() -> (Grid, (isize, isize)) {
     (g, (0, 0))
 }
 
+/// Turbina parowa: kocioł (woda + para 3 bar) z grzałkami przy lustrze
+/// sterowanymi presostatem, zawór otwierany po rozgrzaniu (reguła czasu),
+/// szeroki kanał kierujący strumień pary na dolne łopatki lekkiego wirnika;
+/// pasek 1:2 na koło robocze. Wąska dysza nie nadaje się w tej skali: strumień
+/// szerokości 1–2 komórek rozmywa się po kilku komórkach.
+pub fn turbine_demo() -> (Grid, (isize, isize)) {
+    let (w, h) = (240usize, 180usize);
+    let mut g = empty_world(w, h);
+    let steel = Material::SteelPipe;
+    // Kocioł x 10..80, y 30..140; woda w wierszach 100..139.
+    let (bx0, bx1, by0, by1) = (10usize, 80usize, 30usize, 140usize);
+    rect(&mut g, bx0, by0, bx1, by0, steel);
+    rect(&mut g, bx0, by1, bx1, by1, steel);
+    rect(&mut g, bx0, by0, bx0, by1, steel);
+    rect(&mut g, bx1, by0, bx1, by1, steel);
+    rect(&mut g, bx0 + 1, 100, bx1 - 1, by1 - 1, Material::Water);
+    let (t_sat, p0) = (407.0f32, 3.0e5f64);
+    let steam = crate::simulation::species::pure_state(crate::simulation::species::Species::H2O, p0, t_sat as f64);
+    for y in by0..=by1 {
+        for x in bx0..=bx1 {
+            match g.material_at(x, y) {
+                Material::Water | Material::SteelPipe => g.set_temperature(x, y, t_sat),
+                m if crate::materials::properties(m).is_gas => g.set_gas_state(x, y, steam, t_sat),
+                _ => {}
+            }
+        }
+    }
+    // Palenisko: grzałki na lustrze wody, dopóki ciśnienie < 3 bar.
+    for hx in (bx0 + 2..bx1 - 1).step_by(2) {
+        g.add_automation_rule(rule(
+            Sensor::Pressure { x: 45, y: 60 },
+            ThresholdMode::ActivateBelow,
+            3.0e5,
+            Actuator::Heater { x: hx, y: 100, radius: 1, power_watts: 150_000.0 },
+            None,
+        ));
+    }
+    // Zawór w prawej ściance (y 60..67) i kanał do wirnika.
+    let (ny0, ny1) = (60usize, 67usize);
+    for y in ny0..=ny1 {
+        g.set_material(bx1, y, Material::Valve);
+    }
+    rect(&mut g, bx1, ny0 - 1, 150, ny0 - 1, steel);
+    rect(&mut g, bx1, ny1 + 1, 150, ny1 + 1, steel);
+    g.add_automation_rule(rule(Sensor::Time, ThresholdMode::ActivateAbove, 1.0, Actuator::Valve { x: bx1, y: ny0 }, None));
+    // Wirnik (drewno): piasta R=3, 8 łopatek 2×18; strumień w y 60..67
+    // trafia w dolne łopatki (10..17 komórek pod osią).
+    let (rcx, rcy) = (176.0f32, 50.0f32);
+    let mut cells: Vec<RotatingBodyCellSpec> = Vec::new();
+    let mut add = |x: i32, y: i32| {
+        if !cells.iter().any(|c| c.dx == x && c.dy == y) {
+            cells.push(RotatingBodyCellSpec { dx: x, dy: y, material: Material::Wood, temperature: 293.15, fuel_fraction: 0.0 });
+        }
+    };
+    for dy in -3..=3 {
+        for dx in -3..=3 {
+            if dx * dx + dy * dy <= 9 {
+                add(rcx as i32 + dx, rcy as i32 + dy);
+            }
+        }
+    }
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::TAU / 8.0;
+        let (ux, uy) = (a.cos(), a.sin());
+        let mut r = 3.0;
+        while r <= 18.0 {
+            for t in [-0.5f32, 0.5] {
+                add((rcx + ux * r - uy * t).round() as i32, (rcy + uy * r + ux * t).round() as i32);
+            }
+            r += 0.5;
+        }
+    }
+    let rotor = g.spawn_rotating_body(0.0, 0.0, cells).expect("wirnik");
+    let (ox, oy, _, _) = g.body_kinematics(rotor).unwrap();
+    g.add_revolute_joint(None, rotor, (ox, oy), None, 0.3).expect("oś wirnika");
+    // Koło robocze za paskiem 1:2.
+    let pulley = gear_body(&mut g, 220, 50, 6, Material::Aluminium);
+    g.add_revolute_joint(None, pulley, (220.0, 50.0), None, 0.5).expect("oś");
+    g.add_gear_joint(rotor, pulley, 0.5).expect("pasek");
+    (g, (0, 0))
+}
+
+/// Siłownik pneumatyczny: zbiornik sprężonego powietrza (2 bar) → zawór
+/// zasilający → pionowy cylinder; tłok z ciężarem (~260 kg) na prowadnicy.
+/// Reguły: zasilanie otwarte od 1 do 6 s, dopóki tłok nie dojdzie do góry
+/// (czujnik położenia); po 6 s zawór spustowy wypuszcza powietrze i ciężar
+/// opada.
+pub fn pneumatic_actuator_demo() -> (Grid, (isize, isize)) {
+    let (w, h) = (200usize, 150usize);
+    let mut g = empty_world(w, h);
+    let steel = Material::SteelPipe;
+    // Zbiornik x 10..60, y 30..120.
+    let (tx0, tx1, ty0, ty1) = (10usize, 60usize, 30usize, 120usize);
+    rect(&mut g, tx0, ty0, tx1, ty0, steel);
+    rect(&mut g, tx0, ty1, tx1, ty1, steel);
+    rect(&mut g, tx0, ty0, tx0, ty1, steel);
+    rect(&mut g, tx1, ty0, tx1, ty1, steel);
+    let air = crate::simulation::species::air_state(2.0e5, 293.15);
+    for y in ty0 + 1..ty1 {
+        for x in tx0 + 1..tx1 {
+            g.set_gas_state(x, y, air, 293.15);
+        }
+    }
+    // Cylinder: ścianki x = 99 i x = 122 (średnica 22), dno y = 125, góra
+    // otwarta (y < 40). Rura zasilająca (y 112..115) z zaworem w ściance
+    // zbiornika, rura spustowa z zaworem po prawej.
+    let (py0, py1) = (112usize, 115usize);
+    rect(&mut g, 99, 40, 99, 125, steel);
+    rect(&mut g, 122, 40, 122, 125, steel);
+    rect(&mut g, 99, 125, 122, 125, steel);
+    rect(&mut g, tx1, py0 - 1, 99, py0 - 1, steel);
+    rect(&mut g, tx1, py1 + 1, 99, py1 + 1, steel);
+    rect(&mut g, 122, py0 - 1, 140, py0 - 1, steel);
+    rect(&mut g, 122, py1 + 1, 140, py1 + 1, steel);
+    for y in py0..=py1 {
+        g.set_material(tx1, y, Material::Valve);
+        g.set_material(99, y, Material::Empty);
+        g.set_material(122, y, Material::Empty);
+        g.set_material(124, y, Material::Valve);
+    }
+    // Tłok z ciężarem: żelazo 22×12 komórek (y 96..107), prowadnica
+    // pionowa, skok do 50 komórek w górę.
+    let piston = block_body(&mut g, 100, 96, 22, 12, Material::Iron);
+    let (_, py, _, _) = g.body_kinematics(piston).unwrap();
+    g.add_prismatic_joint(None, piston, (110.5, py), (0.0, 1.0), Some((-2.5, 0.0)), 50.0).expect("prowadnica");
+    let top = py - 40.0;
+    g.add_automation_rule(rule(
+        Sensor::BodyPositionY { body: piston },
+        ThresholdMode::ActivateAbove,
+        top,
+        Actuator::Valve { x: tx1, y: py0 },
+        Some(Gate { sensor: Sensor::Time, threshold: 0.0, mode: ThresholdMode::Window { from: 1.0, to: 6.0 } }),
+    ));
+    g.add_automation_rule(rule(Sensor::Time, ThresholdMode::ActivateAbove, 6.0, Actuator::Valve { x: 124, y: py0 }, None));
+    (g, (0, 0))
+}
+
 /// Maszyna parowa: kocioł (woda + para 3 bar) z grzałką sterowaną
 /// presostatem, rura parowa do kanału dolotowego, cylinder jednostronnego
 /// działania z odcięciem dolotu, wylot do atmosfery.
@@ -886,6 +1023,99 @@ pub fn steam_engine() -> EngineScene {
     }
     EngineScene { grid: g, flywheel: cyl.flywheel, piston: cyl.piston, crank_joint: cyl.crank_joint, starter_rule: 0, camera: (0, 30) }
 }
+
+/// Maszyna parowa dwustronnego działania: cylinder zamknięty od dołu
+/// (korbowód to przegub bez geometrii, więc dno jest szczelne), para
+/// pracuje na przemian nad i pod tłokiem. Druga rura z przestrzeni pary
+/// kotła prowadzi do zaworu dolotowego przy dnie; wylot dolnej komory w
+/// prawej ściance. Rozrząd dolnej komory przesunięty o 180°.
+pub fn steam_engine_double_acting() -> EngineScene {
+    let mut sc = steam_engine();
+    let g = &mut sc.grid;
+    let steel = Material::SteelPipe;
+    let (bx0, bx1) = (BORE_X0, BORE_X0 + BORE_W - 1); // wnętrze 111..130
+    // Dno cylindra (pod tłokiem w DMP zostają wiersze 178..179).
+    rect(g, bx0, 180, bx1, 181, steel);
+    // Rura z kotła: wylot z przestrzeni pary (prawa ścianka kotła, y 64..67),
+    // pion x 101..104 do y 179, poziomo (y 178..179) do zaworu w lewej
+    // ściance cylindra (x 108..110).
+    rect(g, 100, 63, 105, 63, steel);
+    rect(g, 105, 63, 105, 177, steel);
+    rect(g, 100, 97, 100, 181, steel);
+    rect(g, 100, 181, 107, 181, steel);
+    rect(g, 105, 177, 107, 177, steel);
+    rect(g, 105, 180, 107, 180, steel);
+    for y in 64..=67 {
+        g.set_material(100, y, Material::Empty);
+    }
+    for y in 178..=179 {
+        for x in bx0 - 3..bx0 {
+            g.set_material(x, y, Material::Valve);
+        }
+        for x in bx1 + 1..=bx1 + 3 {
+            g.set_material(x, y, Material::Valve);
+        }
+    }
+    // Wylot dolnej komory: kanał y 178..179 w prawo do x = 150 (atmosfera).
+    rect(g, bx1 + 4, 177, 150, 177, steel);
+    rect(g, bx1 + 4, 180, 150, 180, steel);
+    // Para w nowej rurze (jak w kotle).
+    let (t_sat, p0) = (425.0f32, 5.0e5f64);
+    let steam = crate::simulation::species::pure_state(crate::simulation::species::Species::H2O, p0, t_sat as f64);
+    for y in 64..=179 {
+        for x in 101..=107 {
+            if crate::materials::properties(g.material_at(x, y)).is_gas && (x <= 104 || y >= 178) {
+                g.set_gas_state(x, y, steam, t_sat);
+            }
+        }
+    }
+    // Rozrząd dolnej komory: górny dolot 342..50°, wylot 160..330° (z
+    // przesunięciem rozrządu maszyny parowej o −20°) — dół o 180° później.
+    let angle = Sensor::BodyAngle { body: sc.flywheel, period_deg: 360.0 };
+    g.add_automation_rule(rule(angle, ThresholdMode::Window { from: 162.0, to: 230.0 }, 0.0, Actuator::Valve { x: bx0 - 2, y: 178 }, None));
+    g.add_automation_rule(rule(angle, ThresholdMode::Window { from: 340.0, to: 150.0 }, 0.0, Actuator::Valve { x: bx1 + 2, y: 178 }, None));
+    sc
+}
+
+/// Maszyna parowa z płaskim regulatorem odśrodkowym (odpowiednik
+/// regulatora Watta w 2D): tarcza napędzana paskiem 1:2 od wału, na niej dwa
+/// ciężarki na promieniowych prowadnicach ściągane sprężynami. Im szybciej,
+/// tym dalej rozchodzą się ciężarki; czujnik wysuwu prowadnicy (JOINT LEN)
+/// zamyka dolot pary, gdy wysuw przekroczy próg.
+pub fn steam_engine_governor() -> EngineScene {
+    let mut sc = steam_engine();
+    let g = &mut sc.grid;
+    let (gx, gy) = (190.0f32, 200.0f32);
+    let disk = gear_body(g, gx as i32, gy as i32, 5, Material::Iron);
+    g.add_revolute_joint(None, disk, (gx, gy), None, 5.0).expect("oś regulatora");
+    g.add_gear_joint(sc.flywheel, disk, 2.0).expect("pasek regulatora");
+    // Ciężarki 3×3 (żelazo) w odległości 9 komórek od osi; prowadnice
+    // promieniowe względem tarczy (obracają się z nią), wysuw 0..10 komórek.
+    let mut slide = 0;
+    for side in [1.0f32, -1.0] {
+        let wx = gx + side * 9.0;
+        let wb = block_body(g, wx as i32 - 1, gy as i32 - 1, 3, 3, Material::Iron);
+        let (bx, by, _, _) = g.body_kinematics(wb).unwrap();
+        let j = g.add_prismatic_joint(Some(disk), wb, (bx, by), (side, 0.0), Some((0.0, 0.5)), 2.0).expect("prowadnica ciężarka");
+        g.add_spring_joint(Some(disk), (gx, gy), wb, (bx, by), 12_000.0, 40.0).expect("sprężyna");
+        if side > 0.0 {
+            slide = j;
+        }
+    }
+    // Dolot pary tylko, gdy ciężarki nie odeszły dalej niż próg.
+    let rules: Vec<AutomationRule> = g.automation_rules().to_vec();
+    if let Some(k) = rules.iter().position(|r| matches!(r.actuator, Actuator::Valve { .. }) && matches!(r.sensor, Sensor::BodyAngle { .. })) {
+        let mut r = rules[k];
+        r.gate = Some(Gate { sensor: Sensor::JointLength { joint: slide }, threshold: GOVERNOR_SLIDE_CELLS, mode: ThresholdMode::ActivateBelow });
+        g.remove_automation_rule(k);
+        g.add_automation_rule(r);
+    }
+    sc
+}
+
+/// Próg wysuwu ciężarków regulatora [komórki], powyżej którego dolot pary
+/// jest zamknięty.
+pub const GOVERNOR_SLIDE_CELLS: f32 = 3.0;
 
 /// Pompa wody (tłokowa): silnik kręci korbą, tłok wypiera wodę z komory
 /// wypełnionej aż do niego i zasysa ją z powrotem. W dnie komory dwa zawory

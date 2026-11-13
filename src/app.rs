@@ -95,9 +95,10 @@ enum SensorKind {
     PosX,
     PosY,
     Time,
+    JointLen,
 }
 
-const SENSOR_KINDS: [(SensorKind, &str); 8] = [
+const SENSOR_KINDS: [(SensorKind, &str); 9] = [
     (SensorKind::Temp, "TEMP"),
     (SensorKind::Pres, "PRES"),
     (SensorKind::Level, "LEVEL"),
@@ -106,6 +107,7 @@ const SENSOR_KINDS: [(SensorKind, &str); 8] = [
     (SensorKind::PosX, "POS X"),
     (SensorKind::PosY, "POS Y"),
     (SensorKind::Time, "TIME"),
+    (SensorKind::JointLen, "JOINT LEN"),
 ];
 
 impl SensorKind {
@@ -263,6 +265,7 @@ fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f
         SensorKind::PosX => (grid.width as f32 / 2.0, 0.0, grid.width as f32),
         SensorKind::PosY => (grid.height as f32 / 2.0, 0.0, grid.height as f32),
         SensorKind::Time => (8.0, 0.0, 10.0),
+        SensorKind::JointLen => (10.0, 5.0, 15.0),
     }
 }
 
@@ -988,6 +991,13 @@ impl App {
                 _ => Sensor::BodyPositionY { body },
             });
         }
+        if kind == SensorKind::JointLen {
+            let Some(joint) = self.grid.joint_near(fx, fy, 3.0) else {
+                self.warn("CLICK NEAR A JOINT (SLIDE OR SPRING) FOR THIS SENSOR");
+                return None;
+            };
+            return Some(Sensor::JointLength { joint });
+        }
         Some(match kind {
             SensorKind::Time => Sensor::Time,
             SensorKind::Temp => Sensor::Temperature { x: cx, y: cy },
@@ -1620,6 +1630,7 @@ impl App {
             SensorKind::PosX => (0.0, self.grid.width as f32, false, ""),
             SensorKind::PosY => (0.0, self.grid.height as f32, false, ""),
             SensorKind::Time => (0.0, 600.0, false, "S"),
+            SensorKind::JointLen => (0.0, 100.0, false, "CELLS"),
         }
     }
 
@@ -2111,6 +2122,7 @@ impl App {
                     Sensor::BodyAngle { body, .. } | Sensor::BodyRpm { body } | Sensor::BodyPositionX { body } | Sensor::BodyPositionY { body } => {
                         self.grid.body_kinematics(body).map(|(x, y, _, _)| ((x, y), 3.0))
                     }
+                    Sensor::JointLength { joint } => self.grid.joint_world_points(joint).map(|(a, b)| (((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0), 1.5)),
                     Sensor::Time => None,
                 }
             };
@@ -2231,6 +2243,7 @@ fn sensor_desc(s: &Sensor) -> String {
         Sensor::BodyPositionX { body } => format!("X#{body}"),
         Sensor::BodyPositionY { body } => format!("Y#{body}"),
         Sensor::Time => "TIME".to_string(),
+        Sensor::JointLength { joint } => format!("LEN J{joint}"),
     }
 }
 
@@ -2773,5 +2786,6 @@ fn sensor_kind(s: &Sensor) -> SensorKind {
         Sensor::BodyPositionX { .. } => SensorKind::PosX,
         Sensor::BodyPositionY { .. } => SensorKind::PosY,
         Sensor::Time => SensorKind::Time,
+        Sensor::JointLength { .. } => SensorKind::JointLen,
     }
 }
