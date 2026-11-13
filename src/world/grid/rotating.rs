@@ -327,7 +327,7 @@ impl Grid {
             return true;
         }
         let m = self.material[y as usize * self.width + x as usize];
-        !properties(m).is_gas && !is_liquid(m)
+        !properties(m).is_gas && !is_liquid(m) && !crate::materials::is_body_void(m)
     }
 
     /// Kontakt punktu w komórce przeszkody: wybór odsłoniętej ścianki z
@@ -856,10 +856,95 @@ impl Grid {
             }
             return;
         }
+        // Ciecz jest nieściśliwa: wjazd bryły w ciecz ją wypiera (komórka →
+        // pustka `BodyVoid`), wyjazd z pustki zostawia gaz (gdy obok jest gaz)
+        // albo dziurę, którą zaleje ciecz. Najpierw odsłonięcia (dziury z tego
+        // samego ruchu), potem wypieranie — ciecz najpierw wypełnia dziury
+        // (opływ ciała), dopiero potem idzie na wolną powierzchnię.
+        let mut covers: Vec<usize> = Vec::new();
+        let mut holes: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for (i, f_old, f_new) in changed {
-            self.on_body_fraction_changed(i, f_old, f_new, displace);
+            let m = self.material[i];
+            if is_liquid(m) && f_new >= 0.5 && f_old < 0.5 {
+                covers.push(i);
+            } else if m == Material::BodyVoid && f_old >= 0.5 && f_new < 0.5 {
+                // Poniżej lustra zalewa ją ciecz; powyżej (albo bez cieczy
+                // obok) — gaz z sąsiadów. Gaz poniżej lustra zostawał pod
+                // bryłą jako uwięziony bąbel sprężany przy każdym ruchu.
+                if self.below_liquid_level(i) || !self.void_to_gas(i, f_new) {
+                    holes.insert(i);
+                }
+            } else {
+                self.on_body_fraction_changed(i, f_old, f_new, displace);
+            }
             self.wake_cell(i % self.width, i / self.width);
         }
+        for i in covers {
+            self.displace_liquid_from(i, &mut holes);
+        }
+        // Dziury, których nie wypełniła wyparta ciecz (np. ciało wynurza się
+        // przez lustro) — od razu z powierzchni.
+        let mut left: Vec<usize> = holes.into_iter().collect();
+        left.sort_unstable();
+        for h in left {
+            if self.is_hole(h) {
+                self.fill_hole_from_surface(h);
+            }
+        }
+    }
+
+    /// Czy komórka leży poniżej poziomu sąsiedniej cieczy: ciśnienie
+    /// hydrostatyczne cieczy na tej wysokości przewyższa ciśnienie gazu obok
+    /// (o pół komórki słupa). Bez cieczy obok — false.
+    fn below_liquid_level(&self, i: usize) -> bool {
+        let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
+        let (w, h) = (self.width as isize, self.height as isize);
+        let (mut liq, mut gas_p) = (None, None);
+        for (dx, dy) in [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)] {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                continue;
+            }
+            let j = (ny * w + nx) as usize;
+            if self.rotating_body_mask[j] {
+                continue;
+            }
+            if is_liquid(self.material[j]) && liq.is_none() {
+                liq = Some(j);
+            } else if self.gas_open(j) {
+                gas_p = Some(gas_p.map_or(self.pressure[j] as f64, |p: f64| p.max(self.pressure[j] as f64)));
+            }
+        }
+        let Some(l) = liq else { return false };
+        let Some(pg) = gas_p else { return true };
+        let r = self.liquid_ref[l];
+        if !r.is_finite() {
+            // Bez znanej hydrostatyki: ciecz pod spodem albo z boku → poniżej.
+            return y + 1 < h && is_liquid(self.material[((y + 1) * w + x) as usize]);
+        }
+        let rho = properties(self.material[l]).density as f64;
+        let cs = heat::CELL_SIZE_M as f64;
+        let g = self.gravity_m_s2 as f64;
+        r as f64 + rho * g * y as f64 * cs > pg + 0.5 * rho * g * cs
+    }
+
+    /// Pustka odsłonięta przez bryłę przy gazie: staje się gazem z sąsiadów
+    /// (gęstość sąsiadów × objętość otwarta). False — brak gazu obok (dziura).
+    fn void_to_gas(&mut self, i: usize, f_new: f32) -> bool {
+        let refs: Vec<usize> = self.open_gas_neighbors(i).into_iter().filter(|&n| !self.rotating_body_mask[n]).collect();
+        if refs.is_empty() {
+            return false;
+        }
+        let phi = (1.0 - f_new).clamp(0.0, 1.0);
+        self.material[i] = Material::Empty;
+        self.gas[i] = species::NO_GAS;
+        self.temperature[i] = self.temperature[refs[0]];
+        self.phi_prev[i] = phi;
+        let rho_ref = refs.iter().map(|&k| self.cell_gas_density(k)).sum::<f64>() / refs.len() as f64;
+        let _ = self.exchange_with_open_neighbors(i, rho_ref * phi as f64);
+        self.pressure[i] = self.cell_gas_pressure(i) as f32;
+        self.pressure_solved[i] = self.pressure[i];
+        true
     }
 
     /// Gaz w komórce, której objętość otwarta zmieniła się z (1−f_old)·V na
@@ -1085,6 +1170,8 @@ impl Grid {
                 let i = (y * w + x) as usize;
                 let rho = if is_liquid(self.material[i]) {
                     properties(self.material[i]).density
+                } else if let Some(liq) = self.void_liquid(i) {
+                    properties(liq).density
                 } else if self.gas_open(i) {
                     self.cell_gas_density(i) as f32
                 } else {
@@ -1108,13 +1195,32 @@ impl Grid {
     /// Ciśnienie działające na powierzchnię bryły w komórce (x, y): gaz —
     /// z równania stanu; ciecz — hydrostatycznie od powierzchni; komórka
     /// zamknięta — średnia otwartych sąsiadów.
-    fn effective_pressure(&self, x: isize, y: isize, g: f64) -> f64 {
+    pub(super) fn effective_pressure(&self, x: isize, y: isize, g: f64) -> f64 {
         let w = self.width as isize;
         let i = (y * w + x) as usize;
         if self.gas_open(i) {
             return self.pressure_solved[i] as f64;
         }
         let m = self.material[i];
+        if m == Material::BodyVoid && !self.rotating_body_mask[i] {
+            // Dziura za bryłą: pustka pod ciśnieniem pary (ssanie).
+            return super::liquid_flow::CAVITATION_PRESSURE_PA;
+        }
+        if m == Material::BodyVoid {
+            // Pustka pod bryłą zanurzoną w cieczy: hydrostatyka tej cieczy,
+            // nad lustrem nie mniej niż gaz nad cieczą.
+            let b = self.body_owner[i];
+            if let Some(&(r, rho, pg)) = (b >= 0).then(|| self.body_liquid.get(b as usize)).flatten() {
+                if r.is_finite() && rho > 0.0 {
+                    return (r as f64 + rho as f64 * g * y as f64 * heat::CELL_SIZE_M as f64).max(pg as f64);
+                }
+            }
+        }
+        if is_liquid(m) && self.liquid_ref[i].is_finite() {
+            // Hydrostatyka zbiornika (działa też pod przeszkodami i bryłami).
+            let rho = properties(m).density as f64;
+            return self.liquid_ref[i] as f64 + rho * g * y as f64 * heat::CELL_SIZE_M as f64;
+        }
         if is_liquid(m) {
             let rho = properties(m).density as f64;
             let mut depth = 0;
@@ -1144,6 +1250,22 @@ impl Grid {
             }
         }
         if n > 0 { sum / n as f64 } else { self.ambient_pressure_row(y) }
+    }
+
+    /// Pustka (pod bryłą albo dziura) przy cieczy: rodzaj tej cieczy.
+    fn void_liquid(&self, i: usize) -> Option<Material> {
+        if self.material[i] != Material::BodyVoid {
+            return None;
+        }
+        let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
+        [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)].iter().find_map(|&(dx, dy)| {
+            let (nx, ny) = (x + dx, y + dy);
+            if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                return None;
+            }
+            let m = self.material[ny as usize * self.width + nx as usize];
+            is_liquid(m).then_some(m)
+        })
     }
 
     /// Materiał bryły pokrywającej komórkę (do przewodzenia ciepła).

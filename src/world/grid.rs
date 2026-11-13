@@ -163,6 +163,14 @@ pub struct Grid {
     /// a różnica φ − φ_prev wchodzi do równania ciśnienia jako źródło
     /// dywergencji — sprężanie rozkłada solver, a nie lokalne skoki.
     phi_prev: Vec<f32>,
+    /// Ciśnienie cieczy sprowadzone do y = 0 dla zbiornika komórki (p =
+    /// liquid_ref + ρ·g·y) i ciśnienie gazu nad nim; NaN — nieznane.
+    /// Przejściowe (co tick w `step_liquid_pressure_flow`).
+    liquid_ref: Vec<f32>,
+    liquid_gas_p: Vec<f32>,
+    /// Dla każdej bryły: (p_ref, gęstość, p gazu) cieczy, w której jest
+    /// zanurzona (NaN/0 — nie dotyka cieczy). Przejściowe.
+    body_liquid: Vec<(f32, f32, f32)>,
     /// Bryła o największym udziale w komórce (−1 = brak).
     body_owner: Vec<i16>,
     /// Komórki zajęte w ostatniej rasteryzacji (do szybkiego czyszczenia).
@@ -219,6 +227,9 @@ impl Grid {
             body_fraction: vec![0.0; width * height],
             body_owner: vec![-1; width * height],
             phi_prev: vec![1.0; width * height],
+            liquid_ref: vec![f32::NAN; width * height],
+            liquid_gas_p: vec![f32::NAN; width * height],
+            body_liquid: Vec::new(),
             body_cells_touched: Vec::new(),
         };
         grid.rebuild_ambient_profile();
@@ -473,6 +484,10 @@ impl Grid {
         let n = self.body_substeps_needed(dt);
         let h = dt / n as f32;
         self.begin_tick();
+        if !self.rotating_bodies.is_empty() && self.material.iter().any(|&m| is_liquid(m)) {
+            // Hydrostatyka cieczy dla sił na bryły od pierwszego podkroku.
+            self.refresh_liquid_refs();
+        }
         self.sim_time_s += dt as f64;
         for _ in 0..n {
             self.step_heat_and_combustion(h);

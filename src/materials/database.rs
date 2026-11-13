@@ -12,7 +12,7 @@ pub const AMBIENT_TEMPERATURE: f32 = 293.15; // 20°C
 
 /// Liczba wariantów `Material` (dyskryminanty 0..MATERIAL_COUNT, `#[repr(u8)]`).
 /// Dodając nowy materiał: dopisz go do `ALL` niżej i zaktualizuj ostatni wariant tutaj.
-const MATERIAL_COUNT: usize = Material::CheckValveOpen as usize + 1;
+const MATERIAL_COUNT: usize = Material::BodyVoid as usize + 1;
 
 /// Tablica właściwości liczona w czasie kompilacji — `properties()` jest
 /// wołane per komórka w każdej pętli fizyki, więc zwykły odczyt z tablicy
@@ -25,7 +25,7 @@ static PROPERTIES_TABLE: [MaterialProps; MATERIAL_COUNT] = {
         Material::Ice, Material::LiquidNitrogen, Material::Pump, Material::Gunpowder,
         Material::Gasoline, Material::Coal, Material::Diesel, Material::Valve,
         Material::ValveOpen, Material::SparkPlug, Material::Injector,
-        Material::CheckValve, Material::CheckValveOpen,
+        Material::CheckValve, Material::CheckValveOpen, Material::BodyVoid,
     ];
     let mut table = [build_properties(Material::Empty); MATERIAL_COUNT];
     let mut i = 0;
@@ -349,6 +349,21 @@ const fn build_properties(m: Material) -> MaterialProps {
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
             base_color: [210, 180, 110, 255], // jaśniejszy mosiądz — otwarty
+        },
+        Material::BodyVoid => MaterialProps {
+            // Pusta objętość (bez masy własnej) — własności powietrza, żeby
+            // przewodzenie ciepła pozostało skończone.
+            thermal_conductivity: 0.026,
+            specific_heat: 1005.0,
+            density: 1.2,
+            movable: false,
+            is_gas: false,
+            flammable: false,
+            ignition_temperature: f32::INFINITY,
+            fuel_energy_density: 0.0,
+            oxygen_required_per_kg_fuel: 0.0,
+            destruction_threshold_pa: f32::INFINITY,
+            base_color: [40, 70, 120, 255], // ciemna woda
         },
         Material::SparkPlug => MaterialProps {
             thermal_conductivity: 20.0,

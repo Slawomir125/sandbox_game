@@ -52,6 +52,15 @@ pub enum Material {
     CheckValve = 23,
     /// Zawór zwrotny otwarty — przepuszcza gaz w kierunku przepływu.
     CheckValveOpen = 24,
+    /// Pustka po cieczy wypartej przez bryłę (objętość bryły zanurzonej w
+    /// cieczy). Dla gazu ścianka; poza bryłą — "dziura", którą zalewa ciecz.
+    /// Nie do postawienia przez gracza.
+    BodyVoid = 25,
+}
+
+/// Pustka po cieczy wypartej przez bryłę.
+pub fn is_body_void(m: Material) -> bool {
+    m == Material::BodyVoid
 }
 
 /// Zawór dowolnego rodzaju w stanie otwartym (komórka gazowa, która pamięta,

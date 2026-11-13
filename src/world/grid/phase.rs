@@ -620,7 +620,7 @@ impl Grid {
                 }
                 let m = self.material[ny as usize * self.width + nx as usize];
                 let p = properties(m);
-                if !p.is_gas && !is_liquid(m) && !p.movable {
+                if !p.is_gas && !is_liquid(m) && !p.movable && !crate::materials::is_body_void(m) {
                     n += 1;
                 }
             }
