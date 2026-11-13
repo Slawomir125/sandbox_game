@@ -2614,6 +2614,28 @@ fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
     assert!((ea - eb).abs() / ea < 1e-3, "gas energy differs: {ea} vs {eb}");
     assert!((pa - pb).abs() / pa < 0.01, "cylinder pressure differs: {pa} vs {pb}");
     assert!((wa - wb).abs() < 0.05 * wa.abs().max(1.0), "crank speed differs: {wa} vs {wb}");
+    // Pola: RMS różnicy ciśnienia (względem nadciśnienia) i prędkości ścianek
+    // po komórkach otwartych w obu siatkach.
+    let (ga, gb) = (&a.grid, &b.grid);
+    let (mut dp2, mut p2, mut du2, mut u2, mut n) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
+    for i in 0..ga.material.len() {
+        if !(ga.gas_open(i) && gb.gas_open(i)) { continue; }
+        let amb = crate::simulation::pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64;
+        let (pa, pb) = (ga.pressure[i] as f64 - amb, gb.pressure[i] as f64 - amb);
+        dp2 += (pa - pb).powi(2);
+        p2 += pa * pa;
+        let (x, y) = (i % ga.width, i / ga.width);
+        let (ua, ub) = (ga.face_u[ga.u_idx(x, y)] as f64, gb.face_u[gb.u_idx(x, y)] as f64);
+        let (va, vb) = (ga.face_v[ga.v_idx(x, y)] as f64, gb.face_v[gb.v_idx(x, y)] as f64);
+        du2 += (ua - ub).powi(2) + (va - vb).powi(2);
+        u2 += ua * ua + va * va;
+        n += 1;
+    }
+    let rel_p = (dp2 / p2.max(1e-12)).sqrt();
+    let rel_u = (du2 / u2.max(1e-12)).sqrt();
+    println!("field rms rel diff: overpressure {rel_p:.2e}, face velocity {rel_u:.2e} over {n} cells");
+    assert!(rel_p < 0.05, "pressure field differs: rel rms {rel_p}");
+    assert!(rel_u < 0.10, "velocity field differs: rel rms {rel_u}");
 }
 
 
