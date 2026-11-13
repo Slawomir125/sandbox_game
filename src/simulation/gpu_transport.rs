@@ -5,6 +5,8 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
+use rayon::prelude::*;
+
 pub const NQ: usize = 13;
 const WG: u32 = 256;
 
@@ -22,7 +24,10 @@ struct Params {
     dt: f32,
     d_max: f32,
     dx: f32,
-    pad: u32,
+    n_dgas: u32,
+    n_dcell: u32,
+    pad1: u32,
+    pad2: u32,
 }
 
 /// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p.
@@ -42,8 +47,9 @@ struct Bufs {
     staging: wgpu::Buffer,
     aux: wgpu::Buffer,
     outb: wgpu::Buffer,
-    bind_ab: wgpu::BindGroup,
-    bind_ba: wgpu::BindGroup,
+    gres: wgpu::Buffer,
+    bind_ab: Option<wgpu::BindGroup>,
+    bind_ba: Option<wgpu::BindGroup>,
     #[allow(dead_code)] // bufory robocze żyjące przez grupy wiązań
     work: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),
 }
@@ -58,14 +64,24 @@ pub struct GpuTransport {
     load_gas: wgpu::ComputePipeline,
     finish: wgpu::ComputePipeline,
     diffuse: wgpu::ComputePipeline,
+    scatter_gas: wgpu::ComputePipeline,
+    scatter_cell: wgpu::ComputePipeline,
+    store_back: wgpu::ComputePipeline,
     spec: wgpu::Buffer,
     bufs: Option<Bufs>,
+    /// Bufory różnic (rosną w miarę potrzeby; zmiana → nowe grupy wiązań).
+    dgas: wgpu::Buffer,
+    dcell: wgpu::Buffer,
+    /// Kopia tego, co leży na karcie: gaz AoS (13/komórkę) i geometria (4).
+    mirror_gas: Vec<f32>,
+    mirror_cell: Vec<[f32; 4]>,
 }
 
 /// Wejście jednego wywołania transportu (z pracą ciśnienia i dyfuzją).
 pub struct TransportInput<'a> {
-    /// Na komórkę AoS: 12 gatunków [kg/m³ objętości komórki], T.
-    pub gas_t: &'a [f32],
+    /// Gatunki [kg/m³ objętości komórki] i T na komórkę (CPU).
+    pub gas: &'a [[f32; 12]],
+    pub temperature: &'a [f32],
     /// Na komórkę: (ciśnienie po rozwiązaniu, ν_t).
     pub aux: &'a [[f32; 2]],
     pub dt: f32,
@@ -77,6 +93,8 @@ pub struct TransportInput<'a> {
     pub ye: usize,
     /// Na komórkę: (φ_stare, φ, otwarta, przetwarzana).
     pub cell: &'a [[f32; 4]],
+    /// Komórki otwarte (gaz w nich jest wysyłany; reszta = 0).
+    pub open: &'a [bool],
     pub fu: &'a [f32],
     pub fv: &'a [f32],
     /// Atmosfera wierszy −1..=h, po NQ wielkości.
@@ -111,7 +129,7 @@ impl GpuTransport {
                     },
                     count: None,
                 },
-                entry(1, true),
+                entry(1, false),
                 entry(2, true),
                 entry(3, true),
                 entry(4, true),
@@ -123,6 +141,9 @@ impl GpuTransport {
                 entry(10, true),
                 entry(11, false),
                 entry(12, false),
+                entry(13, false),
+                entry(14, true),
+                entry(15, true),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -133,6 +154,9 @@ impl GpuTransport {
         let mk = |e: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&pl), module: &module, entry_point: e });
         let (faces, limiter, update) = (mk("faces"), mk("limiter"), mk("update"));
         let (load_gas, finish, diffuse) = (mk("load_gas"), mk("finish"), mk("diffuse"));
+        let (scatter_gas, scatter_cell, store_back) = (mk("scatter_gas"), mk("scatter_cell"), mk("store_back"));
+        let mkd = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 1024, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let (dgas, dcell) = (mkd("t dgas"), mkd("t dcell"));
         // Tabela gatunków (stała): współczynniki energii i R/M do EOS.
         let mut tab = [[0.0f32; 4]; 12];
         for (k, sp) in crate::simulation::species::ALL_SPECIES.iter().enumerate() {
@@ -142,13 +166,14 @@ impl GpuTransport {
         }
         let spec = device.create_buffer(&wgpu::BufferDescriptor { label: Some("t spec"), size: 12 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         queue.write_buffer(&spec, 0, bytemuck::cast_slice(&tab));
-        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, spec, bufs: None }
+        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new() }
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
         if self.bufs.as_ref().is_some_and(|b| b.w == w && b.h == h) {
             return;
         }
+        self.bufs = None;
         let d = &self.device;
         let cells = w * h;
         let nfaces = (w + 1) * h + w * (h + 1);
@@ -169,30 +194,44 @@ impl GpuTransport {
         let aux = mk("t aux", cells * 8, st);
         let outb = mk("t out", cells * NO * 4, st);
         let gtmp = mk("t gas tmp", cells * 12 * 4, st);
+        let gres = mk("t gas resident", cells * NQ * 4, st);
+        // Nowe bufory na karcie: kopia CPU nieaktualna — pełne wpisanie.
+        self.mirror_gas.clear();
+        self.mirror_cell.clear();
+        let old = Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, gres, bind_ab: None, bind_ba: None, work: (flux, lim, gtmp) };
+        self.rebind(old);
+    }
+
+    /// Grupy wiązań (oba kierunki ping-pong) dla buforów `b`.
+    fn rebind(&mut self, mut b: Bufs) {
+        let d = &self.device;
         let bind = |src: &wgpu::Buffer, dst: &wgpu::Buffer| {
             d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("t bind"),
                 layout: &self.layout,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: params.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: cell.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: fu.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: fv.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: amb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 0, resource: b.params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: b.cell.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: b.fu.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: b.fv.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: b.amb.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: src.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: dst.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: flux.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 8, resource: lim.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: b.work.0.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: b.work.1.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 9, resource: self.spec.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 10, resource: aux.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 11, resource: outb.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 12, resource: gtmp.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: b.aux.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: b.outb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: b.work.2.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 13, resource: b.gres.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 14, resource: self.dgas.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 15, resource: self.dcell.as_entire_binding() },
                 ],
             })
         };
-        let bind_ab = bind(&sa, &sb);
-        let bind_ba = bind(&sb, &sa);
-        self.bufs = Some(Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, bind_ab, bind_ba, work: (flux, lim, gtmp) });
+        b.bind_ab = Some(bind(&b.sa, &b.sb));
+        b.bind_ba = Some(bind(&b.sb, &b.sa));
+        self.bufs = Some(b);
     }
 
     /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków.
@@ -200,9 +239,79 @@ impl GpuTransport {
     /// w wierszach [ys, ye).
     pub fn run(&mut self, inp: &TransportInput, out: &mut [f32]) {
         let (w, h) = (inp.w, inp.h);
-        assert_eq!(inp.gas_t.len(), w * h * NQ);
         assert_eq!(out.len(), w * h * NO);
         self.ensure(w, h);
+        // Różnice względem stanu na karcie (CPU zmienia zwykle kilka-kilkanaście
+        // procent komórek między krokami — reszta już tam jest).
+        let n = w * h;
+        let full = self.mirror_gas.len() != n * NQ;
+        if full {
+            self.mirror_gas = vec![f32::NAN; n * NQ];
+            self.mirror_cell = vec![[f32::NAN; 4]; n];
+        }
+        let (gas, temp, open, cellv) = (inp.gas, inp.temperature, inp.open, inp.cell);
+        // Bloki po BLK komórek: każdy zbiera swoje różnice lokalnie.
+        const BLK: usize = 1024;
+        let dg: Vec<f32> = self
+            .mirror_gas
+            .par_chunks_mut(NQ * BLK)
+            .enumerate()
+            .map(|(blk, ms)| {
+                let mut v = Vec::new();
+                for (k, m) in ms.chunks_mut(NQ).enumerate() {
+                    let i = blk * BLK + k;
+                    let mut want = [0.0f32; NQ];
+                    if open[i] {
+                        want[..12].copy_from_slice(&gas[i]);
+                        want[12] = temp[i];
+                    }
+                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                        continue;
+                    }
+                    m.copy_from_slice(&want);
+                    v.push(f32::from_bits(i as u32));
+                    v.extend_from_slice(&want);
+                }
+                v
+            })
+            .collect::<Vec<Vec<f32>>>()
+            .concat();
+        let dc: Vec<f32> = self
+            .mirror_cell
+            .par_chunks_mut(BLK)
+            .enumerate()
+            .map(|(blk, ms)| {
+                let mut v = Vec::new();
+                for (k, m) in ms.iter_mut().enumerate() {
+                    let i = blk * BLK + k;
+                    let want = cellv[i];
+                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                        continue;
+                    }
+                    *m = want;
+                    v.extend_from_slice(&[f32::from_bits(i as u32), want[0], want[1], want[2], want[3]]);
+                }
+                v
+            })
+            .collect::<Vec<Vec<f32>>>()
+            .concat();
+        let (n_dgas, n_dcell) = (dg.len() / (NQ + 1), dc.len() / 5);
+        let mut grown = false;
+        for (buf, data, label) in [(&mut self.dgas, &dg, "t dgas"), (&mut self.dcell, &dc, "t dcell")] {
+            let bytes = (data.len() * 4) as u64;
+            if bytes > buf.size() {
+                *buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.next_power_of_two(), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                grown = true;
+            }
+        }
+        if grown {
+            // Grupy wiązań wskazują stare bufory różnic — odtworzenie
+            // (bufory główne i stan na karcie bez zmian).
+            let keep_mirror = (std::mem::take(&mut self.mirror_gas), std::mem::take(&mut self.mirror_cell));
+            let old = self.bufs.take().unwrap();
+            self.rebind(old);
+            (self.mirror_gas, self.mirror_cell) = keep_mirror;
+        }
         let b = self.bufs.as_ref().unwrap();
         let p = Params {
             w: w as u32,
@@ -216,26 +325,40 @@ impl GpuTransport {
             dt: inp.dt,
             d_max: inp.d_max,
             dx: inp.dx,
-            pad: 0,
+            n_dgas: n_dgas as u32,
+            n_dcell: n_dcell as u32,
+            pad1: 0,
+            pad2: 0,
         };
         self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
-        self.queue.write_buffer(&b.cell, 0, bytemuck::cast_slice(inp.cell));
+        if !dg.is_empty() {
+            self.queue.write_buffer(&self.dgas, 0, bytemuck::cast_slice(&dg));
+        }
+        if !dc.is_empty() {
+            self.queue.write_buffer(&self.dcell, 0, bytemuck::cast_slice(&dc));
+        }
         self.queue.write_buffer(&b.fu, 0, bytemuck::cast_slice(inp.fu));
         self.queue.write_buffer(&b.fv, 0, bytemuck::cast_slice(inp.fv));
         self.queue.write_buffer(&b.amb, 0, bytemuck::cast_slice(inp.amb));
         self.queue.write_buffer(&b.aux, 0, bytemuck::cast_slice(inp.aux));
-        // Gatunki + T (AoS) do sb; load_gas liczy E i przestawia do SoA w sa.
-        self.queue.write_buffer(&b.sb, 0, bytemuck::cast_slice(inp.gas_t));
         let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
         let gc = ((w * h) as u32).div_ceil(WG);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_transport") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("transport"), timestamp_writes: None });
-            pass.set_bind_group(0, &b.bind_ba, &[]);
+            pass.set_bind_group(0, b.bind_ba.as_ref().unwrap(), &[]);
+            if n_dgas > 0 {
+                pass.set_pipeline(&self.scatter_gas);
+                pass.dispatch_workgroups((n_dgas as u32).div_ceil(WG), 1, 1);
+            }
+            if n_dcell > 0 {
+                pass.set_pipeline(&self.scatter_cell);
+                pass.dispatch_workgroups((n_dcell as u32).div_ceil(WG), 1, 1);
+            }
             pass.set_pipeline(&self.load_gas);
             pass.dispatch_workgroups(gc, 1, 1);
             for sub in 0..inp.n_sub {
-                let bg = if sub.is_multiple_of(2) { &b.bind_ab } else { &b.bind_ba };
+                let bg = if sub.is_multiple_of(2) { b.bind_ab.as_ref().unwrap() } else { b.bind_ba.as_ref().unwrap() };
                 pass.set_bind_group(0, bg, &[]);
                 pass.set_pipeline(&self.faces);
                 pass.dispatch_workgroups(gf, 1, 1);
@@ -245,10 +368,12 @@ impl GpuTransport {
                 pass.dispatch_workgroups(gc, 1, 1);
             }
             // Wynik w sa przy parzystej liczbie podkroków (src grupy ab).
-            pass.set_bind_group(0, if inp.n_sub.is_multiple_of(2) { &b.bind_ab } else { &b.bind_ba }, &[]);
+            pass.set_bind_group(0, if inp.n_sub.is_multiple_of(2) { b.bind_ab.as_ref().unwrap() } else { b.bind_ba.as_ref().unwrap() }, &[]);
             pass.set_pipeline(&self.finish);
             pass.dispatch_workgroups(gc, 1, 1);
             pass.set_pipeline(&self.diffuse);
+            pass.dispatch_workgroups(gc, 1, 1);
+            pass.set_pipeline(&self.store_back);
             pass.dispatch_workgroups(gc, 1, 1);
         }
         let bytes = (w * h * NO * 4) as u64;
@@ -265,5 +390,13 @@ impl GpuTransport {
             out.copy_from_slice(bytemuck::cast_slice(&data));
         }
         b.staging.unmap();
+        // Kopia CPU tego, co store_back zostawił na karcie.
+        let (ys, ye) = (inp.ys, inp.ye);
+        self.mirror_gas[ys * w * NQ..ye * w * NQ].par_chunks_mut(NQ).enumerate().for_each(|(k, m)| {
+            let i = ys * w + k;
+            if open[i] {
+                m.copy_from_slice(&out[i * NO..i * NO + NQ]);
+            }
+        });
     }
 }

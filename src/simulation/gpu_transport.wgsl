@@ -18,14 +18,17 @@ struct P {
     dt: f32,       // Δt całego kroku (praca ciśnienia, dyfuzja)
     d_max: f32,    // limit współczynnika dyfuzji (stabilność jawnego kroku)
     dx: f32,
-    pad: u32,
+    n_dgas: u32,   // liczba zmienionych komórek gazu do wpisania
+    n_dcell: u32,  // liczba zmienionych komórek geometrii
+    pad1: u32,
+    pad2: u32,
 };
 // Układ na GPU: składowa-główny (SoA) — src/dst/lim[k·NC + i],
 // flux[k·NF + f] — sąsiednie wątki czytają sąsiednie adresy.
 
 // Na komórkę: (φ_stare, φ, otwarta 0/1, przetwarzana 0/1).
 @group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> cell: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> cell: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read> fu: array<f32>;
 @group(0) @binding(3) var<storage, read> fv: array<f32>;
 @group(0) @binding(4) var<storage, read> amb: array<f32>;
@@ -41,6 +44,11 @@ struct P {
 @group(0) @binding(11) var<storage, read_write> outb: array<f32>;
 // Gatunki po pracy ciśnienia (SoA), wejście dyfuzji.
 @group(0) @binding(12) var<storage, read_write> gtmp: array<f32>;
+// Stan gazu mieszkający na karcie, AoS [i·13 + k]: 12 gatunków, T.
+@group(0) @binding(13) var<storage, read_write> gres: array<f32>;
+// Różnice z CPU: gaz [indeks, 13 wartości], geometria [indeks, 4 wartości].
+@group(0) @binding(14) var<storage, read> dgas: array<f32>;
+@group(0) @binding(15) var<storage, read> dcell: array<f32>;
 
 const NS: u32 = 12u;
 const NO: u32 = 14u;
@@ -219,7 +227,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ── Wejście z gęstości i temperatury (E liczone tu, jak na CPU) ──────────
-// src: AoS [i·13 + k] = 12 gatunków, T. Komórki zamknięte → zero.
+// Ze stanu na karcie (gres). Komórki zamknięte → zero.
 @compute @workgroup_size(256)
 fn load_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -228,11 +236,11 @@ fn load_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var k = 0u; k < NQ; k++) { dst[k * nc() + i] = 0.0; }
         return;
     }
-    let t = src[i * NQ + NS];
+    let t = gres[i * NQ + NS];
     var a = 0.0;
     var b = 0.0;
     for (var k = 0u; k < NS; k++) {
-        let r = src[i * NQ + k];
+        let r = gres[i * NQ + k];
         dst[k * nc() + i] = r;
         a += r * spec[k].x;
         b += r * spec[k].y;
@@ -332,4 +340,36 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (d) { net -= dflux(i, i + w, k); }
         outb[i * NO + k] = max(gtmp[k * nc() + i] + p.dt * net / p.dx, 0.0);
     }
+}
+
+
+// ── Wpisanie różnic z CPU ──────────────────────────────────────────────
+@compute @workgroup_size(256)
+fn scatter_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.n_dgas) { return; }
+    let base = k * (NQ + 1u);
+    let i = bitcast<u32>(dgas[base]);
+    for (var j = 0u; j < NQ; j++) { gres[i * NQ + j] = dgas[base + 1u + j]; }
+}
+
+@compute @workgroup_size(256)
+fn scatter_cell(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.n_dcell) { return; }
+    let base = k * 5u;
+    let i = bitcast<u32>(dcell[base]);
+    cell[i] = vec4<f32>(dcell[base + 1u], dcell[base + 2u], dcell[base + 3u], dcell[base + 4u]);
+}
+
+// Wynik kroku zostaje na karcie jako stan wejściowy następnego (komórki
+// otwarte w wierszach — te same, które CPU zapisuje u siebie).
+@compute @workgroup_size(256)
+fn store_back(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= nc()) { return; }
+    let x = i32(i % p.w);
+    let y = i32(i / p.w);
+    if (!open_rows(x, y)) { return; }
+    for (var k = 0u; k < NQ; k++) { gres[i * NQ + k] = outb[i * NO + k]; }
 }

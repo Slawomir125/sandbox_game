@@ -1495,13 +1495,6 @@ impl Grid {
                 .into_par_iter()
                 .map(|i| [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32])
                 .collect();
-            let mut gas_t = vec![0.0f32; w * h * NQ];
-            gas_t.par_chunks_mut(NQ).enumerate().for_each(|(i, q)| {
-                if og[i] {
-                    q[..NS].copy_from_slice(&gas[i]);
-                    q[NS] = temperature[i];
-                }
-            });
             let aux: Vec<[f32; 2]> = (0..w * h)
                 .into_par_iter()
                 .map(|i| {
@@ -1512,7 +1505,9 @@ impl Grid {
             let amb_flat: Vec<f32> = amb.iter().flat_map(|q| q.iter().copied()).collect();
             let present_mask = present.iter().enumerate().fold(0u32, |m, (k, &on)| if on { m | (1 << k) } else { m });
             let inp = crate::simulation::gpu_transport::TransportInput {
-                gas_t: &gas_t,
+                gas,
+                temperature,
+                open: og,
                 aux: &aux,
                 dt,
                 d_max: 0.2 * dx * dx / dt,

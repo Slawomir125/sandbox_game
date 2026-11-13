@@ -304,6 +304,7 @@ impl GpuPcg {
     /// i przekątne liczone na GPU — ta sama kolejność sumowania co
     /// `Multigrid::build`). `extra` — człon własny, `kx`/`ky` — ścianki
     /// do sąsiada +x/+y (0, gdy któraś strona nie jest niewiadomą).
+    #[allow(clippy::too_many_arguments)]
     pub fn set_matrix_fine(&mut self, w: usize, h: usize, unk: &[bool], extra: &[f64], kx: &[f64], ky: &[f64], coarse_scale: f32) {
         let mut dims = vec![(w, h)];
         while dims.last().is_some_and(|&(lw, lh)| lw * lh > COARSEST_CELLS && (lw > 2 || lh > 2)) {
