@@ -447,7 +447,7 @@ impl Grid {
         };
         self.compute_open_and_thermo(ya, yb);
         lap(0);
-        if (yb - ya) * w >= GPU_MIN_CELLS && self.gpu.is_some() {
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| (yb - ya) * w >= GPU_MIN_CELLS) {
             // Adwekcja, lepkość + grawitacja i ścianki na karcie (ten sam schemat).
             let ps = &self.pressure_scratch;
             let (og, pm) = (&self.open_gas_scratch, &self.process_mask);
@@ -456,7 +456,6 @@ impl Grid {
                 .map(|i| [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32])
                 .collect();
             let g = self.gravity_m_s2;
-            let gpu = self.gpu.as_mut().unwrap();
             gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
             lap(1);
         } else {
