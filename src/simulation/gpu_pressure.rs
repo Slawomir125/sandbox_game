@@ -33,6 +33,8 @@ struct Params {
 pub struct SolveOut {
     pub iterations: usize,
     pub rounds: usize,
+    /// Największa prędkość ścianki po korekcie [m/s] (CFL transportu).
+    pub max_vel: f32,
 }
 
 struct Bufs {
@@ -66,6 +68,9 @@ struct SolveKernels {
     fill_level0: wgpu::ComputePipeline,
     r_to_e: wgpu::ComputePipeline,
     update_rq: wgpu::ComputePipeline,
+    correct_faces: wgpu::ComputePipeline,
+    fin6: wgpu::ComputePipeline,
+    fill_aux: wgpu::ComputePipeline,
 }
 
 pub struct GpuPressure {
@@ -96,8 +101,8 @@ impl GpuPressure {
             entries: &[
                 entry(0, wgpu::BufferBindingType::Uniform),
                 entry(1, ro),
-                entry(2, ro),
-                entry(3, ro),
+                entry(2, rw),
+                entry(3, rw),
                 entry(4, ro),
                 entry(5, ro),
                 entry(6, ro),
@@ -111,6 +116,8 @@ impl GpuPressure {
                 entry(14, rw),
                 entry(15, rw),
                 entry(16, rw),
+                entry(17, rw),
+                entry(18, rw),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -141,6 +148,9 @@ impl GpuPressure {
             fill_level0: mk("fill_level0"),
             r_to_e: mk("r_to_e"),
             update_rq: mk("update_rq"),
+            correct_faces: mk("correct_faces"),
+            fin6: mk("fin6"),
+            fill_aux: mk("fill_aux"),
         };
         Self { layout, thermo: mk("thermo"), assemble: mk("assemble"), k, spec, bufs: None }
     }
@@ -162,7 +172,8 @@ impl GpuPressure {
             q: mk("p q", n * 8, st),
             r: mk("p r", n * 8, st),
             wt: mk("p wt", n * 8, st),
-            part: mk("p part", ((n as u32).div_ceil(WG) as usize + 1) * 8, st),
+            // Sumy częściowe redukcji po komórkach i po ściankach (≈2n).
+            part: mk("p part", ((3 * n as u32).div_ceil(WG) as usize + 4) * 8, st),
             scal: mk("p scal", 64, st),
             read: mk("p read", n * 44, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
         });
@@ -171,6 +182,7 @@ impl GpuPressure {
     fn bind(&self, device: &wgpu::Device, t: &GpuTransport, pcg: &super::gpu_pcg::GpuPcg) -> wgpu::BindGroup {
         let b = self.bufs.as_ref().unwrap();
         let (cell, fu, fv, gres) = t.shared_buffers();
+        let (aux, nut) = t.aux_buffers();
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("gpu_pressure bind"),
             layout: &self.layout,
@@ -192,6 +204,8 @@ impl GpuPressure {
                 wgpu::BindGroupEntry { binding: 14, resource: b.scal.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 15, resource: pcg.rhs_buffer().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 16, resource: pcg.coef_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: aux.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 18, resource: nut.as_entire_binding() },
             ],
         })
     }
@@ -319,12 +333,12 @@ impl GpuPressure {
         pcg.build_hierarchy();
         let sc = self.read_scalars(device, queue, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None }));
         let (max_r, mut wmax) = (sc[2], sc[4]);
-        let mut out = SolveOut { iterations: 0, rounds: 0 };
-        if max_r <= 1e-9 {
-            return out;
-        }
+        let mut out = SolveOut { iterations: 0, rounds: 0, max_vel: 0.0 };
         let bind = self.bind(device, t, pcg);
         for round in 0.. {
+            if max_r <= 1e-9 {
+                break;
+            }
             let Some(inner) = inner_for(round, wmax) else { break };
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p round") });
             {
@@ -345,24 +359,22 @@ impl GpuPressure {
             out.iterations += inner;
             out.rounds += 1;
         }
+        // Korekcja prędkości, wejście transportu, max |u| (CFL).
+        let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p correct") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("p correct"), timestamp_writes: None });
+            pass.set_bind_group(0, &bind, &[]);
+            pass.set_pipeline(&k.correct_faces);
+            pass.dispatch_workgroups(gf, 1, 1);
+            pass.set_pipeline(&k.fin6);
+            pass.dispatch_workgroups(1, 1, 1);
+            pass.set_pipeline(&k.fill_aux);
+            pass.dispatch_workgroups(groups, 1, 1);
+        }
+        out.max_vel = self.read_scalars(device, queue, enc)[6] as f32;
         let _ = (ya, yb);
         out
-    }
-
-    /// Poprawka q w wierszach [y0, y1) (globalny układ komórek).
-    pub fn download_q(&mut self, t: &GpuTransport, w: usize, y0: usize, y1: usize) -> Vec<f64> {
-        let (device, queue) = t.device_queue();
-        let b = self.bufs.as_ref().unwrap();
-        let (o, len) = ((y0 * w * 8) as u64, ((y1 - y0) * w * 8) as u64);
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-        enc.copy_buffer_to_buffer(&b.q, o, &b.read, 0, len);
-        queue.submit(Some(enc.finish()));
-        let slice = b.read.slice(..len);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
-        let v = bytemuck::cast_slice::<u8, f64>(&slice.get_mapped_range()).to_vec();
-        b.read.unmap();
-        v
     }
 
     /// Odczyt (kontrola): p*, ρ, [diag | ax | ay | b].

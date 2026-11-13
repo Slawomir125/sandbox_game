@@ -22,8 +22,8 @@ struct P {
 
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> cell: array<vec4<f32>>;   // (φ_stare, φ, otwarta, przetwarzana)
-@group(0) @binding(2) var<storage, read> fu: array<f32>;
-@group(0) @binding(3) var<storage, read> fv: array<f32>;
+@group(0) @binding(2) var<storage, read_write> fu: array<f32>;
+@group(0) @binding(3) var<storage, read_write> fv: array<f32>;
 @group(0) @binding(4) var<storage, read> gres: array<f32>;         // AoS [i·13+k]: 12 gatunków, T
 // Gatunki po 4: (M [kg/mol], cp_a, cp_b, cząstka 0/1); [48] = R.
 @group(0) @binding(5) var<storage, read> spec: array<f64>;
@@ -41,6 +41,9 @@ struct P {
 @group(0) @binding(14) var<storage, read_write> scal: array<f64>;
 @group(0) @binding(15) var<storage, read_write> e: array<f32>;      // prawa strona/wynik PCG (lokalnie)
 @group(0) @binding(16) var<storage, read_write> pcoef: array<vec4<f32>>; // poziom 0 PCG (kx, ky, diag, unk)
+// Wejście transportu na komórkę (p po rozwiązaniu, ν_t) i ν_t z etapu prędkości.
+@group(0) @binding(17) var<storage, read_write> aux: array<vec2<f32>>;
+@group(0) @binding(18) var<storage, read_write> nut: array<f32>;
 
 const RELATIVE_RESIDUAL: f64 = 1e-9;
 const CELL_RELATIVE_RESIDUAL: f64 = 1e-6;
@@ -355,4 +358,104 @@ fn update_rq(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (y + 1u < p.y1 && ly + 1u < p.hl) { v = v + asm_[2u * n + i] * f64(e[k + p.wl]); }
     if (y > p.y0 && ly > 0u) { v = v + asm_[2u * n + i - p.w] * f64(e[k - p.wl]); }
     r[i] = r[i] - v;
+}
+
+
+// ── Korekcja prędkości i wejście transportu ───────────────────────────────
+fn p_new(i: u32) -> f64 {
+    if (unk_i(i)) { return pstar[i] + q[i]; }
+    return pstar[i];
+}
+
+fn rho_face(oa: bool, ia: u32, ob: bool, ib: u32) -> f32 {
+    if (oa && ob) { return 0.5 * (rho[ia] + rho[ib]); }
+    if (oa) { return rho[ia]; }
+    if (ob) { return rho[ib]; }
+    return 1.0;
+}
+
+fn act_cell(x: i32, y: i32) -> bool { return cell[u32(y) * p.w + u32(x)].w > 0.5; }
+
+// u = u* − Δt/(ρ·Δx)·(p_prawa − p_lewa) na ściankach aktywnych i otwartych
+// (jak `correct_face_velocities`); przy okazji max |u| po korekcji (CFL
+// transportu) do scal[6].
+@compute @workgroup_size(256)
+fn correct_faces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let idx = gid.x;
+    let w = i32(p.w);
+    let h = i32(p.h);
+    let nu_f = (p.w + 1u) * p.h;
+    let nv_f = p.w * (p.h + 1u);
+    let dtd = f64(p.dt);
+    let dx = f64(p.dx);
+    var vmax = f64(0.0);
+    if (idx < nu_f) {
+        let x = i32(idx % (p.w + 1u));
+        let y = i32(idx / (p.w + 1u));
+        let act = (x > 0 && act_cell(x - 1, y)) || (x < w && act_cell(x, y));
+        var op = false;
+        if (x == 0) { op = is_open(0, y); } else if (x == w) { op = is_open(w - 1, y); } else { op = is_open(x - 1, y) && is_open(x, y); }
+        if (u32(y) >= p.y0 && u32(y) < p.y1 && act && op) {
+            var pl = f64(0.0);
+            var pr = f64(0.0);
+            if (x == 0) { pl = pamb[u32(y + 1)]; } else { pl = p_new(u32(y * w + x - 1)); }
+            if (x == w) { pr = pamb[u32(y + 1)]; } else { pr = p_new(u32(y * w + x)); }
+            let ol = x > 0 && is_open(x - 1, y);
+            let orr = x < w && is_open(x, y);
+            var il = 0u;
+            var ir = 0u;
+            if (x > 0) { il = u32(y * w + x - 1); }
+            if (x < w) { ir = u32(y * w + x); }
+            let rf = f64(max(rho_face(ol, il, orr, ir), 1e-6));
+            let un = fu[idx] - f32(dtd / (rf * dx) * (pr - pl));
+            fu[idx] = un;
+            vmax = f64(abs(un));
+        }
+    } else if (idx < nu_f + nv_f) {
+        let j = idx - nu_f;
+        let x = i32(j % p.w);
+        let y = i32(j / p.w);
+        let act = (y > 0 && act_cell(x, y - 1)) || (y < h && act_cell(x, y));
+        var op = false;
+        if (y == 0) { op = is_open(x, 0); } else if (y == h) { op = is_open(x, h - 1); } else { op = is_open(x, y - 1) && is_open(x, y); }
+        if (u32(y) >= p.y0 && u32(y) <= min(p.y1, p.h) && act && op) {
+            var pu = f64(0.0);
+            var pd = f64(0.0);
+            if (y == 0) { pu = pamb[0]; } else { pu = p_new(u32((y - 1) * w + x)); }
+            if (y == h) { pd = pamb[u32(h + 1)]; } else { pd = p_new(u32(y * w + x)); }
+            let ou = y > 0 && is_open(x, y - 1);
+            let od = y < h && is_open(x, y);
+            var iu = 0u;
+            var id = 0u;
+            if (y > 0) { iu = u32((y - 1) * w + x); }
+            if (y < h) { id = u32(y * w + x); }
+            let rf = f64(max(rho_face(ou, iu, od, id), 1e-6));
+            let vn = fv[j] - f32(dtd / (rf * dx) * (pd - pu));
+            fv[j] = vn;
+            vmax = f64(abs(vn));
+        }
+    }
+    reduce_part(lid.x, wid.x, vmax);
+}
+
+@compute @workgroup_size(256)
+fn fin6(@builtin(local_invocation_id) lid: vec3<u32>) {
+    var m = f64(0.0);
+    let ng = ((p.w + 1u) * p.h + p.w * (p.h + 1u) + WG - 1u) / WG;
+    for (var k = lid.x; k < ng; k += WG) { m = max(m, part[k]); }
+    red[lid.x] = m;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid.x < st) { red[lid.x] = max(red[lid.x], red[lid.x + st]); }
+        workgroupBarrier();
+    }
+    if (lid.x == 0u) { scal[6] = red[0]; }
+}
+
+// Wejście transportu: (p po rozwiązaniu, ν_t).
+@compute @workgroup_size(256)
+fn fill_aux(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= n_cells()) { return; }
+    aux[i] = vec2<f32>(f32(p_new(i)), nut[i]);
 }

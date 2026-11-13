@@ -34,8 +34,9 @@ struct Params {
     pad5: u32,
 }
 
-/// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p.
-pub const NO: usize = 14;
+/// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p z równania stanu,
+/// p po rozwiązaniu (wejście aux).
+pub const NO: usize = 15;
 
 struct Bufs {
     w: usize,
@@ -93,8 +94,9 @@ pub struct TransportInput<'a> {
     /// Gatunki [kg/m³ objętości komórki] i T na komórkę (CPU).
     pub gas: &'a [[f32; 12]],
     pub temperature: &'a [f32],
-    /// Na komórkę: (ciśnienie po rozwiązaniu, ν_t).
-    pub aux: &'a [[f32; 2]],
+    /// Na komórkę: (ciśnienie po rozwiązaniu, ν_t). `None` — wypełnione już
+    /// na karcie przez moduł ciśnienia (wraz z poprawionymi ściankami).
+    pub aux: Option<&'a [[f32; 2]]>,
     pub dt: f32,
     pub d_max: f32,
     pub dx: f32,
@@ -205,7 +207,8 @@ impl GpuTransport {
         let sb = mk("t state b", cells * NQ * 4, st);
         let flux = mk("t flux", nfaces * NQ * 4, st);
         let lim = mk("t lim", cells * NQ * 4, st);
-        let staging = mk("t staging", cells * NO * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        // Wynik + ścianki u, v (≈ 2 wartości na komórkę + brzegi).
+        let staging = mk("t staging", (cells * (NO + 2) + w + h + 2) * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let aux = mk("t aux", cells * 8, st);
         let outb = mk("t out", cells * NO * 4, st);
         let gtmp = mk("t gas tmp", cells * 12 * 4, st);
@@ -253,6 +256,12 @@ impl GpuTransport {
         b.bind_ab = Some(bind(&b.sa, &b.sb));
         b.bind_ba = Some(bind(&b.sb, &b.sa));
         self.bufs = Some(b);
+    }
+
+    /// Wejście transportu (p, ν_t) i ν_t etapu prędkości — dla modułu ciśnienia.
+    pub(crate) fn aux_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
+        let b = self.bufs.as_ref().expect("transport buffers");
+        (&b.aux, &b.nut)
     }
 
     pub(crate) fn device_queue(&self) -> (&wgpu::Device, &wgpu::Queue) {
@@ -432,7 +441,7 @@ impl GpuTransport {
     /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków.
     /// Wynik AoS `out` (w·h·NO): gatunki, T, p — ważny dla komórek otwartych
     /// w wierszach [ys, ye).
-    pub fn run(&mut self, inp: &TransportInput, out: &mut [f32]) {
+    pub fn run(&mut self, inp: &TransportInput, out: &mut [f32], faces_out: Option<(&mut [f32], &mut [f32])>) {
         let (w, h) = (inp.w, inp.h);
         assert_eq!(out.len(), w * h * NO);
         self.ensure(w, h);
@@ -478,10 +487,12 @@ impl GpuTransport {
         if !dc.is_empty() {
             self.queue.write_buffer(&self.dcell, 0, bytemuck::cast_slice(&dc));
         }
-        self.queue.write_buffer(&b.fu, 0, bytemuck::cast_slice(inp.fu));
-        self.queue.write_buffer(&b.fv, 0, bytemuck::cast_slice(inp.fv));
+        if let Some(aux) = inp.aux {
+            self.queue.write_buffer(&b.fu, 0, bytemuck::cast_slice(inp.fu));
+            self.queue.write_buffer(&b.fv, 0, bytemuck::cast_slice(inp.fv));
+            self.queue.write_buffer(&b.aux, 0, bytemuck::cast_slice(aux));
+        }
         self.queue.write_buffer(&b.amb, 0, bytemuck::cast_slice(inp.amb));
-        self.queue.write_buffer(&b.aux, 0, bytemuck::cast_slice(inp.aux));
         let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
         let gc = ((w * h) as u32).div_ceil(WG);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_transport") });
@@ -519,8 +530,16 @@ impl GpuTransport {
         }
         let bytes = (w * h * NO * 4) as u64;
         enc.copy_buffer_to_buffer(&b.outb, 0, &b.staging, 0, bytes);
+        let (nub, nvb) = (((w + 1) * h * 4) as u64, (w * (h + 1) * 4) as u64);
+        let total = if faces_out.is_some() {
+            enc.copy_buffer_to_buffer(&b.fu, 0, &b.staging, bytes, nub);
+            enc.copy_buffer_to_buffer(&b.fv, 0, &b.staging, bytes + nub, nvb);
+            bytes + nub + nvb
+        } else {
+            bytes
+        };
         self.queue.submit(Some(enc.finish()));
-        let slice = b.staging.slice(..bytes);
+        let slice = b.staging.slice(..total);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -528,7 +547,13 @@ impl GpuTransport {
         self.device.poll(wgpu::Maintain::Wait);
         if matches!(rx.recv(), Ok(Ok(()))) {
             let data = slice.get_mapped_range();
-            out.copy_from_slice(bytemuck::cast_slice(&data));
+            let all: &[f32] = bytemuck::cast_slice(&data);
+            out.copy_from_slice(&all[..w * h * NO]);
+            if let Some((fu, fv)) = faces_out {
+                let o = w * h * NO;
+                fu.copy_from_slice(&all[o..o + (w + 1) * h]);
+                fv.copy_from_slice(&all[o + (w + 1) * h..o + (w + 1) * h + w * (h + 1)]);
+            }
         }
         b.staging.unmap();
         // Kopia CPU tego, co store_back zostawił na karcie.

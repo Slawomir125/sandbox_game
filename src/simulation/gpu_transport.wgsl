@@ -44,7 +44,7 @@ struct P {
 @group(0) @binding(9) var<storage, read> spec: array<vec4<f32>, 12>;
 // Na komórkę: (p po rozwiązaniu, lepkość turbulentna ν_t).
 @group(0) @binding(10) var<storage, read> aux: array<vec2<f32>>;
-// Wynik AoS [i·14 + k]: 12 gatunków, T, p.
+// Wynik AoS [i·15 + k]: 12 gatunków, T, p z EOS, p po rozwiązaniu.
 @group(0) @binding(11) var<storage, read_write> outb: array<f32>;
 // Gatunki po pracy ciśnienia (SoA), wejście dyfuzji.
 @group(0) @binding(12) var<storage, read_write> gtmp: array<f32>;
@@ -59,7 +59,7 @@ struct P {
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
 
 const NS: u32 = 12u;
-const NO: u32 = 14u;
+const NO: u32 = 15u;
 const MOLECULAR_DIFFUSIVITY: f32 = 2.0e-5;
 const TURBULENT_SCHMIDT: f32 = 0.7;
 
@@ -299,6 +299,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     t = max(t, 1.0);
     outb[i * NO + NS] = t;
     outb[i * NO + NS + 1u] = n * t / max(phi, PHI_MIN);
+    outb[i * NO + NS + 2u] = aux[i].x;
 }
 
 // ── Dyfuzja gatunków (gradient udziału, stała T) ─────────────────────────
