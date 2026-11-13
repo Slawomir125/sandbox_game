@@ -19,7 +19,14 @@ struct Params {
     present: u32,
     nu: u32,
     nv: u32,
+    dt: f32,
+    d_max: f32,
+    dx: f32,
+    pad: u32,
 }
+
+/// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p.
+pub const NO: usize = 14;
 
 struct Bufs {
     w: usize,
@@ -29,13 +36,16 @@ struct Bufs {
     fu: wgpu::Buffer,
     fv: wgpu::Buffer,
     amb: wgpu::Buffer,
+    #[allow(dead_code)] // stan SoA w grupach wiązań
     sa: wgpu::Buffer,
     sb: wgpu::Buffer,
     staging: wgpu::Buffer,
+    aux: wgpu::Buffer,
+    outb: wgpu::Buffer,
     bind_ab: wgpu::BindGroup,
     bind_ba: wgpu::BindGroup,
     #[allow(dead_code)] // bufory robocze żyjące przez grupy wiązań
-    work: (wgpu::Buffer, wgpu::Buffer),
+    work: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),
 }
 
 pub struct GpuTransport {
@@ -45,13 +55,22 @@ pub struct GpuTransport {
     faces: wgpu::ComputePipeline,
     limiter: wgpu::ComputePipeline,
     update: wgpu::ComputePipeline,
-    to_soa: wgpu::ComputePipeline,
-    to_aos: wgpu::ComputePipeline,
+    load_gas: wgpu::ComputePipeline,
+    finish: wgpu::ComputePipeline,
+    diffuse: wgpu::ComputePipeline,
+    spec: wgpu::Buffer,
     bufs: Option<Bufs>,
 }
 
-/// Wejście jednego wywołania transportu.
+/// Wejście jednego wywołania transportu (z pracą ciśnienia i dyfuzją).
 pub struct TransportInput<'a> {
+    /// Na komórkę AoS: 12 gatunków [kg/m³ objętości komórki], T.
+    pub gas_t: &'a [f32],
+    /// Na komórkę: (ciśnienie po rozwiązaniu, ν_t).
+    pub aux: &'a [[f32; 2]],
+    pub dt: f32,
+    pub d_max: f32,
+    pub dx: f32,
     pub w: usize,
     pub h: usize,
     pub ys: usize,
@@ -100,6 +119,10 @@ impl GpuTransport {
                 entry(6, false),
                 entry(7, false),
                 entry(8, false),
+                entry(9, true),
+                entry(10, true),
+                entry(11, false),
+                entry(12, false),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -109,8 +132,17 @@ impl GpuTransport {
         });
         let mk = |e: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&pl), module: &module, entry_point: e });
         let (faces, limiter, update) = (mk("faces"), mk("limiter"), mk("update"));
-        let (to_soa, to_aos) = (mk("aos_to_soa"), mk("soa_to_aos"));
-        Self { device, queue, layout, faces, limiter, update, to_soa, to_aos, bufs: None }
+        let (load_gas, finish, diffuse) = (mk("load_gas"), mk("finish"), mk("diffuse"));
+        // Tabela gatunków (stała): współczynniki energii i R/M do EOS.
+        let mut tab = [[0.0f32; 4]; 12];
+        for (k, sp) in crate::simulation::species::ALL_SPECIES.iter().enumerate() {
+            let pr = crate::simulation::species::props(*sp);
+            let r_spec = if pr.particulate { 0.0 } else { crate::simulation::species::R_UNIVERSAL / pr.molar_mass };
+            tab[k] = [(pr.cp_a - r_spec) as f32, (pr.cp_b * 0.5) as f32, r_spec as f32, 0.0];
+        }
+        let spec = device.create_buffer(&wgpu::BufferDescriptor { label: Some("t spec"), size: 12 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        queue.write_buffer(&spec, 0, bytemuck::cast_slice(&tab));
+        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, spec, bufs: None }
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
@@ -133,7 +165,10 @@ impl GpuTransport {
         let sb = mk("t state b", cells * NQ * 4, st);
         let flux = mk("t flux", nfaces * NQ * 4, st);
         let lim = mk("t lim", cells * NQ * 4, st);
-        let staging = mk("t staging", cells * NQ * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let staging = mk("t staging", cells * NO * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let aux = mk("t aux", cells * 8, st);
+        let outb = mk("t out", cells * NO * 4, st);
+        let gtmp = mk("t gas tmp", cells * 12 * 4, st);
         let bind = |src: &wgpu::Buffer, dst: &wgpu::Buffer| {
             d.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("t bind"),
@@ -148,18 +183,25 @@ impl GpuTransport {
                     wgpu::BindGroupEntry { binding: 6, resource: dst.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: flux.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: lim.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 9, resource: self.spec.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 10, resource: aux.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 11, resource: outb.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 12, resource: gtmp.as_entire_binding() },
                 ],
             })
         };
         let bind_ab = bind(&sa, &sb);
         let bind_ba = bind(&sb, &sa);
-        self.bufs = Some(Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, bind_ab, bind_ba, work: (flux, lim) });
+        self.bufs = Some(Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, bind_ab, bind_ba, work: (flux, lim, gtmp) });
     }
 
-    /// `n_sub` podkroków transportu stanu `state` (w·h·NQ, w miejscu).
-    pub fn run(&mut self, inp: &TransportInput, state: &mut [f32]) {
+    /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków.
+    /// Wynik AoS `out` (w·h·NO): gatunki, T, p — ważny dla komórek otwartych
+    /// w wierszach [ys, ye).
+    pub fn run(&mut self, inp: &TransportInput, out: &mut [f32]) {
         let (w, h) = (inp.w, inp.h);
-        assert_eq!(state.len(), w * h * NQ);
+        assert_eq!(inp.gas_t.len(), w * h * NQ);
+        assert_eq!(out.len(), w * h * NO);
         self.ensure(w, h);
         let b = self.bufs.as_ref().unwrap();
         let p = Params {
@@ -171,21 +213,26 @@ impl GpuTransport {
             present: inp.present,
             nu: ((w + 1) * h) as u32,
             nv: (w * (h + 1)) as u32,
+            dt: inp.dt,
+            d_max: inp.d_max,
+            dx: inp.dx,
+            pad: 0,
         };
         self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
         self.queue.write_buffer(&b.cell, 0, bytemuck::cast_slice(inp.cell));
         self.queue.write_buffer(&b.fu, 0, bytemuck::cast_slice(inp.fu));
         self.queue.write_buffer(&b.fv, 0, bytemuck::cast_slice(inp.fv));
         self.queue.write_buffer(&b.amb, 0, bytemuck::cast_slice(inp.amb));
-        // Stan AoS z CPU do sb, na GPU przestawiany do SoA w sa.
-        self.queue.write_buffer(&b.sb, 0, bytemuck::cast_slice(state));
+        self.queue.write_buffer(&b.aux, 0, bytemuck::cast_slice(inp.aux));
+        // Gatunki + T (AoS) do sb; load_gas liczy E i przestawia do SoA w sa.
+        self.queue.write_buffer(&b.sb, 0, bytemuck::cast_slice(inp.gas_t));
         let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
         let gc = ((w * h) as u32).div_ceil(WG);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_transport") });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("transport"), timestamp_writes: None });
             pass.set_bind_group(0, &b.bind_ba, &[]);
-            pass.set_pipeline(&self.to_soa);
+            pass.set_pipeline(&self.load_gas);
             pass.dispatch_workgroups(gc, 1, 1);
             for sub in 0..inp.n_sub {
                 let bg = if sub.is_multiple_of(2) { &b.bind_ab } else { &b.bind_ba };
@@ -197,16 +244,17 @@ impl GpuTransport {
                 pass.set_pipeline(&self.update);
                 pass.dispatch_workgroups(gc, 1, 1);
             }
-            // Wynik SoA (sa przy parzystej liczbie podkroków) → AoS w drugim buforze.
+            // Wynik w sa przy parzystej liczbie podkroków (src grupy ab).
             pass.set_bind_group(0, if inp.n_sub.is_multiple_of(2) { &b.bind_ab } else { &b.bind_ba }, &[]);
-            pass.set_pipeline(&self.to_aos);
+            pass.set_pipeline(&self.finish);
+            pass.dispatch_workgroups(gc, 1, 1);
+            pass.set_pipeline(&self.diffuse);
             pass.dispatch_workgroups(gc, 1, 1);
         }
-        let result = if inp.n_sub.is_multiple_of(2) { &b.sb } else { &b.sa };
-        let bytes = (w * h * NQ * 4) as u64;
-        enc.copy_buffer_to_buffer(result, 0, &b.staging, 0, bytes);
+        let bytes = (w * h * NO * 4) as u64;
+        enc.copy_buffer_to_buffer(&b.outb, 0, &b.staging, 0, bytes);
         self.queue.submit(Some(enc.finish()));
-        let slice = b.staging.slice(..);
+        let slice = b.staging.slice(..bytes);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
@@ -214,32 +262,8 @@ impl GpuTransport {
         self.device.poll(wgpu::Maintain::Wait);
         if matches!(rx.recv(), Ok(Ok(()))) {
             let data = slice.get_mapped_range();
-            state.copy_from_slice(bytemuck::cast_slice(&data));
+            out.copy_from_slice(bytemuck::cast_slice(&data));
         }
         b.staging.unmap();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[ignore]
-    fn bench_transport_transfer_vs_compute() {
-        let Some((device, queue, name)) = crate::simulation::gpu_fluid::request_device() else { return };
-        let mut t = GpuTransport::with_device(device, queue);
-        let (w, h) = (240usize, 270usize);
-        let cell = vec![[1.0f32, 1.0, 1.0, 1.0]; w * h];
-        let fu = vec![3.0f32; (w + 1) * h];
-        let fv = vec![-2.0f32; w * (h + 1)];
-        let amb = vec![0.5f32; (h + 2) * NQ];
-        let mut state = vec![1.0f32; w * h * NQ];
-        for n_sub in [1usize, 1, 10, 40, 160] {
-            let inp = TransportInput { w, h, ys: 0, ye: h, cell: &cell, fu: &fu, fv: &fv, amb: &amb, n_sub, ratio: 0.01, present: 0x1fff };
-            let t0 = std::time::Instant::now();
-            for _ in 0..10 { t.run(&inp, &mut state); }
-            println!("{name}: n_sub={n_sub}: {:?} per run", t0.elapsed() / 10);
-        }
     }
 }

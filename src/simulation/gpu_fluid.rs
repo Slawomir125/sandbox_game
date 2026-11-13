@@ -26,7 +26,7 @@ pub fn request_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)>
 /// profilowania); None, gdy karta ich nie ma.
 pub fn request_device_with(features: wgpu::Features) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)> {
     pollster::block_on(async {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -77,7 +77,7 @@ mod probe {
     #[test]
     #[ignore]
     fn probe_adapter_features() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })).unwrap();
         let f = adapter.features();
         println!("{} f64={} timestamp={} inside_passes={}", adapter.get_info().name, f.contains(wgpu::Features::SHADER_F64), f.contains(wgpu::Features::TIMESTAMP_QUERY), f.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));

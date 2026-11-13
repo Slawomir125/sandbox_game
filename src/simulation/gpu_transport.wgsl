@@ -15,6 +15,10 @@ struct P {
     present: u32,  // maska bitowa obecnych wielkości
     nu: u32,       // liczba ścianek u = (w+1)·h
     nv: u32,       // liczba ścianek v = w·(h+1)
+    dt: f32,       // Δt całego kroku (praca ciśnienia, dyfuzja)
+    d_max: f32,    // limit współczynnika dyfuzji (stabilność jawnego kroku)
+    dx: f32,
+    pad: u32,
 };
 // Układ na GPU: składowa-główny (SoA) — src/dst/lim[k·NC + i],
 // flux[k·NF + f] — sąsiednie wątki czytają sąsiednie adresy.
@@ -29,6 +33,19 @@ struct P {
 @group(0) @binding(6) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(7) var<storage, read_write> flux: array<f32>;
 @group(0) @binding(8) var<storage, read_write> lim: array<f32>;
+// Gatunki: (a = cp_a − R/M lub cp_a dla cząstek, b = cp_b/2, R/M lub 0, 0).
+@group(0) @binding(9) var<storage, read> spec: array<vec4<f32>, 12>;
+// Na komórkę: (p po rozwiązaniu, lepkość turbulentna ν_t).
+@group(0) @binding(10) var<storage, read> aux: array<vec2<f32>>;
+// Wynik AoS [i·14 + k]: 12 gatunków, T, p.
+@group(0) @binding(11) var<storage, read_write> outb: array<f32>;
+// Gatunki po pracy ciśnienia (SoA), wejście dyfuzji.
+@group(0) @binding(12) var<storage, read_write> gtmp: array<f32>;
+
+const NS: u32 = 12u;
+const NO: u32 = 14u;
+const MOLECULAR_DIFFUSIVITY: f32 = 2.0e-5;
+const TURBULENT_SCHMIDT: f32 = 0.7;
 
 const CLOSED: i32 = -1000000;
 
@@ -201,17 +218,118 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Przestawienie układu: AoS (przesłany z CPU, [i·13+k]) → SoA i z powrotem.
+// ── Wejście z gęstości i temperatury (E liczone tu, jak na CPU) ──────────
+// src: AoS [i·13 + k] = 12 gatunków, T. Komórki zamknięte → zero.
 @compute @workgroup_size(256)
-fn aos_to_soa(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn load_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= nc()) { return; }
-    for (var k = 0u; k < NQ; k++) { dst[k * nc() + i] = src[i * NQ + k]; }
+    if (cell[i].z < 0.5) {
+        for (var k = 0u; k < NQ; k++) { dst[k * nc() + i] = 0.0; }
+        return;
+    }
+    let t = src[i * NQ + NS];
+    var a = 0.0;
+    var b = 0.0;
+    for (var k = 0u; k < NS; k++) {
+        let r = src[i * NQ + k];
+        dst[k * nc() + i] = r;
+        a += r * spec[k].x;
+        b += r * spec[k].y;
+    }
+    dst[NS * nc() + i] = a * t + b * t * t;
+}
+
+fn uvel(x: i32, y: i32) -> f32 {
+    let w = i32(p.w);
+    let act = (x > 0 && pm_at(x - 1, y)) || (x < w && pm_at(x, y));
+    if (!act) { return 0.0; }
+    return fu[u32(y) * (p.w + 1u) + u32(x)] * min(phi_at(x - 1, y), phi_at(x, y));
+}
+
+fn vvel(x: i32, y: i32) -> f32 {
+    let h = i32(p.h);
+    let act = (y > 0 && pm_at(x, y - 1)) || (y < h && pm_at(x, y));
+    if (!act) { return 0.0; }
+    return fv[u32(y) * p.w + u32(x)] * min(phi_at(x, y - 1), phi_at(x, y));
+}
+
+// ── Praca ciśnienia −p·∇·u·Δt, powrót do (ρₖ, T), ciśnienie z EOS ────────
+@compute @workgroup_size(256)
+fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= nc()) { return; }
+    let x = i32(i % p.w);
+    let y = i32(i / p.w);
+    if (u32(y) < p.ys || u32(y) >= p.ye || cell[i].z < 0.5) { return; }
+    let phi = cell[i].y;
+    let div = (uvel(x + 1, y) - uvel(x, y) + vvel(x, y + 1) - vvel(x, y)) / p.dx + (phi - cell[i].x) / p.dt;
+    let e = max(src[NS * nc() + i] - aux[i].x * div * p.dt, 0.0);
+    var a = 0.0;
+    var b = 0.0;
+    var n = 0.0;
+    for (var k = 0u; k < NS; k++) {
+        let r = src[k * nc() + i];
+        gtmp[k * nc() + i] = r;
+        outb[i * NO + k] = r;
+        a += r * spec[k].x;
+        b += r * spec[k].y;
+        n += r * spec[k].z;
+    }
+    var t = 0.0;
+    if (a > 0.0) {
+        if (b <= 1e-12) { t = e / a; } else { t = 2.0 * e / (a + sqrt(a * a + 4.0 * b * e)); }
+    }
+    t = max(t, 1.0);
+    outb[i * NO + NS] = t;
+    outb[i * NO + NS + 1u] = n * t / max(phi, PHI_MIN);
+}
+
+// ── Dyfuzja gatunków (gradient udziału, stała T) ─────────────────────────
+fn open_rows(x: i32, y: i32) -> bool {
+    if (x < 0 || y < 0 || x >= i32(p.w) || y >= i32(p.h)) { return false; }
+    if (u32(y) < p.ys || u32(y) >= p.ye) { return false; }
+    return cell[u32(y) * p.w + u32(x)].z > 0.5;
+}
+
+fn rho_of(i: u32) -> f32 {
+    var s = 0.0;
+    for (var k = 0u; k < NS; k++) { s += gtmp[k * nc() + i]; }
+    return s / max(cell[i].y, PHI_MIN);
+}
+
+fn diff_of(i: u32) -> f32 {
+    return min(MOLECULAR_DIFFUSIVITY + aux[i].y / TURBULENT_SCHMIDT, p.d_max);
+}
+
+// Strumień gatunku k przez ściankę a→b (dodatni a→b).
+fn dflux(a: u32, b: u32, k: u32) -> f32 {
+    let ra = rho_of(a);
+    let rb = rho_of(b);
+    if (ra <= 0.0 || rb <= 0.0) { return 0.0; }
+    let d = 0.5 * (diff_of(a) + diff_of(b)) * min(cell[a].y, cell[b].y);
+    let rho_f = 0.5 * (ra + rb);
+    return -rho_f * d * (gtmp[k * nc() + b] / rb - gtmp[k * nc() + a] / ra) / p.dx;
 }
 
 @compute @workgroup_size(256)
-fn soa_to_aos(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= nc()) { return; }
-    for (var k = 0u; k < NQ; k++) { dst[i * NQ + k] = src[k * nc() + i]; }
+    let x = i32(i % p.w);
+    let y = i32(i / p.w);
+    if (!open_rows(x, y)) { return; }
+    let w = p.w;
+    let l = open_rows(x - 1, y);
+    let r = open_rows(x + 1, y);
+    let u = open_rows(x, y - 1);
+    let d = open_rows(x, y + 1);
+    for (var k = 0u; k < NS; k++) {
+        var net = 0.0;
+        if (l) { net += dflux(i - 1u, i, k); }
+        if (r) { net -= dflux(i, i + 1u, k); }
+        if (u) { net += dflux(i - w, i, k); }
+        if (d) { net -= dflux(i, i + w, k); }
+        outb[i * NO + k] = max(gtmp[k * nc() + i] + p.dt * net / p.dx, 0.0);
+    }
 }

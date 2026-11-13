@@ -71,6 +71,8 @@ const PRESSURE_MAX_ITERATIONS: usize = 600;
 /// alokować co tick.
 #[derive(Default)]
 pub(crate) struct PressureScratch {
+    /// Transport na GPU wykonał już dyfuzję gatunków w tym kroku.
+    diffused_on_gpu: bool,
     pub(super) p_star: Vec<f64>,
     pub(super) rho_tot: Vec<f32>,
     pub(super) unknown: Vec<bool>,
@@ -138,6 +140,7 @@ impl PressureScratch {
             s: vec![0.0; n],
             as_: vec![0.0; n],
             nu_t: vec![0.0; n],
+            diffused_on_gpu: false,
             state: vec![[0.0; NQ]; n],
             state_new: vec![[0.0; NQ]; n],
             phys: vec![[0.0; NQ]; n],
@@ -442,7 +445,9 @@ impl Grid {
         self.correct_face_velocities(dt, y0, y1);
         self.transport_conserved(dt, y0, y1, ya, yb);
         lap(4);
-        self.diffuse_species(dt, y0, y1, ya, yb);
+        if !std::mem::take(&mut self.pressure_scratch.diffused_on_gpu) {
+            self.diffuse_species(dt, y0, y1, ya, yb);
+        }
         lap(5);
         let _ = (w, h);
     }
@@ -1296,37 +1301,46 @@ impl Grid {
         let h = self.height;
         let dx = heat::CELL_SIZE_M as f64;
         let dtd = dt as f64;
-        for y in y0..y1 {
-            for x in 0..=w {
-                let fi = self.u_idx(x, y);
-                if !Self::u_face_active(&self.process_mask, w, x, y)
-                    || !Self::u_face_open(&self.open_gas_scratch, w, x, y)
-                {
-                    continue;
-                }
-                let left = if x == 0 { Side::Outside(y as isize) } else { Side::Cell(y * w + x - 1) };
-                let right = if x == w { Side::Outside(y as isize) } else { Side::Cell(y * w + x) };
-                let pl = self.solved_pressure(left);
-                let pr = self.solved_pressure(right);
-                let rho = self.u_face_rho(x, y).max(1e-6) as f64;
-                self.face_u[fi] -= (dtd / (rho * dx) * (pr - pl)) as f32;
-            }
+        // Poprawki liczone równolegle po wierszach (tylko odczyt), potem
+        // zapis — każda ścianka zależy wyłącznie od ciśnień swoich komórek.
+        let this = &*self;
+        let du: Vec<(usize, f32)> = (y0..y1)
+            .into_par_iter()
+            .flat_map_iter(|y| {
+                (0..=w).filter_map(move |x| {
+                    if !Self::u_face_active(&this.process_mask, w, x, y) || !Self::u_face_open(&this.open_gas_scratch, w, x, y) {
+                        return None;
+                    }
+                    let left = if x == 0 { Side::Outside(y as isize) } else { Side::Cell(y * w + x - 1) };
+                    let right = if x == w { Side::Outside(y as isize) } else { Side::Cell(y * w + x) };
+                    let pl = this.solved_pressure(left);
+                    let pr = this.solved_pressure(right);
+                    let rho = this.u_face_rho(x, y).max(1e-6) as f64;
+                    Some((this.u_idx(x, y), (dtd / (rho * dx) * (pr - pl)) as f32))
+                })
+            })
+            .collect();
+        let dv: Vec<(usize, f32)> = (y0..(y1 + 1).min(h + 1))
+            .into_par_iter()
+            .flat_map_iter(|y| {
+                (0..w).filter_map(move |x| {
+                    if !Self::v_face_active(&this.process_mask, w, h, x, y) || !Self::v_face_open(&this.open_gas_scratch, w, h, x, y) {
+                        return None;
+                    }
+                    let up = if y == 0 { Side::Outside(-1) } else { Side::Cell((y - 1) * w + x) };
+                    let down = if y == h { Side::Outside(h as isize) } else { Side::Cell(y * w + x) };
+                    let pu = this.solved_pressure(up);
+                    let pd = this.solved_pressure(down);
+                    let rho = this.v_face_rho(x, y).max(1e-6) as f64;
+                    Some((this.v_idx(x, y), (dtd / (rho * dx) * (pd - pu)) as f32))
+                })
+            })
+            .collect();
+        for (fi, d) in du {
+            self.face_u[fi] -= d;
         }
-        for y in y0..(y1 + 1).min(h + 1) {
-            for x in 0..w {
-                let fi = self.v_idx(x, y);
-                if !Self::v_face_active(&self.process_mask, w, h, x, y)
-                    || !Self::v_face_open(&self.open_gas_scratch, w, h, x, y)
-                {
-                    continue;
-                }
-                let up = if y == 0 { Side::Outside(-1) } else { Side::Cell((y - 1) * w + x) };
-                let down = if y == h { Side::Outside(h as isize) } else { Side::Cell(y * w + x) };
-                let pu = self.solved_pressure(up);
-                let pd = self.solved_pressure(down);
-                let rho = self.v_face_rho(x, y).max(1e-6) as f64;
-                self.face_v[fi] -= (dtd / (rho * dx) * (pd - pu)) as f32;
-            }
+        for (fi, d) in dv {
+            self.face_v[fi] -= d;
         }
     }
 
@@ -1375,8 +1389,10 @@ impl Grid {
         let h = self.height;
         let dx = heat::CELL_SIZE_M;
 
-        // Stan zachowawczy Q = [ρₖ…, E] dla wierszy z halo.
-        {
+        let gpu_path = (yb - ya) * w >= GPU_MIN_CELLS && self.gpu.is_some();
+        // Stan zachowawczy Q = [ρₖ…, E] dla wierszy z halo (CPU; na GPU E
+        // liczy karta z gęstości i T).
+        if !gpu_path {
             let gas = &self.gas;
             let temperature = &self.temperature;
             let open = &self.open_gas_scratch;
@@ -1439,13 +1455,18 @@ impl Grid {
         let ye = yb;
         // Gatunki obecne gdziekolwiek w obszarze (łącznie z atmosferą za
         // brzegiem) — pozostałe pomijamy w strumieniach (zawsze zero).
-        let mut present = self.pressure_scratch.state[ys * w..ye * w]
-            .par_chunks(w)
-            .map(|row| {
+        let (gas_all, open_all) = (&self.gas, &self.open_gas_scratch);
+        let mut present = (ys..ye)
+            .into_par_iter()
+            .map(|y| {
                 let mut pr = [false; NQ];
-                for q in row {
+                for x in 0..w {
+                    let i = y * w + x;
+                    if !open_all[i] {
+                        continue;
+                    }
                     for k in 0..NS {
-                        pr[k] |= q[k] != 0.0;
+                        pr[k] |= gas_all[i][k] != 0.0;
                     }
                 }
                 pr
@@ -1465,52 +1486,91 @@ impl Grid {
             }
         }
 
-        // Ścieżka GPU: wszystkie podkroki na karcie (ten sam schemat).
-        let gpu_done = if (ye - ys) * w >= GPU_MIN_CELLS {
-            if let Some(gpu) = self.gpu.as_mut() {
-                let ps = &mut self.pressure_scratch;
-                let cell: Vec<[f32; 4]> = (0..w * h)
-                    .into_par_iter()
-                    .map(|i| {
-                        [
-                            ps.phi_old[i],
-                            ps.phi[i],
-                            self.open_gas_scratch[i] as u8 as f32,
-                            self.process_mask[i] as u8 as f32,
-                        ]
-                    })
-                    .collect();
-                let amb_flat: Vec<f32> = amb.iter().flat_map(|q| q.iter().copied()).collect();
-                let present_mask = present.iter().enumerate().fold(0u32, |m, (k, &on)| if on { m | (1 << k) } else { m });
-                let inp = crate::simulation::gpu_transport::TransportInput {
-                    w,
-                    h,
-                    ys,
-                    ye,
-                    cell: &cell,
-                    fu: &self.face_u,
-                    fv: &self.face_v,
-                    amb: &amb_flat,
-                    n_sub,
-                    ratio,
-                    present: present_mask,
-                };
-                let state: &mut [f32] = bytemuck::cast_slice_mut(&mut ps.state[..]);
-                let mut t = std::time::Instant::now();
-                gpu.transport.run(&inp, state);
-                stage_add(9, &mut t);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        // Ścieżka GPU: podkroki, praca ciśnienia, powrót do (ρₖ, T) i dyfuzja
+        // gatunków na karcie (ten sam schemat), wynik wprost do siatki.
+        if gpu_path {
+            let ps = &self.pressure_scratch;
+            let (gas, temperature, og, pm) = (&self.gas, &self.temperature, &self.open_gas_scratch, &self.process_mask);
+            let cell: Vec<[f32; 4]> = (0..w * h)
+                .into_par_iter()
+                .map(|i| [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32])
+                .collect();
+            let mut gas_t = vec![0.0f32; w * h * NQ];
+            gas_t.par_chunks_mut(NQ).enumerate().for_each(|(i, q)| {
+                if og[i] {
+                    q[..NS].copy_from_slice(&gas[i]);
+                    q[NS] = temperature[i];
+                }
+            });
+            let aux: Vec<[f32; 2]> = (0..w * h)
+                .into_par_iter()
+                .map(|i| {
+                    let p_new = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
+                    [p_new as f32, ps.nu_t[i]]
+                })
+                .collect();
+            let amb_flat: Vec<f32> = amb.iter().flat_map(|q| q.iter().copied()).collect();
+            let present_mask = present.iter().enumerate().fold(0u32, |m, (k, &on)| if on { m | (1 << k) } else { m });
+            let inp = crate::simulation::gpu_transport::TransportInput {
+                gas_t: &gas_t,
+                aux: &aux,
+                dt,
+                d_max: 0.2 * dx * dx / dt,
+                dx,
+                w,
+                h,
+                ys,
+                ye,
+                cell: &cell,
+                fu: &self.face_u,
+                fv: &self.face_v,
+                amb: &amb_flat,
+                n_sub,
+                ratio,
+                present: present_mask,
+            };
+            let mut out = vec![0.0f32; w * h * crate::simulation::gpu_transport::NO];
+            let mut t = std::time::Instant::now();
+            self.gpu.as_mut().unwrap().transport.run(&inp, &mut out);
+            stage_add(9, &mut t);
+            // Zapis jak na CPU: komórki otwarte (⇒ przetwarzane) w wierszach.
+            let ps = &self.pressure_scratch;
+            let og = &self.open_gas_scratch;
+            let rows = ys * w..ye * w;
+            const NOUT: usize = crate::simulation::gpu_transport::NO;
+            self.gas[rows.clone()]
+                .par_chunks_mut(w)
+                .zip(self.temperature[rows.clone()].par_chunks_mut(w))
+                .zip(self.pressure[rows.clone()].par_chunks_mut(w))
+                .zip(self.phi_prev[rows.clone()].par_chunks_mut(w))
+                .zip(self.pressure_peak[rows.clone()].par_chunks_mut(w))
+                .zip(self.pressure_solved[rows].par_chunks_mut(w))
+                .enumerate()
+                .for_each(|(ly, (((((g_row, t_row), p_row), phi_row), peak_row), solved_row))| {
+                    let y = ys + ly;
+                    for x in 0..w {
+                        let i = y * w + x;
+                        if !og[i] {
+                            continue;
+                        }
+                        let o = &out[i * NOUT..(i + 1) * NOUT];
+                        g_row[x].copy_from_slice(&o[..NS]);
+                        t_row[x] = o[NS];
+                        p_row[x] = o[NS + 1];
+                        phi_row[x] = ps.phi[i];
+                        let p_solved = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
+                        peak_row[x] = peak_row[x].max(p_solved as f32);
+                        solved_row[x] = if ps.unknown[i] { p_solved as f32 } else { o[NS + 1] };
+                    }
+                });
+            self.pressure_scratch.diffused_on_gpu = true;
+            return;
+        }
         let mut flux_u = std::mem::take(&mut self.pressure_scratch.flux_u);
         let mut flux_v = std::mem::take(&mut self.pressure_scratch.flux_v);
         flux_u.resize((w + 1) * h, [0.0; NQ]);
         flux_v.resize(w * (h + 1), [0.0; NQ]);
-        for sub in 0..if gpu_done { 0 } else { n_sub } {
+        for sub in 0..n_sub {
             let _ = sub;
             let (rs, re, xa, xb) = (ys, ye, 0, w);
             // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.
