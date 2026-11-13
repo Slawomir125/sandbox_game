@@ -20,8 +20,12 @@ struct P {
     dx: f32,
     n_dgas: u32,   // liczba zmienionych komórek gazu do wpisania
     n_dcell: u32,  // liczba zmienionych komórek geometrii
-    pad1: u32,
-    pad2: u32,
+    vy0: u32,      // etap prędkości: wiersze aktywne [vy0, vy1)
+    vy1: u32,
+    g: f32,        // grawitacja [m/s²] (dodatnia w dół)
+    pad3: u32,
+    pad4: u32,
+    pad5: u32,
 };
 // Układ na GPU: składowa-główny (SoA) — src/dst/lim[k·NC + i],
 // flux[k·NF + f] — sąsiednie wątki czytają sąsiednie adresy.
@@ -29,8 +33,8 @@ struct P {
 // Na komórkę: (φ_stare, φ, otwarta 0/1, przetwarzana 0/1).
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> cell: array<vec4<f32>>;
-@group(0) @binding(2) var<storage, read> fu: array<f32>;
-@group(0) @binding(3) var<storage, read> fv: array<f32>;
+@group(0) @binding(2) var<storage, read_write> fu: array<f32>;
+@group(0) @binding(3) var<storage, read_write> fv: array<f32>;
 @group(0) @binding(4) var<storage, read> amb: array<f32>;
 @group(0) @binding(5) var<storage, read> src: array<f32>;
 @group(0) @binding(6) var<storage, read_write> dst: array<f32>;
@@ -49,6 +53,10 @@ struct P {
 // Różnice z CPU: gaz [indeks, 13 wartości], geometria [indeks, 4 wartości].
 @group(0) @binding(14) var<storage, read> dgas: array<f32>;
 @group(0) @binding(15) var<storage, read> dcell: array<f32>;
+// Etap prędkości: pola po adwekcji i lepkość turbulentna na komórkę.
+@group(0) @binding(16) var<storage, read_write> fu2: array<f32>;
+@group(0) @binding(17) var<storage, read_write> fv2: array<f32>;
+@group(0) @binding(18) var<storage, read_write> nut: array<f32>;
 
 const NS: u32 = 12u;
 const NO: u32 = 14u;
@@ -372,4 +380,183 @@ fn store_back(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = i32(i / p.w);
     if (!open_rows(x, y)) { return; }
     for (var k = 0u; k < NQ; k++) { gres[i * NQ + k] = outb[i * NO + k]; }
+}
+
+
+// ── Etap prędkości: adwekcja ścianek, lepkość + grawitacja, ścianki ────────
+// 1:1 z `advect_face_velocities`, `apply_gravity_and_viscosity` i
+// `enforce_wall_faces` (CPU).
+const SMAGORINSKY_CS: f32 = 0.17;
+const AIR_KINEMATIC_VISCOSITY: f32 = 1.5e-5;
+
+fn ok_cell(x: i32, y: i32) -> bool { return cell[u32(y) * p.w + u32(x)].z > 0.5; }
+
+fn u_open(x: i32, y: i32) -> bool {
+    let w = i32(p.w);
+    if (x == 0) { return ok_cell(0, y); }
+    if (x == w) { return ok_cell(w - 1, y); }
+    return ok_cell(x - 1, y) && ok_cell(x, y);
+}
+
+fn v_open(x: i32, y: i32) -> bool {
+    let h = i32(p.h);
+    if (y == 0) { return ok_cell(x, 0); }
+    if (y == h) { return ok_cell(x, h - 1); }
+    return ok_cell(x, y - 1) && ok_cell(x, y);
+}
+
+fn u_act(x: i32, y: i32) -> bool { return (x > 0 && pm_at(x - 1, y)) || (x < i32(p.w) && pm_at(x, y)); }
+fn v_act(x: i32, y: i32) -> bool { return (y > 0 && pm_at(x, y - 1)) || (y < i32(p.h) && pm_at(x, y)); }
+
+fn bilerp(a: f32, b: f32, c: f32, d: f32, tx: f32, ty: f32) -> f32 {
+    let top = a + (b - a) * tx;
+    let bottom = c + (d - c) * tx;
+    return top + (bottom - top) * ty;
+}
+
+fn sample_u(px: f32, py: f32) -> f32 {
+    let w = p.w;
+    let h = p.h;
+    let gx = clamp(px + 0.5, 0.0, f32(w));
+    let gy = clamp(py, 0.0, f32(h - 1u));
+    let x0 = min(u32(floor(gx)), w - 1u);
+    let y0 = min(u32(floor(gy)), h - 1u);
+    let x1 = min(x0 + 1u, w);
+    let y1 = min(y0 + 1u, h - 1u);
+    let tx = gx - f32(x0);
+    let ty = gy - f32(y0);
+    return bilerp(fu[y0 * (w + 1u) + x0], fu[y0 * (w + 1u) + x1], fu[y1 * (w + 1u) + x0], fu[y1 * (w + 1u) + x1], tx, ty);
+}
+
+fn sample_v(px: f32, py: f32) -> f32 {
+    let w = p.w;
+    let h = p.h;
+    let gx = clamp(px, 0.0, f32(w - 1u));
+    let gy = clamp(py + 0.5, 0.0, f32(h));
+    let x0 = min(u32(floor(gx)), w - 1u);
+    let y0 = min(u32(floor(gy)), h - 1u);
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h);
+    let tx = gx - f32(x0);
+    let ty = gy - f32(y0);
+    return bilerp(fv[y0 * w + x0], fv[y0 * w + x1], fv[y1 * w + x0], fv[y1 * w + x1], tx, ty);
+}
+
+// Ślad wstecz RK2 (punkt środkowy) dla każdej ścianki; fu/fv → fu2/fv2.
+@compute @workgroup_size(256)
+fn advect_faces(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let k = p.dt / p.dx;
+    if (idx < p.nu) {
+        let x = i32(idx % (p.w + 1u));
+        let y = i32(idx / (p.w + 1u));
+        let cur = fu[idx];
+        if (u32(y) < p.vy0 || u32(y) >= p.vy1 || !u_act(x, y) || !u_open(x, y)) { fu2[idx] = cur; return; }
+        let px = f32(x) - 0.5;
+        let py = f32(y);
+        let vel_v = sample_v(px, py);
+        let mx = px - 0.5 * k * cur;
+        let my = py - 0.5 * k * vel_v;
+        let um = sample_u(mx, my);
+        let vm = sample_v(mx, my);
+        fu2[idx] = sample_u(px - k * um, py - k * vm);
+        return;
+    }
+    let j = idx - p.nu;
+    if (j >= p.nv) { return; }
+    let x = i32(j % p.w);
+    let y = i32(j / p.w);
+    let cur = fv[j];
+    if (u32(y) < p.vy0 || u32(y) > min(p.vy1, p.h) || !v_act(x, y) || !v_open(x, y)) { fv2[j] = cur; return; }
+    let px = f32(x);
+    let py = f32(y) - 0.5;
+    let vel_u = sample_u(px, py);
+    let mx = px - 0.5 * k * vel_u;
+    let my = py - 0.5 * k * cur;
+    let um = sample_u(mx, my);
+    let vm = sample_v(mx, my);
+    fv2[j] = sample_v(px - k * um, py - k * vm);
+}
+
+fn cu2(x: u32, y: u32) -> f32 { return 0.5 * (fu2[y * (p.w + 1u) + x] + fu2[y * (p.w + 1u) + x + 1u]); }
+fn cv2(x: u32, y: u32) -> f32 { return 0.5 * (fv2[y * p.w + x] + fv2[(y + 1u) * p.w + x]); }
+
+// Lepkość turbulentna Smagorinsky'ego (z pól po adwekcji), wiersze
+// [vy0−1, vy1+1).
+@compute @workgroup_size(256)
+fn nu_smag(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= nc()) { return; }
+    let w = p.w;
+    let h = p.h;
+    let x = i % w;
+    let y = i / w;
+    let ys = select(0u, p.vy0 - 1u, p.vy0 > 0u);
+    let ye = min(p.vy1 + 1u, h);
+    if (y < ys || y >= ye) { return; }
+    if (cell[i].z < 0.5 || cell[i].w < 0.5) { nut[i] = 0.0; return; }
+    let dx = p.dx;
+    let dudx = (fu2[y * (w + 1u) + x + 1u] - fu2[y * (w + 1u) + x]) / dx;
+    let dvdy = (fv2[(y + 1u) * w + x] - fv2[y * w + x]) / dx;
+    let xl = select(0u, x - 1u, x > 0u);
+    let xr = min(x + 1u, w - 1u);
+    let yu = select(0u, y - 1u, y > 0u);
+    let yd = min(y + 1u, h - 1u);
+    let dudy = (cu2(x, yd) - cu2(x, yu)) / (dx * f32(max(yd - yu, 1u)));
+    let dvdx = (cv2(xr, y) - cv2(xl, y)) / (dx * f32(max(xr - xl, 1u)));
+    let s2 = 2.0 * (dudx * dudx + dvdy * dvdy) + (dudy + dvdx) * (dudy + dvdx);
+    let l = SMAGORINSKY_CS * dx;
+    nut[i] = l * l * sqrt(s2);
+}
+
+// Lepkość (+ grawitacja dla v) z fu2/fv2 do fu/fv; zamknięte aktywne
+// ścianki = 0 (enforce_wall_faces).
+@compute @workgroup_size(256)
+fn visc_walls(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let w = i32(p.w);
+    let h = i32(p.h);
+    if (idx < p.nu) {
+        let x = i32(idx % (p.w + 1u));
+        let y = i32(idx / (p.w + 1u));
+        let cur = fu2[idx];
+        if (u32(y) < p.vy0 || u32(y) >= p.vy1 || !u_act(x, y)) { fu[idx] = cur; return; }
+        if (!u_open(x, y)) { fu[idx] = 0.0; return; }
+        var nl = 0.0;
+        var nr = 0.0;
+        if (x > 0) { nl = nut[u32(y * w + x - 1)]; }
+        if (x < w) { nr = nut[u32(y * w + x)]; }
+        let nuf = min(AIR_KINEMATIC_VISCOSITY + 0.5 * (nl + nr), p.d_max);
+        var left = cur;
+        var right = cur;
+        if (x > 0) { left = fu2[idx - 1u]; }
+        if (x < w) { right = fu2[idx + 1u]; }
+        var up = cur;
+        if (y > 0) { up = select(0.0, fu2[idx - (p.w + 1u)], u_open(x, y - 1)); }
+        var down = cur;
+        if (y + 1 < h) { down = select(0.0, fu2[idx + (p.w + 1u)], u_open(x, y + 1)); }
+        fu[idx] = cur + p.dt * nuf * (left + right + up + down - 4.0 * cur) / (p.dx * p.dx);
+        return;
+    }
+    let j = idx - p.nu;
+    if (j >= p.nv) { return; }
+    let x = i32(j % p.w);
+    let y = i32(j / p.w);
+    let cur = fv2[j];
+    if (u32(y) < p.vy0 || u32(y) > min(p.vy1, p.h) || !v_act(x, y)) { fv[j] = cur; return; }
+    if (!v_open(x, y)) { fv[j] = 0.0; return; }
+    var nu_ = 0.0;
+    var nd = 0.0;
+    if (y > 0) { nu_ = nut[u32((y - 1) * w + x)]; }
+    if (y < h) { nd = nut[u32(y * w + x)]; }
+    let nuf = min(AIR_KINEMATIC_VISCOSITY + 0.5 * (nu_ + nd), p.d_max);
+    var up = cur;
+    var down = cur;
+    if (y > 0) { up = fv2[j - p.w]; }
+    if (y < h) { down = fv2[j + p.w]; }
+    var left = cur;
+    if (x > 0) { left = select(0.0, fv2[j - 1u], v_open(x - 1, y)); }
+    var right = cur;
+    if (x + 1 < w) { right = select(0.0, fv2[j + 1u], v_open(x + 1, y)); }
+    fv[j] = cur + p.dt * nuf * (left + right + up + down - 4.0 * cur) / (p.dx * p.dx) + p.g * p.dt;
 }

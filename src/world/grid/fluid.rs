@@ -435,10 +435,24 @@ impl Grid {
         };
         self.compute_open_and_thermo(ya, yb);
         lap(0);
-        self.advect_face_velocities(dt, y0, y1);
-        lap(1);
-        self.apply_gravity_and_viscosity(dt, y0, y1);
-        self.enforce_wall_faces(y0, y1);
+        if (yb - ya) * w >= GPU_MIN_CELLS && self.gpu.is_some() {
+            // Adwekcja, lepkość + grawitacja i ścianki na karcie (ten sam schemat).
+            let ps = &self.pressure_scratch;
+            let (og, pm) = (&self.open_gas_scratch, &self.process_mask);
+            let cell: Vec<[f32; 4]> = (0..w * h)
+                .into_par_iter()
+                .map(|i| [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32])
+                .collect();
+            let g = self.gravity_m_s2;
+            let gpu = self.gpu.as_mut().unwrap();
+            gpu.transport.velocity(w, h, &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
+            lap(1);
+        } else {
+            self.advect_face_velocities(dt, y0, y1);
+            lap(1);
+            self.apply_gravity_and_viscosity(dt, y0, y1);
+            self.enforce_wall_faces(y0, y1);
+        }
         lap(2);
         self.solve_pressure(dt, y0, y1);
         lap(3);

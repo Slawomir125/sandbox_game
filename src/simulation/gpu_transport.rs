@@ -26,8 +26,12 @@ struct Params {
     dx: f32,
     n_dgas: u32,
     n_dcell: u32,
-    pad1: u32,
-    pad2: u32,
+    vy0: u32,
+    vy1: u32,
+    g: f32,
+    pad3: u32,
+    pad4: u32,
+    pad5: u32,
 }
 
 /// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p.
@@ -48,6 +52,10 @@ struct Bufs {
     aux: wgpu::Buffer,
     outb: wgpu::Buffer,
     gres: wgpu::Buffer,
+    /// Etap prędkości: pola po adwekcji i lepkość turbulentna.
+    fu2: wgpu::Buffer,
+    fv2: wgpu::Buffer,
+    nut: wgpu::Buffer,
     bind_ab: Option<wgpu::BindGroup>,
     bind_ba: Option<wgpu::BindGroup>,
     #[allow(dead_code)] // bufory robocze żyjące przez grupy wiązań
@@ -67,6 +75,9 @@ pub struct GpuTransport {
     scatter_gas: wgpu::ComputePipeline,
     scatter_cell: wgpu::ComputePipeline,
     store_back: wgpu::ComputePipeline,
+    advect_faces: wgpu::ComputePipeline,
+    nu_smag: wgpu::ComputePipeline,
+    visc_walls: wgpu::ComputePipeline,
     spec: wgpu::Buffer,
     bufs: Option<Bufs>,
     /// Bufory różnic (rosną w miarę potrzeby; zmiana → nowe grupy wiązań).
@@ -130,8 +141,8 @@ impl GpuTransport {
                     count: None,
                 },
                 entry(1, false),
-                entry(2, true),
-                entry(3, true),
+                entry(2, false),
+                entry(3, false),
                 entry(4, true),
                 entry(5, true),
                 entry(6, false),
@@ -144,6 +155,9 @@ impl GpuTransport {
                 entry(13, false),
                 entry(14, true),
                 entry(15, true),
+                entry(16, false),
+                entry(17, false),
+                entry(18, false),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -155,6 +169,7 @@ impl GpuTransport {
         let (faces, limiter, update) = (mk("faces"), mk("limiter"), mk("update"));
         let (load_gas, finish, diffuse) = (mk("load_gas"), mk("finish"), mk("diffuse"));
         let (scatter_gas, scatter_cell, store_back) = (mk("scatter_gas"), mk("scatter_cell"), mk("store_back"));
+        let (advect_faces, nu_smag, visc_walls) = (mk("advect_faces"), mk("nu_smag"), mk("visc_walls"));
         let mkd = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 1024, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let (dgas, dcell) = (mkd("t dgas"), mkd("t dcell"));
         // Tabela gatunków (stała): współczynniki energii i R/M do EOS.
@@ -166,7 +181,7 @@ impl GpuTransport {
         }
         let spec = device.create_buffer(&wgpu::BufferDescriptor { label: Some("t spec"), size: 12 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         queue.write_buffer(&spec, 0, bytemuck::cast_slice(&tab));
-        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new() }
+        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, advect_faces, nu_smag, visc_walls, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new() }
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
@@ -195,10 +210,13 @@ impl GpuTransport {
         let outb = mk("t out", cells * NO * 4, st);
         let gtmp = mk("t gas tmp", cells * 12 * 4, st);
         let gres = mk("t gas resident", cells * NQ * 4, st);
+        let fu2 = mk("t fu2", (w + 1) * h * 4, st);
+        let fv2 = mk("t fv2", w * (h + 1) * 4, st);
+        let nut = mk("t nu_t", cells * 4, st);
         // Nowe bufory na karcie: kopia CPU nieaktualna — pełne wpisanie.
         self.mirror_gas.clear();
         self.mirror_cell.clear();
-        let old = Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, gres, bind_ab: None, bind_ba: None, work: (flux, lim, gtmp) };
+        let old = Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, gres, fu2, fv2, nut, bind_ab: None, bind_ba: None, work: (flux, lim, gtmp) };
         self.rebind(old);
     }
 
@@ -226,12 +244,136 @@ impl GpuTransport {
                     wgpu::BindGroupEntry { binding: 13, resource: b.gres.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 14, resource: self.dgas.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 15, resource: self.dcell.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 16, resource: b.fu2.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 17, resource: b.fv2.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 18, resource: b.nut.as_entire_binding() },
                 ],
             })
         };
         b.bind_ab = Some(bind(&b.sa, &b.sb));
         b.bind_ba = Some(bind(&b.sb, &b.sa));
         self.bufs = Some(b);
+    }
+
+    /// Różnice geometrii względem kopii na karcie (aktualizuje kopię).
+    fn cell_deltas(&mut self, cellv: &[[f32; 4]]) -> Vec<f32> {
+        const BLK: usize = 1024;
+        self
+            .mirror_cell
+            .par_chunks_mut(BLK)
+            .enumerate()
+            .map(|(blk, ms)| {
+                let mut v = Vec::new();
+                for (k, m) in ms.iter_mut().enumerate() {
+                    let i = blk * BLK + k;
+                    let want = cellv[i];
+                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                        continue;
+                    }
+                    *m = want;
+                    v.extend_from_slice(&[f32::from_bits(i as u32), want[0], want[1], want[2], want[3]]);
+                }
+                v
+            })
+            .collect::<Vec<Vec<f32>>>()
+            .concat()
+    }
+
+    /// Powiększa bufor różnic, jeśli trzeba (wtedy odtwarza grupy wiązań).
+    fn fit_delta_buffers(&mut self, dg_len: usize, dc_len: usize) {
+        let mut grown = false;
+        for (buf, len, label) in [(&mut self.dgas, dg_len, "t dgas"), (&mut self.dcell, dc_len, "t dcell")] {
+            let bytes = (len * 4) as u64;
+            if bytes > buf.size() {
+                *buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.next_power_of_two(), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                grown = true;
+            }
+        }
+        if grown {
+            let old = self.bufs.take().unwrap();
+            self.rebind(old);
+        }
+    }
+
+    /// Etap prędkości jednego kroku gazu: adwekcja ścianek (RK2), lepkość
+    /// turbulentna, lepkość + grawitacja, zamknięte ścianki = 0. Wiersze
+    /// aktywne [y0, y1). Wynik do `fu`, `fv` (w miejscu) i `nu_t` (wiersze
+    /// [y0−1, y1+1)).
+    #[allow(clippy::too_many_arguments)]
+    pub fn velocity(&mut self, w: usize, h: usize, cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, fu: &mut [f32], fv: &mut [f32], nu_t: &mut [f32]) {
+        self.ensure(w, h);
+        if self.mirror_cell.len() != w * h {
+            self.mirror_gas = vec![f32::NAN; w * h * NQ];
+            self.mirror_cell = vec![[f32::NAN; 4]; w * h];
+        }
+        let dc = self.cell_deltas(cell);
+        self.fit_delta_buffers(0, dc.len());
+        let b = self.bufs.as_ref().unwrap();
+        let n_dcell = dc.len() / 5;
+        let p = Params {
+            w: w as u32,
+            h: h as u32,
+            ys: 0,
+            ye: 0,
+            ratio: 0.0,
+            present: 0,
+            nu: ((w + 1) * h) as u32,
+            nv: (w * (h + 1)) as u32,
+            dt,
+            d_max: 0.2 * dx * dx / dt,
+            dx,
+            n_dgas: 0,
+            n_dcell: n_dcell as u32,
+            vy0: y0 as u32,
+            vy1: y1 as u32,
+            g,
+            pad3: 0,
+            pad4: 0,
+            pad5: 0,
+        };
+        self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
+        if !dc.is_empty() {
+            self.queue.write_buffer(&self.dcell, 0, bytemuck::cast_slice(&dc));
+        }
+        self.queue.write_buffer(&b.fu, 0, bytemuck::cast_slice(fu));
+        self.queue.write_buffer(&b.fv, 0, bytemuck::cast_slice(fv));
+        let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
+        let gc = ((w * h) as u32).div_ceil(WG);
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_velocity") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("velocity"), timestamp_writes: None });
+            pass.set_bind_group(0, b.bind_ab.as_ref().unwrap(), &[]);
+            if n_dcell > 0 {
+                pass.set_pipeline(&self.scatter_cell);
+                pass.dispatch_workgroups((n_dcell as u32).div_ceil(WG), 1, 1);
+            }
+            pass.set_pipeline(&self.advect_faces);
+            pass.dispatch_workgroups(gf, 1, 1);
+            pass.set_pipeline(&self.nu_smag);
+            pass.dispatch_workgroups(gc, 1, 1);
+            pass.set_pipeline(&self.visc_walls);
+            pass.dispatch_workgroups(gf, 1, 1);
+        }
+        let (nub, nvb, ncb) = (((w + 1) * h * 4) as u64, (w * (h + 1) * 4) as u64, (w * h * 4) as u64);
+        enc.copy_buffer_to_buffer(&b.fu, 0, &b.staging, 0, nub);
+        enc.copy_buffer_to_buffer(&b.fv, 0, &b.staging, nub, nvb);
+        enc.copy_buffer_to_buffer(&b.nut, 0, &b.staging, nub + nvb, ncb);
+        self.queue.submit(Some(enc.finish()));
+        let total = nub + nvb + ncb;
+        let slice = b.staging.slice(..total);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        {
+            let data = slice.get_mapped_range();
+            let all: &[f32] = bytemuck::cast_slice(&data);
+            let (nu_n, nv_n) = ((w + 1) * h, w * (h + 1));
+            fu.copy_from_slice(&all[..nu_n]);
+            fv.copy_from_slice(&all[nu_n..nu_n + nv_n]);
+            let ys = y0.saturating_sub(1);
+            let ye = (y1 + 1).min(h);
+            nu_t[ys * w..ye * w].copy_from_slice(&all[nu_n + nv_n + ys * w..nu_n + nv_n + ye * w]);
+        }
+        b.staging.unmap();
     }
 
     /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków.
@@ -276,42 +418,9 @@ impl GpuTransport {
             })
             .collect::<Vec<Vec<f32>>>()
             .concat();
-        let dc: Vec<f32> = self
-            .mirror_cell
-            .par_chunks_mut(BLK)
-            .enumerate()
-            .map(|(blk, ms)| {
-                let mut v = Vec::new();
-                for (k, m) in ms.iter_mut().enumerate() {
-                    let i = blk * BLK + k;
-                    let want = cellv[i];
-                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
-                        continue;
-                    }
-                    *m = want;
-                    v.extend_from_slice(&[f32::from_bits(i as u32), want[0], want[1], want[2], want[3]]);
-                }
-                v
-            })
-            .collect::<Vec<Vec<f32>>>()
-            .concat();
+        let dc = self.cell_deltas(cellv);
         let (n_dgas, n_dcell) = (dg.len() / (NQ + 1), dc.len() / 5);
-        let mut grown = false;
-        for (buf, data, label) in [(&mut self.dgas, &dg, "t dgas"), (&mut self.dcell, &dc, "t dcell")] {
-            let bytes = (data.len() * 4) as u64;
-            if bytes > buf.size() {
-                *buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.next_power_of_two(), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-                grown = true;
-            }
-        }
-        if grown {
-            // Grupy wiązań wskazują stare bufory różnic — odtworzenie
-            // (bufory główne i stan na karcie bez zmian).
-            let keep_mirror = (std::mem::take(&mut self.mirror_gas), std::mem::take(&mut self.mirror_cell));
-            let old = self.bufs.take().unwrap();
-            self.rebind(old);
-            (self.mirror_gas, self.mirror_cell) = keep_mirror;
-        }
+        self.fit_delta_buffers(dg.len(), dc.len());
         let b = self.bufs.as_ref().unwrap();
         let p = Params {
             w: w as u32,
@@ -327,8 +436,12 @@ impl GpuTransport {
             dx: inp.dx,
             n_dgas: n_dgas as u32,
             n_dcell: n_dcell as u32,
-            pad1: 0,
-            pad2: 0,
+            vy0: 0,
+            vy1: 0,
+            g: 0.0,
+            pad3: 0,
+            pad4: 0,
+            pad5: 0,
         };
         self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
         if !dg.is_empty() {
