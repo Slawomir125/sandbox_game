@@ -34,7 +34,7 @@ struct V {
 };
 
 @group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> coef: array<Coef>;
+@group(0) @binding(1) var<storage, read_write> coef: array<Coef>;
 @group(0) @binding(2) var<storage, read_write> xs: array<f32>;
 @group(0) @binding(3) var<storage, read_write> bs: array<f32>;
 @group(0) @binding(4) var<storage, read_write> v: array<f32>; // SoA: [q | r | s | z | a] po n
@@ -246,6 +246,53 @@ fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
             tail_sweep(off, w, h, 0u, lid);
         }
     }
+}
+
+// ── Budowa hierarchii na GPU (agregacja Galerkina 2×2) ────────────────
+// Człon własny poziomów w buforze b (tylko na czas budowy). Kolejność
+// sumowania jak w `Multigrid::build` (wynik identyczny z CPU).
+@compute @workgroup_size(256)
+fn mg_coarsen(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.cw * p.ch) { return; }
+    let cx = k % p.cw;
+    let cy = k / p.cw;
+    var u = false;
+    var e = 0.0;
+    var kxs = 0.0;
+    var kys = 0.0;
+    for (var fy = 2u * cy; fy < min(2u * cy + 2u, p.h); fy++) {
+        for (var fx = 2u * cx; fx < min(2u * cx + 2u, p.w); fx++) {
+            let fi = p.off + fy * p.w + fx;
+            let c = coef[fi];
+            if (c.unk == 0.0) { continue; }
+            u = true;
+            e += bs[fi];
+            if (fx + 1u < p.w && c.kx != 0.0 && (fx & 1u) == 1u) { kxs += c.kx; }
+            if (fy + 1u < p.h && c.ky != 0.0 && (fy & 1u) == 1u) { kys += c.ky; }
+        }
+    }
+    coef[p.coff + k] = Coef(kxs, kys, 0.0, select(0.0, 1.0, u));
+    bs[p.coff + k] = e;
+}
+
+// Pełna przekątna: d + Σ k przyległych ścianek (niewiadome), 1 poza nimi.
+@compute @workgroup_size(256)
+fn mg_diag(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.w * p.h) { return; }
+    let i = p.off + k;
+    let c = coef[i];
+    if (c.unk == 0.0) {
+        coef[i].diag = 1.0;
+        return;
+    }
+    let x = k % p.w;
+    let y = k / p.w;
+    var d = bs[i] + c.kx + c.ky;
+    if (x > 0u) { d += coef[i - 1u].kx; }
+    if (y > 0u) { d += coef[i - p.w].ky; }
+    coef[i].diag = max(d, 1e-30);
 }
 
 // b₀ = r, x₀ = 0 (wejście prekondycjonera).

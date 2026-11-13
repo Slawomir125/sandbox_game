@@ -1052,7 +1052,9 @@ impl Grid {
                     }
                 });
         }
-        {
+        // Na GPU hierarchię buduje karta z samego poziomu 0.
+        let gpu_path = nl >= GPU_MIN_CELLS && self.gpu.is_some();
+        if !gpu_path {
             let PressureScratch { mg, mg_unk, mg_extra, mg_kx, mg_ky, .. } = &mut *ps;
             mg.build(wl, hl, mg_unk, &mg_extra[..nl], &mg_kx[..nl], &mg_ky[..nl]);
         }
@@ -1088,7 +1090,7 @@ impl Grid {
                     prev = Some((max_r, inner));
                     rounds += 1;
                     if round == 0 {
-                        gpu.set_matrix(&ps.mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+                        gpu.set_matrix_fine(wl, hl, &ps.mg_unk[..nl], &ps.mg_extra[..nl], &ps.mg_kx[..nl], &ps.mg_ky[..nl], crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
                     }
                     let e = gpu.solve_rhs(&ps.mg_r[..nl], inner);
                     for i in r0..r1 {

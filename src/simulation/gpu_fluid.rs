@@ -55,3 +55,15 @@ impl GpuFluid {
         })
     }
 }
+
+#[cfg(test)]
+mod probe {
+    #[test]
+    #[ignore]
+    fn probe_adapter_features() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })).unwrap();
+        let f = adapter.features();
+        println!("{} f64={} timestamp={} inside_passes={}", adapter.get_info().name, f.contains(wgpu::Features::SHADER_F64), f.contains(wgpu::Features::TIMESTAMP_QUERY), f.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES));
+    }
+}

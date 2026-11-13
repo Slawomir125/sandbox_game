@@ -194,6 +194,7 @@ pub struct LevelView<'a> {
 }
 
 impl Multigrid {
+    #[allow(dead_code)] // przesyłanie hierarchii z CPU (testy GPU)
     pub fn levels(&self) -> Vec<LevelView<'_>> {
         self.levels
             .iter()

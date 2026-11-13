@@ -62,6 +62,8 @@ struct Pipes {
     prolong: wgpu::ComputePipeline,
     coarse: wgpu::ComputePipeline,
     tail: wgpu::ComputePipeline,
+    coarsen: wgpu::ComputePipeline,
+    diag: wgpu::ComputePipeline,
     pre: wgpu::ComputePipeline,
     post: wgpu::ComputePipeline,
     post_first: wgpu::ComputePipeline,
@@ -154,7 +156,7 @@ impl GpuPcg {
                     },
                     count: None,
                 },
-                storage(1, true),
+                storage(1, false),
                 storage(2, false),
                 storage(3, false),
                 storage(4, false),
@@ -177,6 +179,8 @@ impl GpuPcg {
             prolong: mk("mg_prolong"),
             coarse: mk("mg_coarse"),
             tail: mk("mg_tail"),
+            coarsen: mk("mg_coarsen"),
+            diag: mk("mg_diag"),
             pre: mk("pre_precond"),
             post: mk("post_precond"),
             post_first: mk("post_precond_first"),
@@ -274,6 +278,7 @@ impl GpuPcg {
 
     /// Przesyła hierarchię (macierz i prekondycjoner) — raz na rozwiązanie;
     /// kolejne rundy poprawiania wołają tylko `solve_rhs`.
+    #[allow(dead_code)] // hierarchia z CPU (testy, porównania)
     pub fn set_matrix(&mut self, levels: &[LevelView], coarse_scale: f32) {
         let mut nl = levels.len();
         for (k, l) in levels.iter().enumerate() {
@@ -283,17 +288,70 @@ impl GpuPcg {
             }
         }
         let levels = &levels[..nl];
-        let n = levels[0].w * levels[0].h;
+        let dims: Vec<(usize, usize)> = levels.iter().map(|l| (l.w, l.h)).collect();
+        let total = self.layout(&dims, coarse_scale);
+        let b = self.bufs.as_ref().unwrap();
+        let mut coef: Vec<Coef> = Vec::with_capacity(total);
+        for l in levels {
+            for i in 0..l.w * l.h {
+                coef.push(Coef { kx: l.kx[i], ky: l.ky[i], diag: l.diag[i], unk: if l.unk[i] { 1.0 } else { 0.0 } });
+            }
+        }
+        self.queue.write_buffer(&b.coef, 0, bytemuck::cast_slice(&coef));
+    }
+
+    /// Jak `set_matrix`, ale z samego poziomu 0 (agregacja Galerkina 2×2
+    /// i przekątne liczone na GPU — ta sama kolejność sumowania co
+    /// `Multigrid::build`). `extra` — człon własny, `kx`/`ky` — ścianki
+    /// do sąsiada +x/+y (0, gdy któraś strona nie jest niewiadomą).
+    pub fn set_matrix_fine(&mut self, w: usize, h: usize, unk: &[bool], extra: &[f64], kx: &[f64], ky: &[f64], coarse_scale: f32) {
+        let mut dims = vec![(w, h)];
+        while dims.last().is_some_and(|&(lw, lh)| lw * lh > COARSEST_CELLS && (lw > 2 || lh > 2)) {
+            let &(lw, lh) = dims.last().unwrap();
+            dims.push((lw.div_ceil(2), lh.div_ceil(2)));
+        }
+        self.layout(&dims, coarse_scale);
+        let n = w * h;
+        let b = self.bufs.as_ref().unwrap();
+        let coef: Vec<Coef> = (0..n).map(|i| Coef { kx: kx[i] as f32, ky: ky[i] as f32, diag: 0.0, unk: if unk[i] { 1.0 } else { 0.0 } }).collect();
+        let ex: Vec<f32> = extra[..n].iter().map(|&v| v as f32).collect();
+        self.queue.write_buffer(&b.coef, 0, bytemuck::cast_slice(&coef));
+        // Człon własny w buforze b (wolny do pierwszego rozwiązania).
+        self.queue.write_buffer(&b.bs, 0, bytemuck::cast_slice(&ex));
+        let m = self.matrix.as_ref().unwrap();
+        let groups = |cells: usize| (cells as u32).div_ceil(WG);
+        let stride = self.param_stride as u32;
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mg build") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mg build"), timestamp_writes: None });
+            let nl = m.sizes.len();
+            pass.set_pipeline(&self.pipes.coarsen);
+            for l in 0..nl - 1 {
+                pass.set_bind_group(0, &b.bind, &[(m.restrict_base + l) as u32 * stride]);
+                pass.dispatch_workgroups(groups(m.sizes[l + 1]).max(1), 1, 1);
+            }
+            pass.set_pipeline(&self.pipes.diag);
+            for l in 0..nl {
+                pass.set_bind_group(0, &b.bind, &[(4 * l) as u32 * stride]);
+                pass.dispatch_workgroups(groups(m.sizes[l]).max(1), 1, 1);
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Bloki parametrów i opis hierarchii dla poziomów o wymiarach `dims`;
+    /// zwraca łączną liczbę komórek wszystkich poziomów.
+    fn layout(&mut self, dims: &[(usize, usize)], coarse_scale: f32) -> usize {
+        let nl = dims.len();
+        let n = dims[0].0 * dims[0].1;
         let mut offs = Vec::with_capacity(nl);
         let mut total = 0usize;
-        for l in levels {
+        for &(w, h) in dims {
             offs.push(total);
-            total += l.w * l.h;
+            total += w * h;
         }
-        let lv = |k: usize| (offs[k] as u32, levels[k].w as u32, levels[k].h as u32);
+        let lv = |k: usize| (offs[k] as u32, dims[k].0 as u32, dims[k].1 as u32);
         let mut params: Vec<Params> = Vec::new();
-        // Na poziom 4 bloki wygładzania: (kolejność, kolor kafelków) =
-        // przed korektą (0,0),(0,1); po korekcie (1,1),(1,0).
         // Na poziom 4 bloki wygładzania: (kolejność, kolor kafelków) =
         // przed korektą (0,0),(0,1); po korekcie (1,1),(1,0).
         for l in 0..nl {
@@ -313,7 +371,7 @@ impl GpuPcg {
             let (off, w, h) = lv(nl - 1);
             params.push(Params { off, w, h, sweeps: COARSE_SWEEPS, ..Default::default() });
         }
-        let tail_start = (0..nl).find(|&k| levels[k].w * levels[k].h <= TAIL_CELLS).unwrap_or(nl - 1);
+        let tail_start = (0..nl).find(|&k| dims[k].0 * dims[k].1 <= TAIL_CELLS).unwrap_or(nl - 1);
         let tail_idx = params.len();
         {
             let (off, w, h) = lv(tail_start);
@@ -335,16 +393,9 @@ impl GpuPcg {
             pbytes[o..o + std::mem::size_of::<Params>()].copy_from_slice(bytemuck::bytes_of(p));
         }
         self.queue.write_buffer(&b.params, 0, &pbytes);
-        let mut coef: Vec<Coef> = Vec::with_capacity(total);
-        for l in levels {
-            for i in 0..l.w * l.h {
-                coef.push(Coef { kx: l.kx[i], ky: l.ky[i], diag: l.diag[i], unk: if l.unk[i] { 1.0 } else { 0.0 } });
-            }
-        }
-        self.queue.write_buffer(&b.coef, 0, bytemuck::cast_slice(&coef));
         self.matrix = Some(Matrix {
-            sizes: levels.iter().map(|l| l.w * l.h).collect(),
-            dims: levels.iter().map(|l| (l.w, l.h)).collect(),
+            sizes: dims.iter().map(|&(w, h)| w * h).collect(),
+            dims: dims.to_vec(),
             restrict_base,
             coarse_idx,
             tail_start,
@@ -352,6 +403,7 @@ impl GpuPcg {
             pcg_base,
             n,
         });
+        total
     }
 
     /// `iterations` iteracji MG-PCG dla prawej strony r (macierz z
@@ -490,7 +542,7 @@ mod tests {
 
     /// Problem jak w ciśnieniu gazu: Laplasjan + mały człon ściśliwości,
     /// ściany wewnątrz, brzeg Dirichleta u góry.
-    fn problem(w: usize, h: usize) -> (Vec<bool>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    pub(super) fn problem(w: usize, h: usize) -> (Vec<bool>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         let n = w * h;
         let unk: Vec<bool> = (0..n)
             .map(|i| {
@@ -587,6 +639,23 @@ mod tests {
 mod bench {
     use super::*;
     use crate::simulation::multigrid::Multigrid;
+
+    #[test]
+    fn gpu_built_hierarchy_matches_cpu_built() {
+        let Some(mut gpu) = GpuPcg::new() else { return };
+        let (w, h) = (37usize, 29usize);
+        let (unk, extra, kx, ky, b) = super::tests::problem(w, h);
+        let mut mg = Multigrid::default();
+        mg.build(w, h, &unk, &extra, &kx, &ky);
+        gpu.set_matrix(&mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+        let a = gpu.solve_rhs(&b, 12);
+        gpu.set_matrix_fine(w, h, &unk, &extra, &kx, &ky, crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+        let c = gpu.solve_rhs(&b, 12);
+        let scale = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let diff = a.iter().zip(&c).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        println!("max |cpu-built - gpu-built| = {diff:e} (scale {scale:e})");
+        assert!(diff <= 1e-4 * scale, "GPU-built hierarchy differs: {diff} vs scale {scale}");
+    }
 
     #[test]
     #[ignore]
