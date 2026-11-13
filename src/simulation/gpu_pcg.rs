@@ -428,20 +428,42 @@ impl GpuPcg {
     /// strony leżącej w buforze `rhs_buffer()` (f32, n komórek); wynik q
     /// trafia z powrotem do tego bufora.
     pub(crate) fn encode_iterations<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>, iterations: usize) {
-        let m = self.matrix.as_ref().expect("set_matrix first");
+        self.encode_start(pass);
+        self.encode_iters(pass, 0, iterations);
+        self.encode_finish(pass);
+    }
+
+    fn run_cmds<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>, cmds: &[Cmd<'a>]) {
         let b = self.bufs.as_ref().unwrap();
-        let groups = |cells: usize| (cells as u32).div_ceil(WG);
         let stride = self.param_stride as u32;
+        for &(pipe, pidx, (gx, gy)) in cmds {
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &b.bind, &[pidx as u32 * stride]);
+            pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
+        }
+    }
+
+    /// Początek PCG od q = 0 (prawa strona w `rhs_buffer`): z = M r, s = z.
+    pub(crate) fn encode_start<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        let m = self.matrix.as_ref().expect("set_matrix first");
         let pipes = &self.pipes;
-        let mut cmds: Vec<Cmd> = Vec::new();
-        let g = (groups(m.n), 1);
+        let g = ((m.n as u32).div_ceil(WG), 1);
         let p_sigma = m.pcg_base;
-        cmds.push((&pipes.load_r, p_sigma, g));
-        cmds.push((&pipes.pre, p_sigma, g));
+        let mut cmds: Vec<Cmd> = vec![(&pipes.load_r, p_sigma, g), (&pipes.pre, p_sigma, g)];
         Self::push_vcycle(&mut cmds, pipes, m);
         cmds.push((&pipes.post_first_dot, p_sigma, g));
         cmds.push((&pipes.dot_final, p_sigma, (1, 1)));
-        for it in 0..iterations {
+        self.run_cmds(pass, &cmds);
+    }
+
+    /// Iteracje PCG o numerach [first, first + count) (numer wybiera sloty
+    /// skalarów, więc partie można nagrywać w osobnych zgłoszeniach).
+    pub(crate) fn encode_iters<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>, first: usize, count: usize) {
+        let m = self.matrix.as_ref().expect("set_matrix first");
+        let pipes = &self.pipes;
+        let g = ((m.n as u32).div_ceil(WG), 1);
+        let mut cmds: Vec<Cmd> = Vec::new();
+        for it in first..first + count {
             let (p_denom, p_snew) = if it % 2 == 0 { (m.pcg_base + 1, m.pcg_base + 2) } else { (m.pcg_base + 3, m.pcg_base + 4) };
             cmds.push((&pipes.matvec_dot, p_denom, g));
             cmds.push((&pipes.dot_final, p_denom, (1, 1)));
@@ -451,12 +473,14 @@ impl GpuPcg {
             cmds.push((&pipes.dot_final, p_snew, (1, 1)));
             cmds.push((&pipes.update_s2, p_snew, g));
         }
-        cmds.push((&pipes.extract_q, p_sigma, g));
-        for &(pipe, pidx, (gx, gy)) in &cmds {
-            pass.set_pipeline(pipe);
-            pass.set_bind_group(0, &b.bind, &[pidx as u32 * stride]);
-            pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
-        }
+        self.run_cmds(pass, &cmds);
+    }
+
+    /// Wynik q do `rhs_buffer`.
+    pub(crate) fn encode_finish<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        let m = self.matrix.as_ref().expect("set_matrix first");
+        let g = ((m.n as u32).div_ceil(WG), 1);
+        self.run_cmds(pass, &[(&self.pipes.extract_q, m.pcg_base, g)]);
     }
 
     /// Bufor prawej strony / wyniku (f32) — wspólny z `GpuRefine`.

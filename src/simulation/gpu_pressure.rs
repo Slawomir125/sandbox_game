@@ -340,13 +340,35 @@ impl GpuPressure {
                 break;
             }
             let Some(inner) = inner_for(round, wmax) else { break };
-            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p round") });
+            // Partie iteracji wysyłane od razu: karta liczy partię, a CPU
+            // w tym czasie nagrywa następną (nagrywanie ~2 µs/dyspozycję).
+            const BATCH: usize = 4;
+            let first = inner.min(BATCH);
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p round start") });
             {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("p round"), timestamp_writes: None });
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("p round start"), timestamp_writes: None });
                 pass.set_bind_group(0, &bind, &[]);
                 pass.set_pipeline(&k.r_to_e);
                 pass.dispatch_workgroups(gl, 1, 1);
-                pcg.encode_iterations(&mut pass, inner);
+                pcg.encode_start(&mut pass);
+                pcg.encode_iters(&mut pass, 0, first);
+            }
+            queue.submit(Some(enc.finish()));
+            let mut done = first;
+            while inner - done > BATCH {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p round batch") });
+                {
+                    let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("p round batch"), timestamp_writes: None });
+                    pcg.encode_iters(&mut pass, done, BATCH);
+                }
+                queue.submit(Some(enc.finish()));
+                done += BATCH;
+            }
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p round end") });
+            {
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("p round end"), timestamp_writes: None });
+                pcg.encode_iters(&mut pass, done, inner - done);
+                pcg.encode_finish(&mut pass);
                 pass.set_bind_group(0, &bind, &[]);
                 pass.set_pipeline(&k.update_rq);
                 pass.dispatch_workgroups(gl, 1, 1);
