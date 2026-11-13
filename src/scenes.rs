@@ -736,6 +736,70 @@ pub fn windmill_demo() -> (Grid, (isize, isize)) {
     (g, (0, 0))
 }
 
+/// Koło wodne nasiębierne: woda z górnego zbiornika spływa rynną na
+/// czerpaki po prawej stronie koła; ciężar wody w czerpakach kręci koło,
+/// woda wylewa się u dołu do basenu. Bez reguł — tylko ciecz i bryła.
+pub fn water_wheel_demo() -> (Grid, (isize, isize)) {
+    let (w, h) = (200usize, 150usize);
+    let mut g = empty_world(w, h);
+    let steel = Material::SteelPipe;
+    let water = Material::Water;
+    let (cx, cy) = (120.0f32, 86.0f32);
+    // Koło: pełny bęben R=12, 8 łopatek do R=20, na końcu każdej krawędź od
+    // strony spływu wody — płytkie czerpaki przy obwodzie.
+    let mut cells: Vec<RotatingBodyCellSpec> = Vec::new();
+    let mut add = |x: i32, y: i32| {
+        if !cells.iter().any(|c| c.dx == x && c.dy == y) {
+            cells.push(RotatingBodyCellSpec { dx: x, dy: y, material: Material::Wood, temperature: 293.15, fuel_fraction: 0.0 });
+        }
+    };
+    for dy in -12..=12 {
+        for dx in -12..=12 {
+            if dx * dx + dy * dy <= 144 {
+                add(cx as i32 + dx, cy as i32 + dy);
+            }
+        }
+    }
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::FRAC_PI_4;
+        let (ux, uy) = (a.cos(), a.sin());
+        // Kierunek "za łopatką" przy obrocie zgodnym z ruchem wskazówek
+        // (y w dół): tam leży woda.
+        let (tx, ty) = (uy, -ux);
+        let mut r = 11.0;
+        while r <= 20.0 {
+            for t in [-0.5f32, 0.5] {
+                add((cx + ux * r + tx * t).round() as i32, (cy + uy * r + ty * t).round() as i32);
+            }
+            r += 0.5;
+        }
+        let mut t = 0.0;
+        while t <= 5.0 {
+            for rr in [19.5f32, 20.5] {
+                add((cx + ux * rr + tx * t).round() as i32, (cy + uy * rr + ty * t).round() as i32);
+            }
+            t += 0.5;
+        }
+    }
+    let wheel = g.spawn_rotating_body(0.0, 0.0, cells).expect("koło");
+    let (ox, oy, _, _) = g.body_kinematics(wheel).unwrap();
+    g.add_revolute_joint(None, wheel, (ox, oy), None, 0.3).expect("oś koła");
+    // Górny zbiornik x 10..90, y 10..50, wylot przy dnie w prawej ścianie.
+    rect(&mut g, 10, 50, 90, 50, steel);
+    rect(&mut g, 10, 10, 10, 50, steel);
+    rect(&mut g, 90, 10, 90, 45, steel);
+    rect(&mut g, 11, 14, 89, 49, water);
+    // Rynna: dno y = 50 do x = 134, otwór w dnie x 135..138 (nad czerpakami
+    // po prawej stronie koła), ścianka na końcu.
+    rect(&mut g, 90, 50, 134, 50, steel);
+    rect(&mut g, 139, 40, 139, 50, steel);
+    // Basen pod kołem.
+    rect(&mut g, 60, 140, 190, 140, steel);
+    rect(&mut g, 60, 115, 60, 140, steel);
+    rect(&mut g, 190, 115, 190, 140, steel);
+    (g, (0, 0))
+}
+
 /// Maszyna parowa: kocioł (woda + para 3 bar) z grzałką sterowaną
 /// presostatem, rura parowa do kanału dolotowego, cylinder jednostronnego
 /// działania z odcięciem dolotu, wylot do atmosfery.
@@ -823,8 +887,8 @@ pub fn steam_engine() -> EngineScene {
     EngineScene { grid: g, flywheel: cyl.flywheel, piston: cyl.piston, crank_joint: cyl.crank_joint, starter_rule: 0, camera: (0, 30) }
 }
 
-/// Pompa wody (tłokowa z poduszką powietrzną): silnik kręci korbą, tłok
-/// spręża i rozpręża powietrze nad wodą w komorze. W dnie komory dwa zawory
+/// Pompa wody (tłokowa): silnik kręci korbą, tłok wypiera wodę z komory
+/// wypełnionej aż do niego i zasysa ją z powrotem. W dnie komory dwa zawory
 /// zwrotne: ssący (w górę) z rury zanurzonej w dolnym zbiorniku i tłoczny
 /// (w dół) do kanału z pionem do górnego zbiornika. Bez reguł rozrządu.
 pub fn water_pump_demo() -> (Grid, (isize, isize)) {
@@ -855,7 +919,7 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
     rect(&mut g, 87, 60, 89, 150, steel);
     rect(&mut g, 110, 60, 112, 150, steel);
     rect(&mut g, 87, 150, 159, 150, steel);
-    rect(&mut g, 90, 115, 109, 149, water);
+    rect(&mut g, 90, piston_y as usize + 2, 109, 149, water);
     // Zawór ssący (w górę) i rura ssąca do dolnego zbiornika.
     for x in 92..=95 {
         g.set_material(x, 150, Material::CheckValve);

@@ -410,7 +410,7 @@ impl App {
     pub(crate) fn load_arg(&mut self, arg: &str) {
         match arg {
             "otto" => self.load_engine(false),
-            "inline4" | "clutch" | "v2" | "compressor" | "steam" | "windmill" | "pump" => self.load_demo(arg),
+            "inline4" | "clutch" | "v2" | "compressor" | "steam" | "windmill" | "pump" | "wheel" => self.load_demo(arg),
             "gears" => {
                 let (g, cam) = scenes::mechanisms_demo();
                 self.set_world(g, cam);
@@ -439,11 +439,18 @@ impl App {
             self.say("WINDMILL: FANS BLOW ON THE LOWER BLADES, BELT X4 TO THE WORK WHEEL");
             return;
         }
+        if which == "wheel" {
+            let (g, cam) = scenes::water_wheel_demo();
+            self.set_world(g, cam);
+            self.show_joints = true;
+            self.say("WATER WHEEL: WATER FROM THE TOP TANK FILLS THE BUCKETS, ITS WEIGHT TURNS THE WHEEL");
+            return;
+        }
         if which == "pump" {
             let (g, cam) = scenes::water_pump_demo();
             self.set_world(g, cam);
             self.show_joints = true;
-            self.say("WATER PUMP: PISTON PUMPS AIR OVER THE WATER, TWO CHECK VALVES LIFT WATER TO THE TOP TANK");
+            self.say("WATER PUMP: PISTON PUSHES AND SUCKS WATER, TWO CHECK VALVES LIFT IT TO THE TOP TANK");
             return;
         }
         let (sc, msg) = match which {
@@ -1204,6 +1211,7 @@ impl App {
                     ("compressor", "DEMO: ENGINE + AIR COMPRESSOR"),
                     ("windmill", "DEMO: WINDMILL"),
                     ("pump", "DEMO: WATER PUMP"),
+                    ("wheel", "DEMO: WATER WHEEL"),
                 ] {
                     if ui.button(label, false) {
                         self.load_demo(key);
@@ -1896,7 +1904,7 @@ impl App {
         if ui.button("ENGINE DRIVING A MACHINE", false) {
             self.load_demo("clutch");
         }
-        for (key, label) in [("v2", "V2 ENGINE"), ("steam", "STEAM ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL"), ("pump", "WATER PUMP")] {
+        for (key, label) in [("v2", "V2 ENGINE"), ("steam", "STEAM ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL"), ("pump", "WATER PUMP"), ("wheel", "WATER WHEEL")] {
             if ui.button(label, false) {
                 self.load_demo(key);
             }
@@ -2730,15 +2738,16 @@ const GUIDE: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "MORE DEMOS: V2, STEAM, COMPRESSOR, WINDMILL, PUMP",
+        "MORE DEMOS: V2, STEAM, COMPRESSOR, WINDMILL, PUMP, WATER WHEEL",
         &[
             "V2: TWO CYLINDERS AT 90 DEG ON ONE CRANK PIN (VERTICAL + HORIZONTAL). THE SECOND CYLINDER'S TIMING WINDOWS ARE SHIFTED BY 270 DEG.",
             "STEAM ENGINE: NO FUEL - A WATER BOILER, HEATERS AT THE WATER SURFACE SWITCHED BY A PRESSURE RULE, A STEAM PIPE TO THE INTAKE. INTAKE OPEN 0-70 DEG (CUT-OFF), EXHAUST 180-350 DEG, EVERY REVOLUTION.",
             "AIR COMPRESSOR: A SECOND CYLINDER WITHOUT FUEL, DRIVEN BY THE ENGINE THROUGH A 2:1 BELT AND A CLUTCH RULE. NO TIMING RULES: TWO CHECK VALVES (INTAKE LETS AIR DOWN INTO THE CYLINDER, OUTLET LETS IT UP INTO THE TANK) OPEN BY THEMSELVES.",
             "CHECK VALVE (MAT TAB, CHECK): GAS FLOWS ONE WAY ONLY. R ROTATES THE DIRECTION BEFORE PAINTING; THE LIGHT EDGE IS THE OUTLET. OPENS AT +0.01 BAR, CLOSES ON BACKFLOW.",
             "WINDMILL: A FAN ACTUATOR BLOWS THROUGH A DUCT ONTO A BLADED ROTOR; A 1:4 BELT SPEEDS UP THE WORK PULLEY.",
-            "WATER PUMP: A MOTOR-DRIVEN PISTON SQUEEZES AND STRETCHES AN AIR CUSHION ABOVE WATER. SUCTION PULLS WATER UP THROUGH THE INLET CHECK VALVE, PRESSURE PUSHES IT OUT THROUGH THE OUTLET CHECK VALVE UP TO THE TOP TANK.",
-            "LIQUIDS FOLLOW PRESSURE: AIR PRESSURE PUSHES WATER, SUCTION LIFTS IT, CONNECTED TANKS LEVEL OUT. CHECK VALVES WORK FOR WATER TOO. A PISTON DOES NOT PUSH WATER DIRECTLY - KEEP AN AIR GAP UNDER IT.",
+            "WATER PUMP: A MOTOR-DRIVEN PISTON SITS DIRECTLY ON THE WATER. GOING UP IT SUCKS WATER THROUGH THE INLET CHECK VALVE, GOING DOWN IT PUSHES WATER OUT THROUGH THE OUTLET CHECK VALVE UP TO THE TOP TANK.",
+            "WATER WHEEL: A FLUME POURS WATER FROM THE TOP TANK INTO THE BUCKETS ON THE RIGHT SIDE OF A WOODEN WHEEL. THE WEIGHT OF THE WATER TURNS IT; THE BUCKETS EMPTY AT THE BOTTOM INTO THE BASIN.",
+            "LIQUIDS FOLLOW PRESSURE: AIR PRESSURE PUSHES WATER, SUCTION LIFTS IT, CONNECTED TANKS LEVEL OUT. CHECK VALVES WORK FOR WATER TOO. BODIES DISPLACE WATER: A PISTON PUSHES IT, WOOD FLOATS, WATER FLOWS IN BEHIND A BODY THAT MOVES OUT.",
         ],
     ),
     (

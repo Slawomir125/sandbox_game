@@ -1120,12 +1120,18 @@ impl Grid {
             }
             forces[bi] = ((fx, fy), tq);
         }
-        // Opór: punkty powierzchni w płynie (½·ρ·C_d·A każdy, A = ścianka/3).
+        // Opór ciśnieniowy: punkty powierzchni w płynie (½·ρ·C_d·A każdy,
+        // A = ścianka/3), tylko ścianki natarcia (waga cos kąta między
+        // normalną a prędkością punktu). Za ścianką płyn nie hamuje — woda
+        // niesiona w czerpaku koła leży na tylnych ściankach łopatek.
         let mut drags = vec![(0.0f32, 0.0f32); self.rotating_bodies.len()];
         let area = (cs * cs) as f32 / 3.0;
         for (bi, body) in self.rotating_bodies.iter().enumerate() {
             let (mut k, mut ka) = (0.0f32, 0.0f32);
-            for &(lx, ly, _, _) in &body.surface_points {
+            let speed = (body.vel_x * body.vel_x + body.vel_y * body.vel_y).sqrt();
+            let lin_dir = (speed > 1e-3).then(|| (body.vel_x / speed, body.vel_y / speed));
+            let spin = (body.angular_vel.abs() > 1e-3).then(|| body.angular_vel.signum());
+            for &(lx, ly, nx, ny) in &body.surface_points {
                 let (px, py) = body.local_to_world_cells(lx, ly, cs as f32);
                 let (x, y) = (px.round() as isize, py.round() as isize);
                 if x < 0 || y < 0 || x >= w || y >= h {
@@ -1143,8 +1149,17 @@ impl Grid {
                 };
                 let c = 0.5 * rho * crate::simulation::rotating_body::DRAG_COEFFICIENT * area;
                 let r = (lx * lx + ly * ly).sqrt();
-                k += c;
-                ka += c * r * r * r;
+                // Normalna i promień w układzie świata; prędkość punktu od
+                // obrotu ma kierunek ω×r = sign(ω)·(−r_y, r_x).
+                let (wnx, wny) = body.rotate(nx, ny);
+                let (rx, ry) = body.rotate(lx, ly);
+                let w_lin = lin_dir.map_or(0.5, |(dx, dy)| (wnx * dx + wny * dy).max(0.0));
+                let w_ang = match spin {
+                    Some(sg) if r > 1e-6 => (sg * (-ry * wnx + rx * wny) / r).max(0.0),
+                    _ => 0.5,
+                };
+                k += c * w_lin;
+                ka += c * w_ang * r * r * r;
             }
             drags[bi] = (k, ka);
         }
@@ -1163,15 +1178,15 @@ impl Grid {
         let w = self.width as isize;
         let i = (y * w + x) as usize;
         if self.rotating_body_mask[i] {
-            // Komórka pod bryłą zanurzoną (choćby częściowo) w cieczy:
-            // hydrostatyka tej cieczy, nad lustrem — gaz nad cieczą. Bez
+            // Komórka pod bryłą: ciśnienie najbliższego czystego płynu. Bez
             // względu na to, czy pod bryłą jest pustka, czy resztka gazu —
             // inaczej przy każdym przejściu komórki siła skacze.
+            // Tylko bryły dotykające cieczy — w samym gazie (tłoki silników)
+            // zostaje ciśnienie komórek przeciętych.
             let b = self.body_owner[i];
-            if let Some(&(r, rho, pg)) = (b >= 0).then(|| self.body_liquid.get(b as usize)).flatten() {
-                if r.is_finite() && rho > 0.0 {
-                    return (r as f64 + rho as f64 * g * y as f64 * heat::CELL_SIZE_M as f64).max(pg as f64);
-                }
+            let wet = b >= 0 && self.body_liquid.get(b as usize).is_some_and(|l| l.0.is_finite());
+            if let Some(p) = wet.then(|| self.masked_fluid_pressure(x, y, g)).flatten() {
+                return p;
             }
         }
         if self.gas_open(i) {
@@ -1226,6 +1241,49 @@ impl Grid {
             }
         }
         if n > 0 { sum / n as f64 } else { self.ambient_pressure_row(y) }
+    }
+
+    /// Ciśnienie płynu dla komórki pod bryłą: średnia z najbliższego
+    /// pierścienia (do 3 komórek) czystych komórek płynu — spoza brył i nie
+    /// przeciętych przez bryłę (tam gaz ma chwilowe skoki). Ciecz:
+    /// hydrostatyka jej zbiornika na wysokości tej komórki (koło wodne dotyka
+    /// naraz wielu czerpaków o różnych poziomach), nie mniej niż gaz nad nią;
+    /// gaz: ciśnienie z solvera. None — wokół tylko ściany i bryły.
+    fn masked_fluid_pressure(&self, x: isize, y: isize, g: f64) -> Option<f64> {
+        let (w, h) = (self.width as isize, self.height as isize);
+        let cs = heat::CELL_SIZE_M as f64;
+        for r in 1..=3isize {
+            let (mut sum, mut n) = (0.0f64, 0usize);
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                        continue;
+                    }
+                    let j = (ny * w + nx) as usize;
+                    if self.cell_body_masked(j) || self.body_fraction[j] > 0.0 {
+                        continue;
+                    }
+                    let m = self.material[j];
+                    if is_liquid(m) && self.liquid_ref[j].is_finite() {
+                        let p = self.liquid_ref[j] as f64 + properties(m).density as f64 * g * y as f64 * cs;
+                        let pg = self.liquid_gas_p[j];
+                        sum += if pg.is_finite() { p.max(pg as f64) } else { p };
+                        n += 1;
+                    } else if self.gas_open(j) {
+                        sum += self.pressure_solved[j] as f64;
+                        n += 1;
+                    }
+                }
+            }
+            if n > 0 {
+                return Some(sum / n as f64);
+            }
+        }
+        None
     }
 
     /// Pustka (pod bryłą albo dziura) przy cieczy: rodzaj tej cieczy.

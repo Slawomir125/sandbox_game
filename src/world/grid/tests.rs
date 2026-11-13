@@ -3255,6 +3255,36 @@ fn accept_windmill_spins() {
 
 
 
+/// Koło wodne: woda spływająca na czerpaki kręci koło w jedną stronę;
+/// woda zachowana.
+#[test]
+#[ignore]
+fn accept_water_wheel_turns() {
+    let (mut g, _) = crate::scenes::water_wheel_demo();
+    let water = |g: &Grid| (0..g.width * g.height).filter(|&i| g.material[i] == Material::Water).count();
+    let w0 = water(&g);
+    let (mut angle, mut reversals, mut last_sign) = (0.0f32, 0, 0.0f32);
+    for t in 0..900 {
+        g.step(1.0 / 60.0);
+        let om = omega(&g, 0);
+        angle += om / 60.0;
+        if t > 120 && om.abs() > 0.2 {
+            if last_sign != 0.0 && om.signum() != last_sign {
+                reversals += 1;
+            }
+            last_sign = om.signum();
+        }
+        if t % 60 == 0 {
+            println!("t={:.0}s omega {om:.2} rad/s angle {angle:.1} rad", t as f32 / 60.0);
+        }
+    }
+    let w1 = water(&g);
+    println!("turned {angle:.1} rad, reversals {reversals}, water {w0} -> {w1}");
+    assert!(angle > 6.0, "water turns the wheel clockwise (y down): {angle} rad");
+    assert!(w1.abs_diff(w0) <= 5, "water conserved: {w0} -> {w1}");
+}
+
+
 /// Zawór zwrotny: zbiornik 3 bar z zaworem w prawej ścianie. Zawór skierowany
 /// na zewnątrz wypuszcza gaz (otwiera się sam), skierowany do środka trzyma.
 #[test]
@@ -3350,7 +3380,7 @@ fn pressurized_air_pushes_water_up_a_pipe() {
 }
 
 
-/// Pompa wody: tłok z poduszką powietrzną i dwa zawory zwrotne przenoszą
+/// Pompa wody: tłok bezpośrednio na wodzie i dwa zawory zwrotne przenoszą
 /// wodę z dolnego zbiornika do górnego; woda zachowana.
 #[test]
 #[ignore]
@@ -3407,4 +3437,41 @@ fn gpu_solver_survives_world_switch() {
     let rel = (dp2 / p2.max(1e-12)).sqrt();
     println!("after world switch: overpressure rel rms diff {rel:.2e}, sandbox p max {p_max:.0}");
     assert!(rel < 0.05, "engine after world switch differs from CPU: {rel}");
+}
+
+/// Woda w jednym czerpaku unieruchomionego koła wodnego: moment od płynu =
+/// ciężar wody × ramię (hydrostatyka w czerpaku, ciśnienie pod bryłą).
+#[test]
+fn water_in_a_wheel_bucket_gives_weight_torque() {
+    let (mut g, _) = crate::scenes::water_wheel_demo();
+    // Bez zbiornika i rynny.
+    for y in 10..=50 {
+        for x in 10..=139 {
+            if g.material_at(x, y) != Material::Empty {
+                g.set_material(x, y, Material::Empty);
+            }
+        }
+    }
+    g.rotating_bodies[0].fixed = true;
+    let (cx, cy) = (120.0f32, 86.0f32);
+    for y in 60..90 {
+        for x in 120..145 {
+            let (dx, dy) = (x as f32 - cx, y as f32 - cy);
+            let (r, a) = ((dx * dx + dy * dy).sqrt(), dy.atan2(dx).to_degrees());
+            let i = g.idx(x, y);
+            if r > 13.5 && r < 19.0 && a > -40.0 && a < -5.0 && !g.rotating_body_mask[i] && g.material[i] == Material::Empty {
+                g.set_material(x, y, Material::Water);
+            }
+        }
+    }
+    for _ in 0..60 {
+        g.step(1.0 / 60.0);
+    }
+    let mass = 1000.0 * 0.05f64.powi(3);
+    let lever: f64 = (95..146).flat_map(|x| (60..112).map(move |y| (x, y))).filter(|&(x, y)| g.material_at(x, y) == Material::Water).map(|(x, _)| (x as f64 - cx as f64) * 0.05).sum();
+    let expected = mass * 9.81 * lever;
+    let torque = g.rotating_bodies[0].torque as f64;
+    println!("torque {torque:.1} N·m, weight × lever {expected:.1} N·m");
+    assert!(expected > 20.0, "water stays in the bucket: {expected}");
+    assert!((torque - expected).abs() < 0.15 * expected, "fluid torque = weight × lever: {torque} vs {expected}");
 }

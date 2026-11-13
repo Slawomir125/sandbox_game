@@ -34,7 +34,7 @@ fn is_valve_cell(m: Material) -> bool {
 }
 
 impl Grid {
-    fn cell_body_masked(&self, i: usize) -> bool {
+    pub(super) fn cell_body_masked(&self, i: usize) -> bool {
         self.rotating_body_mask[i] || self.falling_body_mask[i]
     }
 
@@ -62,7 +62,7 @@ impl Grid {
         m == liquid || is_valve_cell(m)
     }
 
-    fn neighbors4(&self, i: usize) -> impl Iterator<Item = (usize, isize, isize)> + '_ {
+    pub(super) fn neighbors4(&self, i: usize) -> impl Iterator<Item = (usize, isize, isize)> + '_ {
         let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
         let (w, h) = (self.width as isize, self.height as isize);
         [(1isize, 0isize), (-1, 0), (0, 1), (0, -1)].into_iter().filter_map(move |(dx, dy)| {
@@ -305,6 +305,7 @@ impl Grid {
                     let frac = ((rho_ref - have) / stored).min(0.5) as f32;
                     for &n in &near {
                         self.move_gas(n, liq, frac);
+                        self.pressure[n] = self.cell_gas_pressure(n) as f32;
                     }
                 }
             }
@@ -313,6 +314,59 @@ impl Grid {
         }
         self.wake_cell(lx as usize, ly as usize);
         self.wake_cell(gx as usize, gy as usize);
+    }
+
+    /// Próżnia obok gazu: komórka gazu (prawie) bez masy, której otwarci
+    /// sąsiedzi mają zwykłą gęstość — zostaje po cieczy i bryłach
+    /// (odsłonięcia, zamiany komórek). Dla solvera to skok ciśnienia do zera,
+    /// a gwałtowny napływ przestrzeliwał (pojedyncze komórki ~40 kg/m³,
+    /// dziesiątki MPa). Naprawdę gaz wypełnia ją od razu, więc dostaje gaz z
+    /// kilkunastu najbliższych komórek (gęstość otoczenia × objętość otwarta).
+    pub(super) fn fill_vacuum_cells(&mut self) {
+        let n = self.width * self.height;
+        for i in 0..n {
+            if !self.gas_open(i) || !self.process_mask[i] {
+                continue;
+            }
+            let have = species::total_density(&self.gas[i]);
+            let phi = self.cell_phi(i) as f64;
+            let (mut sum, mut cnt) = (0.0f64, 0usize);
+            for (nb, _, _) in self.neighbors4(i) {
+                if self.gas_open(nb) {
+                    sum += species::total_density(&self.gas[nb]) / self.cell_phi(nb) as f64;
+                    cnt += 1;
+                }
+            }
+            if cnt == 0 || have >= 0.05 * phi * sum / cnt as f64 {
+                continue;
+            }
+            // Przy bryle podciśnienie jest fizyczne (ssanie tłoka — solver
+            // liczy je ze zmiany objętości φ − φ_prev); napełnianie gazem
+            // przeciekającym przez komórki przecięte osłabiało pompy.
+            if self.body_fraction[i] > 0.0 || self.neighbors4(i).any(|(nb, _, _)| self.body_fraction[nb] > 0.0) {
+                continue;
+            }
+            let near = self.gas_neighbourhood(i, SPREAD_CELLS);
+            if near.is_empty() {
+                continue;
+            }
+            let rho_ref = near.iter().map(|&k| species::total_density(&self.gas[k]) / self.cell_phi(k) as f64).sum::<f64>() / near.len() as f64;
+            let stored: f64 = near.iter().map(|&k| species::total_density(&self.gas[k])).sum();
+            if stored <= 0.0 {
+                continue;
+            }
+            if have <= 0.0 {
+                self.temperature[i] = self.temperature[near[0]];
+            }
+            let frac = ((rho_ref * phi - have) / stored).clamp(0.0, 0.5) as f32;
+            for &k in &near {
+                self.move_gas(k, i, frac);
+                self.pressure[k] = self.cell_gas_pressure(k) as f32;
+            }
+            self.phi_prev[i] = self.cell_phi(i);
+            self.pressure[i] = self.cell_gas_pressure(i) as f32;
+            self.pressure_solved[i] = self.pressure[i];
+        }
     }
 
     /// Gaz z komórki zalewanej cieczą do jednego sąsiada najlepiej
@@ -331,6 +385,12 @@ impl Grid {
             self.move_gas(t, n, (1.0 / k as f32 / rem.max(1e-6)).min(1.0));
         }
         self.gas[t] = species::NO_GAS;
+        // Ciśnienie od razu (nie dopiero po kroku gazu): kolejne wypierania w
+        // tym samym podkroku widzą sprężoną kieszeń i wybierają inny cel —
+        // inaczej mała kieszeń zapadała się do jednej komórki (dziesiątki bar).
+        for &n in &near {
+            self.pressure[n] = self.cell_gas_pressure(n) as f32;
+        }
         true
     }
 
@@ -379,6 +439,7 @@ impl Grid {
     /// blokadzie hydraulicznej (ciecz zostaje pod bryłą).
     pub(super) fn displace_liquid_from(&mut self, i: usize, holes: &mut std::collections::HashSet<usize>) -> bool {
         let liquid = self.material[i];
+        let rho = properties(liquid).density as f64;
         let mut seen = std::collections::HashSet::new();
         let mut q = VecDeque::new();
         seen.insert(i);
@@ -399,8 +460,12 @@ impl Grid {
                     continue;
                 }
                 if self.liquid_target_gas(nb) {
-                    if gas_t.is_none() && self.gas_outlet(nb).is_some() {
-                        gas_t = Some(nb);
+                    // Ciecz idzie tam, gdzie najłatwiej: najniższe p_ref
+                    // (swobodne lustro), a nie do najbliższego gazu — mała
+                    // kieszeń uwięziona przy bryle byłaby sprężana bez końca.
+                    let r = self.liquid_p_ref(nb, rho);
+                    if gas_t.is_none_or(|(_, br)| r < br) && self.gas_outlet(nb).is_some() {
+                        gas_t = Some((nb, r));
                     }
                     continue;
                 }
@@ -414,7 +479,7 @@ impl Grid {
                 }
             }
         }
-        let Some(t) = target.or(hole_any).or(gas_t) else { return false };
+        let Some(t) = target.or(hole_any).or(gas_t.map(|(n, _)| n)) else { return false };
         holes.remove(&t);
         let (tx, ty) = (t % self.width, t / self.width);
         if !self.is_hole(t) && !self.push_gas_out(t) {
@@ -495,38 +560,69 @@ impl Grid {
             *v = f32::NAN;
         }
         let regions = self.liquid_regions();
+        // Hydrostatyka tylko dla cieczy podpartej: komórka cieczy z gazem
+        // pod spodem spada (strumień z rynny), więc nie należy do lustra
+        // zbiornika, a jej boki zawyżały medianę p_ref wody w czerpaku, na
+        // który spada. Zbiornik dzielony na grupy połączone bez takich komórek.
+        let mut in_region = vec![false; n];
+        let mut done = vec![false; n];
         for (liquid, region) in &regions {
             let rho = properties(*liquid).density as f64;
-            let (mut refs, mut gas_p, mut refs_near, mut gas_near) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let falling = |g: &Self, i: usize| g.material[i] == *liquid && i + g.width < n && g.liquid_target_gas(i + g.width);
             for &i in region {
-                if self.material[i] != *liquid {
+                in_region[i] = true;
+            }
+            for &start in region {
+                if done[start] || falling(self, start) {
                     continue;
                 }
-                for (nb, _, _) in self.neighbors4(i) {
-                    if self.liquid_target_gas(nb) {
-                        let near = self.body_fraction[nb] > 0.0 || self.neighbors4(nb).any(|(m, _, _)| self.body_fraction[m] > 0.0);
-                        let (r, gp) = if near { (&mut refs_near, &mut gas_near) } else { (&mut refs, &mut gas_p) };
-                        r.push(self.liquid_p_ref(nb, rho));
-                        gp.push(self.pressure[nb] as f64);
+                let mut group = vec![start];
+                done[start] = true;
+                let mut k = 0;
+                while k < group.len() {
+                    let c = group[k];
+                    k += 1;
+                    for (nb, _, _) in self.neighbors4(c) {
+                        if in_region[nb] && !done[nb] && !falling(self, nb) {
+                            done[nb] = true;
+                            group.push(nb);
+                        }
                     }
                 }
-            }
-            if refs.is_empty() {
-                refs = refs_near;
-                gas_p = gas_near;
-            }
-            let median = |v: &mut Vec<f64>| -> f32 {
-                if v.is_empty() {
-                    return f32::NAN;
+                let (mut refs, mut gas_p, mut refs_near, mut gas_near) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for &i in &group {
+                    if self.material[i] != *liquid {
+                        continue;
+                    }
+                    for (nb, _, _) in self.neighbors4(i) {
+                        if self.liquid_target_gas(nb) {
+                            let near = self.body_fraction[nb] > 0.0 || self.neighbors4(nb).any(|(m, _, _)| self.body_fraction[m] > 0.0);
+                            let (r, gp) = if near { (&mut refs_near, &mut gas_near) } else { (&mut refs, &mut gas_p) };
+                            r.push(self.liquid_p_ref(nb, rho));
+                            gp.push(self.pressure[nb] as f64);
+                        }
+                    }
                 }
-                let mid = v.len() / 2;
-                v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-                v[mid] as f32
-            };
-            let (r, pg) = (median(&mut refs), median(&mut gas_p));
+                if refs.is_empty() {
+                    refs = refs_near;
+                    gas_p = gas_near;
+                }
+                let median = |v: &mut Vec<f64>| -> f32 {
+                    if v.is_empty() {
+                        return f32::NAN;
+                    }
+                    let mid = v.len() / 2;
+                    v.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+                    v[mid] as f32
+                };
+                let (r, pg) = (median(&mut refs), median(&mut gas_p));
+                for &i in &group {
+                    self.liquid_ref[i] = r;
+                    self.liquid_gas_p[i] = pg;
+                }
+            }
             for &i in region {
-                self.liquid_ref[i] = r;
-                self.liquid_gas_p[i] = pg;
+                in_region[i] = false;
             }
         }
         let nb_bodies = self.rotating_bodies.len();

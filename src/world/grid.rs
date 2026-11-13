@@ -489,7 +489,11 @@ impl Grid {
             self.refresh_liquid_refs();
         }
         self.sim_time_s += dt as f64;
+        let wet_bodies = !self.rotating_bodies.is_empty() && self.material.iter().any(|&m| is_liquid(m));
         for _ in 0..n {
+            if wet_bodies {
+                self.fill_vacuum_cells();
+            }
             self.step_heat_and_combustion(h);
             self.step_pressure(h);
             self.step_rotating_bodies(h);
