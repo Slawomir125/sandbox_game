@@ -13,7 +13,7 @@ use crate::simulation::multigrid::LevelView;
 /// Poziom staje się najgrubszym, gdy ma tyle komórek (lub mniej) —
 /// rozwiązywany przebiegami red-black w jednej grupie roboczej.
 const COARSEST_CELLS: usize = 256;
-const COARSE_SWEEPS: u32 = 60;
+const COARSE_SWEEPS: u32 = 8;
 /// Przebiegi red-black w kafelku na jedno wygładzanie blokowe.
 const BLOCK_SWEEPS: u32 = 3;
 /// Poziomy o tylu komórkach (lub mniej) liczone razem jednym kernelem
@@ -415,6 +415,75 @@ impl GpuPcg {
 }
 
 #[cfg(test)]
+impl GpuPcg {
+    /// Profil jednej iteracji PCG: każda dyspozycja w osobnym przebiegu ze
+    /// znacznikami czasu; suma czasu GPU [µs] per kernel. Wymaga urządzenia
+    /// z `TIMESTAMP_QUERY` i wczytanej macierzy (`set_matrix` + `solve_rhs`).
+    pub fn profile_iteration(&mut self) -> Vec<(&'static str, f64, usize)> {
+        let m = self.matrix.as_ref().expect("set_matrix first");
+        let b = self.bufs.as_ref().unwrap();
+        let pipes = &self.pipes;
+        let groups = |cells: usize| (cells as u32).div_ceil(WG);
+        let g = (groups(m.n), 1);
+        let mut cmds: Vec<Cmd> = Vec::new();
+        cmds.push((&pipes.matvec_dot, m.pcg_base + 1, g));
+        cmds.push((&pipes.dot_final, m.pcg_base + 1, (1, 1)));
+        cmds.push((&pipes.update_qr_pre, m.pcg_base + 1, g));
+        Self::push_vcycle(&mut cmds, pipes, m);
+        cmds.push((&pipes.post_dot, m.pcg_base + 2, g));
+        cmds.push((&pipes.dot_final, m.pcg_base + 2, (1, 1)));
+        cmds.push((&pipes.update_s2, m.pcg_base + 2, g));
+        let names: [(&wgpu::ComputePipeline, &'static str); 10] = [
+            (&pipes.matvec_dot, "matvec_dot"),
+            (&pipes.dot_final, "dot_final"),
+            (&pipes.update_qr_pre, "update_qr_pre"),
+            (&pipes.smooth_block, "smooth_block"),
+            (&pipes.restrict, "restrict"),
+            (&pipes.prolong, "prolong"),
+            (&pipes.tail, "mg_tail"),
+            (&pipes.post_dot, "post_dot"),
+            (&pipes.update_s2, "update_s2"),
+            (&pipes.coarse, "coarse"),
+        ];
+        let n = cmds.len() as u32;
+        let qs = self.device.create_query_set(&wgpu::QuerySetDescriptor { label: None, ty: wgpu::QueryType::Timestamp, count: 2 * n });
+        let size = (2 * n as u64) * 8;
+        let resolve = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let stride = self.param_stride as u32;
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for (k, &(pipe, pidx, (gx, gy))) in cmds.iter().enumerate() {
+            let tw = wgpu::ComputePassTimestampWrites { query_set: &qs, beginning_of_pass_write_index: Some(2 * k as u32), end_of_pass_write_index: Some(2 * k as u32 + 1) };
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: None, timestamp_writes: Some(tw) });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &b.bind, &[pidx as u32 * stride]);
+            pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
+        }
+        enc.resolve_query_set(&qs, 0..2 * n, &resolve, 0);
+        enc.copy_buffer_to_buffer(&resolve, 0, &read, 0, size);
+        self.queue.submit(Some(enc.finish()));
+        let slice = read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::Maintain::Wait);
+        let ts: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
+        let period = self.queue.get_timestamp_period() as f64;
+        let mut out: Vec<(&'static str, f64, usize)> = Vec::new();
+        for (k, &(pipe, _, _)) in cmds.iter().enumerate() {
+            let name = names.iter().find(|(p, _)| std::ptr::eq(*p, pipe)).map(|(_, nm)| *nm).unwrap_or("?");
+            let us = ts[2 * k + 1].saturating_sub(ts[2 * k]) as f64 * period / 1000.0;
+            match out.iter_mut().find(|e| e.0 == name) {
+                Some(e) => {
+                    e.1 += us;
+                    e.2 += 1;
+                }
+                None => out.push((name, us, 1)),
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::simulation::multigrid::Multigrid;
@@ -518,6 +587,43 @@ mod tests {
 mod bench {
     use super::*;
     use crate::simulation::multigrid::Multigrid;
+
+    #[test]
+    #[ignore]
+    fn profile_pcg_kernels() {
+        let Some((device, queue, name)) = crate::simulation::gpu_fluid::request_device_with(wgpu::Features::TIMESTAMP_QUERY) else {
+            eprintln!("no GPU with timestamps — skipped");
+            return;
+        };
+        let mut gpu = GpuPcg::with_device(device, queue, name);
+        for (w, h) in [(120usize, 135usize), (240, 270)] {
+            let n = w * h;
+            let unk = vec![true; n];
+            let extra: Vec<f64> = (0..n).map(|i| 0.0046 + if i / w == 0 { 1.0 } else { 0.0 }).collect();
+            let kx: Vec<f64> = (0..n).map(|i| if i % w + 1 < w { 1.0 } else { 0.0 }).collect();
+            let ky: Vec<f64> = (0..n).map(|i| if i / w + 1 < h { 1.0 } else { 0.0 }).collect();
+            let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 / 1000.0 - 0.5).collect();
+            let mut mg = Multigrid::default();
+            mg.build(w, h, &unk, &extra, &kx, &ky);
+            gpu.set_matrix(&mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+            let _ = gpu.solve_rhs(&b, 4);
+            let mut acc: Vec<(&'static str, f64, usize)> = Vec::new();
+            let reps = 20;
+            for _ in 0..reps {
+                for (nm, us, c) in gpu.profile_iteration() {
+                    match acc.iter_mut().find(|e| e.0 == nm) {
+                        Some(e) => { e.1 += us; e.2 += c; }
+                        None => acc.push((nm, us, c)),
+                    }
+                }
+            }
+            let total: f64 = acc.iter().map(|e| e.1).sum::<f64>() / reps as f64;
+            println!("{w}x{h}: GPU time per iteration {total:.1} us");
+            for (nm, us, c) in &acc {
+                println!("  {nm:>14}: {:7.1} us  ({} dispatches)", us / reps as f64, c / reps);
+            }
+        }
+    }
 
     #[test]
     #[ignore]

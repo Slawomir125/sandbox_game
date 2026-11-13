@@ -15,6 +15,12 @@ pub struct GpuFluid {
 
 /// Urządzenie wgpu na karcie o wysokiej wydajności (bez powierzchni okna).
 pub fn request_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)> {
+    request_device_with(wgpu::Features::empty())
+}
+
+/// Jak `request_device`, z dodatkowymi cechami (np. znaczniki czasu do
+/// profilowania); None, gdy karta ich nie ma.
+pub fn request_device_with(features: wgpu::Features) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
         let adapter = instance
@@ -25,12 +31,12 @@ pub fn request_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)>
             })
             .await?;
         let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu {
+        if info.device_type == wgpu::DeviceType::Cpu || !adapter.features().contains(features) {
             return None;
         }
         let (device, queue) = adapter
             .request_device(
-                &wgpu::DeviceDescriptor { label: Some("gpu_fluid"), required_features: wgpu::Features::empty(), required_limits: adapter.limits() },
+                &wgpu::DeviceDescriptor { label: Some("gpu_fluid"), required_features: features, required_limits: adapter.limits() },
                 None,
             )
             .await
