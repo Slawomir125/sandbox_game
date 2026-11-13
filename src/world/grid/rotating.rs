@@ -150,6 +150,8 @@ impl Grid {
             torque: 0.0,
             drag_k: 0.0,
             drag_k_ang: 0.0,
+            added_mass: 0.0,
+            added_inertia: 0.0,
             fixed: false,
             sleep_ticks: 0,
             sleeping: false,
@@ -556,16 +558,18 @@ impl Grid {
                 if b.fixed || b.sleeping {
                     continue;
                 }
-                let im = b.inv_mass();
+                // Masa dodana przez ciecz: siły płynu i ciężar rozpędzają
+                // ciało razem z otaczającą je cieczą.
+                let im = if b.inv_mass() > 0.0 { 1.0 / (b.mass_kg + b.added_mass) } else { 0.0 };
                 b.vel_x += h * b.force.0 * im;
-                b.vel_y += h * (g + b.force.1 * im);
-                b.angular_vel += h * b.torque * b.inv_inertia();
+                b.vel_y += h * (g * b.mass_kg + b.force.1) * im;
+                let ii = if b.inv_inertia() > 0.0 { 1.0 / (b.moment_of_inertia + b.added_inertia) } else { 0.0 };
+                b.angular_vel += h * b.torque * ii;
                 // Opór płynu, niejawnie (stabilny także dla lekkich brył).
                 let speed = (b.vel_x * b.vel_x + b.vel_y * b.vel_y).sqrt();
                 let damp = 1.0 / (1.0 + b.drag_k * speed * h * im);
                 b.vel_x *= damp;
                 b.vel_y *= damp;
-                let ii = b.inv_inertia();
                 b.angular_vel /= 1.0 + b.drag_k_ang * b.angular_vel.abs() * h * ii;
             }
             // Kontakty → rozmaitości.
@@ -1084,6 +1088,7 @@ impl Grid {
     /// ciśnieniu suma daje dokładnie zero; wypór i różnica ciśnień po obu
     /// stronach tłoka wynikają same).
     pub(super) fn compute_body_fluid_forces(&mut self) {
+        self.refresh_bubble_pressures();
         let cs = heat::CELL_SIZE_M as f64;
         let v = cs * cs * cs;
         let g = self.gravity_m_s2 as f64;
@@ -1119,6 +1124,30 @@ impl Grid {
                 }
             }
             forces[bi] = ((fx, fy), tq);
+        }
+        // Masa dodana: ciecz wyparta przez bryłę (pustki pod nią).
+        let mut added = vec![(0.0f64, 0.0f64); self.rotating_bodies.len()];
+        for k in 0..self.body_cells_touched.len() {
+            let i = self.body_cells_touched[k];
+            let b = self.body_owner[i];
+            if b < 0 || self.material[i] != Material::BodyVoid || !self.rotating_body_mask[i] {
+                continue;
+            }
+            let bi = b as usize;
+            let Some(&(r, rho, _)) = self.body_liquid.get(bi) else { continue };
+            if !r.is_finite() || bi >= added.len() {
+                continue;
+            }
+            let body = &self.rotating_bodies[bi];
+            let m = rho as f64 * self.body_fraction[i] as f64 * v;
+            let rx = ((i % self.width) as f64 - body.pos_x as f64) * cs;
+            let ry = ((i / self.width) as f64 - body.pos_y as f64) * cs;
+            added[bi].0 += m;
+            added[bi].1 += m * (rx * rx + ry * ry);
+        }
+        for (b, (m, j)) in self.rotating_bodies.iter_mut().zip(added) {
+            b.added_mass = m as f32;
+            b.added_inertia = j as f32;
         }
         // Opór ciśnieniowy: punkty powierzchni w płynie (½·ρ·C_d·A każdy,
         // A = ścianka/3), tylko ścianki natarcia (waga cos kąta między
@@ -1190,7 +1219,7 @@ impl Grid {
             }
         }
         if self.gas_open(i) {
-            return self.pressure_solved[i] as f64;
+            return self.force_gas_pressure(i);
         }
         let m = self.material[i];
         if m == Material::BodyVoid && !self.rotating_body_mask[i] {
@@ -1222,7 +1251,7 @@ impl Grid {
             }
             let top = if yy > 0 {
                 let j = ((yy - 1) * w + x) as usize;
-                if self.gas_open(j) { self.pressure_solved[j] as f64 } else { self.ambient_pressure_row(yy - 1) }
+                if self.gas_open(j) { self.force_gas_pressure(j) } else { self.ambient_pressure_row(yy - 1) }
             } else {
                 self.ambient_pressure_row(-1)
             };
@@ -1236,11 +1265,147 @@ impl Grid {
             }
             let j = (ny * w + nx) as usize;
             if self.gas_open(j) {
-                sum += self.pressure_solved[j] as f64;
+                sum += self.force_gas_pressure(j);
                 n += 1;
             }
         }
         if n > 0 { sum / n as f64 } else { self.ambient_pressure_row(y) }
+    }
+
+    /// Ciśnienie gazu w komórce `j` dla sił na bryły.
+    fn force_gas_pressure(&self, j: usize) -> f64 {
+        match self.bubble_p.get(j) {
+            Some(&p) if p.is_finite() => p as f64,
+            _ => self.pressure_solved[j] as f64,
+        }
+    }
+
+    /// Małe kieszenie gazu przy bryłach `bodies`: komórki gazu (także pod
+    /// bryłą) w obszarze połączonym z co najwyżej `MAX_BUBBLE_CELLS`
+    /// komórkami gazu — zamknięte cieczą, bryłą albo ścianą. Wynik na
+    /// komórkę: 0 — poza przeszukaniem, 1 — duży obszar gazu, 2 — kieszeń.
+    pub(super) fn small_gas_pockets(&self, bodies: &[usize]) -> Vec<u8> {
+        const MAX_BUBBLE_CELLS: usize = 48;
+        let n = self.width * self.height;
+        let mut state = vec![0u8; n];
+        let (w, h) = (self.width as isize, self.height as isize);
+        // Tylko gaz otwarty (φ ≥ PHI_MIN) — jak w solverze; przez komórki
+        // całkiem zakryte bryłą (wnętrze łopatki) gaz nie przepływa.
+        let is_gas = |s: &Self, j: usize| s.gas_open(j) && !matches!(s.material[j], Material::ValveOpen | Material::CheckValve | Material::CheckValveOpen);
+        for &bi in bodies {
+            let body = &self.rotating_bodies[bi];
+            let r = body.bounding_radius_cells.ceil() as isize + 3;
+            let (cx, cy) = (body.pos_x.round() as isize, body.pos_y.round() as isize);
+            for y in (cy - r).max(0)..=(cy + r).min(h - 1) {
+                for x in (cx - r).max(0)..=(cx + r).min(w - 1) {
+                    let start = (y * w + x) as usize;
+                    if state[start] != 0 || !is_gas(self, start) {
+                        continue;
+                    }
+                    let mut pocket = vec![start];
+                    state[start] = 2;
+                    let mut big = false;
+                    let mut k = 0;
+                    'bfs: while k < pocket.len() {
+                        let c = pocket[k];
+                        k += 1;
+                        for (nb, _, _) in self.neighbors4(c) {
+                            if !is_gas(self, nb) {
+                                continue;
+                            }
+                            match state[nb] {
+                                1 => {
+                                    big = true;
+                                    break 'bfs;
+                                }
+                                0 => {
+                                    state[nb] = 2;
+                                    pocket.push(nb);
+                                    if pocket.len() > MAX_BUBBLE_CELLS {
+                                        big = true;
+                                        break 'bfs;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if big {
+                        for &c in &pocket {
+                            state[c] = 1;
+                        }
+                    }
+                }
+            }
+        }
+        state
+    }
+
+    /// Małe kieszenie gazu zamknięte cieczą przy mokrych bryłach. Ciecz
+    /// automatu komórkowego nie opływa szybko poruszającej się bryły, więc
+    /// taka kieszeń za łopatką robi się próżnią, a przed nią — bańką
+    /// sprężoną do dziesiątek bar (kopnięcia i hamowanie koła wodnego).
+    /// Naprawdę mały pęcherzyk w cieczy jest w równowadze z cieczą wokół,
+    /// więc w siłach na bryłę działa jej ciśnieniem hydrostatycznym (na
+    /// swojej wysokości). Stan gazu bez zmian; duże komory (poduszka
+    /// powietrzna pod tłokiem) — zwykłe ciśnienie z solvera.
+    pub(super) fn refresh_bubble_pressures(&mut self) {
+        let n = self.width * self.height;
+        if self.bubble_p.len() != n {
+            self.bubble_p = vec![f32::NAN; n];
+        } else {
+            for v in self.bubble_p.iter_mut() {
+                *v = f32::NAN;
+            }
+        }
+        let wet: Vec<usize> = (0..self.rotating_bodies.len()).filter(|&b| self.body_liquid.get(b).is_some_and(|l| l.0.is_finite())).collect();
+        if wet.is_empty() {
+            return;
+        }
+        let state = self.small_gas_pockets(&wet);
+        let g = self.gravity_m_s2 as f64;
+        let cs = heat::CELL_SIZE_M as f64;
+        let mut done = vec![false; n];
+        for start in 0..n {
+            if state[start] != 2 || done[start] {
+                continue;
+            }
+            // Kieszeń (komórki ze stanem 2 połączone ze `start`).
+            let mut pocket = vec![start];
+            done[start] = true;
+            let mut k = 0;
+            while k < pocket.len() {
+                let c = pocket[k];
+                k += 1;
+                for (nb, _, _) in self.neighbors4(c) {
+                    if state[nb] == 2 && !done[nb] {
+                        done[nb] = true;
+                        pocket.push(nb);
+                    }
+                }
+            }
+            // Poziom cieczy wokół kieszeni: średnie p_ref sąsiedniej cieczy
+            // (spoza brył, o znanej hydrostatyce).
+            let (mut sum, mut rho, mut cnt) = (0.0f64, 0.0f64, 0usize);
+            for &c in &pocket {
+                for (nb, _, _) in self.neighbors4(c) {
+                    let m = self.material[nb];
+                    if is_liquid(m) && !self.rotating_body_mask[nb] && self.liquid_ref[nb].is_finite() {
+                        sum += self.liquid_ref[nb] as f64;
+                        rho += properties(m).density as f64;
+                        cnt += 1;
+                    }
+                }
+            }
+            if cnt == 0 {
+                continue;
+            }
+            let (p_ref, rho) = (sum / cnt as f64, rho / cnt as f64);
+            for &c in &pocket {
+                let yc = (c / self.width) as f64;
+                self.bubble_p[c] = (p_ref + rho * g * yc * cs) as f32;
+            }
+        }
     }
 
     /// Ciśnienie płynu dla komórki pod bryłą: średnia z najbliższego
@@ -1252,8 +1417,22 @@ impl Grid {
     fn masked_fluid_pressure(&self, x: isize, y: isize, g: f64) -> Option<f64> {
         let (w, h) = (self.width as isize, self.height as isize);
         let cs = heat::CELL_SIZE_M as f64;
+        // Normalna na zewnątrz bryły (−∇f): płyn brany tylko po tej stronie
+        // ścianki. Przez cienką łopatkę pierścień sięgał płynu z obu stron i
+        // nadciśnienie sprzed łopatki trafiało też na jej tył (przy szybkim
+        // obrocie koło samo się rozpędzało).
+        let owner = self.body_owner[(y * w + x) as usize];
+        let f = |xx: isize, yy: isize| -> f64 {
+            if xx < 0 || yy < 0 || xx >= w || yy >= h {
+                return 0.0;
+            }
+            let j = (yy * w + xx) as usize;
+            if self.body_owner[j] == owner { self.body_fraction[j] as f64 } else { 0.0 }
+        };
+        let (ox, oy) = (f(x - 1, y) - f(x + 1, y), f(x, y - 1) - f(x, y + 1));
+        let on = (ox * ox + oy * oy).sqrt();
         for r in 1..=3isize {
-            let (mut sum, mut n) = (0.0f64, 0usize);
+            let (mut sum, mut wsum) = (0.0f64, 0.0f64);
             for dy in -r..=r {
                 for dx in -r..=r {
                     if dx.abs().max(dy.abs()) != r {
@@ -1263,24 +1442,34 @@ impl Grid {
                     if nx < 0 || ny < 0 || nx >= w || ny >= h {
                         continue;
                     }
+                    let wgt = if on > 1e-6 {
+                        ((dx as f64 * ox + dy as f64 * oy) / (on * ((dx * dx + dy * dy) as f64).sqrt())).max(0.0)
+                    } else {
+                        1.0
+                    };
+                    if wgt <= 0.0 {
+                        continue;
+                    }
                     let j = (ny * w + nx) as usize;
                     if self.cell_body_masked(j) || self.body_fraction[j] > 0.0 {
                         continue;
                     }
                     let m = self.material[j];
-                    if is_liquid(m) && self.liquid_ref[j].is_finite() {
+                    let p = if is_liquid(m) && self.liquid_ref[j].is_finite() {
                         let p = self.liquid_ref[j] as f64 + properties(m).density as f64 * g * y as f64 * cs;
                         let pg = self.liquid_gas_p[j];
-                        sum += if pg.is_finite() { p.max(pg as f64) } else { p };
-                        n += 1;
+                        if pg.is_finite() { p.max(pg as f64) } else { p }
                     } else if self.gas_open(j) {
-                        sum += self.pressure_solved[j] as f64;
-                        n += 1;
-                    }
+                        self.force_gas_pressure(j)
+                    } else {
+                        continue;
+                    };
+                    sum += wgt * p;
+                    wsum += wgt;
                 }
             }
-            if n > 0 {
-                return Some(sum / n as f64);
+            if wsum > 0.0 {
+                return Some(sum / wsum);
             }
         }
         None

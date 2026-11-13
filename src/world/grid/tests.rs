@@ -3281,6 +3281,7 @@ fn accept_water_wheel_turns() {
     let w1 = water(&g);
     println!("turned {angle:.1} rad, reversals {reversals}, water {w0} -> {w1}");
     assert!(angle > 6.0, "water turns the wheel clockwise (y down): {angle} rad");
+    assert_eq!(reversals, 0, "wheel keeps one direction");
     assert!(w1.abs_diff(w0) <= 5, "water conserved: {w0} -> {w1}");
 }
 
@@ -3474,4 +3475,39 @@ fn water_in_a_wheel_bucket_gives_weight_torque() {
     println!("torque {torque:.1} N·m, weight × lever {expected:.1} N·m");
     assert!(expected > 20.0, "water stays in the bucket: {expected}");
     assert!((torque - expected).abs() < 0.15 * expected, "fluid torque = weight × lever: {torque} vs {expected}");
+}
+
+/// Drewniane klocki różnych kształtów, wypuszczone z różnych głębokości,
+/// wypływają i uspokajają się przy powierzchni (y = 25) bez wyrzucania z
+/// wody.
+#[test]
+fn wooden_blocks_of_any_shape_settle_at_the_surface() {
+    for &(x0, y0, w, hgt) in &[(12.0f32, 30.0f32, 6, 4), (20.0, 34.0, 6, 4), (16.0, 31.0, 8, 3), (18.0, 33.0, 4, 4), (14.0, 30.5, 10, 2)] {
+        let mut g = closed_box(40, 40);
+        for y in 25..39 {
+            for x in 1..39 {
+                g.set_material(x, y, Material::Water);
+            }
+        }
+        let mut cells = Vec::new();
+        for dx in 0..w {
+            for dy in 0..hgt {
+                cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 });
+            }
+        }
+        let b = g.spawn_rotating_body(x0, y0, cells).expect("klocek");
+        let mut y_min = f32::MAX;
+        for t in 0..600 {
+            g.step(1.0 / 60.0);
+            if t > 60 {
+                y_min = y_min.min(g.rotating_bodies[b].pos_y);
+            }
+        }
+        let rb = &g.rotating_bodies[b];
+        let v = (rb.vel_x.powi(2) + rb.vel_y.powi(2)).sqrt();
+        println!("{w}x{hgt} from ({x0},{y0}): y_end {:.2} y_min {y_min:.2} v {v:.2}", rb.pos_y);
+        assert!(y_min > 21.0, "{w}x{hgt}: block thrown out of the water: y_min {y_min}");
+        assert!((22.5..27.0).contains(&rb.pos_y), "{w}x{hgt}: floats at the surface: y {}", rb.pos_y);
+        assert!(v < 0.5, "{w}x{hgt}: settles: v {v}");
+    }
 }

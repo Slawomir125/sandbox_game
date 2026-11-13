@@ -560,6 +560,13 @@ impl Grid {
             *v = f32::NAN;
         }
         let regions = self.liquid_regions();
+        // Poziom cieczy tylko z granic z dużymi obszarami gazu: mała kieszeń
+        // przy bryle (sprężana albo rozprężana przez ruch bryły) dawała
+        // grupie wody ciśnienie rzędu 10–40 bar.
+        // Bryły mokre w poprzednim odświeżeniu (suche — np. tłoki silników w
+        // samym gazie — bez kosztu przeszukiwania).
+        let wet: Vec<usize> = (0..self.rotating_bodies.len()).filter(|&b| self.body_liquid.get(b).is_some_and(|l| l.0.is_finite())).collect();
+        let pockets = if wet.is_empty() { vec![0u8; n] } else { self.small_gas_pockets(&wet) };
         // Hydrostatyka tylko dla cieczy podpartej: komórka cieczy z gazem
         // pod spodem spada (strumień z rynny), więc nie należy do lustra
         // zbiornika, a jej boki zawyżały medianę p_ref wody w czerpaku, na
@@ -589,24 +596,30 @@ impl Grid {
                         }
                     }
                 }
-                let (mut refs, mut gas_p, mut refs_near, mut gas_near) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                // Granice w trzech klasach: z dala od brył, przy bryle w
+                // komórce czystej, w komórce przeciętej przez bryłę (tam gaz
+                // bywa chwilowo ściśnięty) — brana pierwsza niepusta.
+                let mut tiers: [(Vec<f64>, Vec<f64>); 3] = Default::default();
                 for &i in &group {
                     if self.material[i] != *liquid {
                         continue;
                     }
                     for (nb, _, _) in self.neighbors4(i) {
-                        if self.liquid_target_gas(nb) {
-                            let near = self.body_fraction[nb] > 0.0 || self.neighbors4(nb).any(|(m, _, _)| self.body_fraction[m] > 0.0);
-                            let (r, gp) = if near { (&mut refs_near, &mut gas_near) } else { (&mut refs, &mut gas_p) };
-                            r.push(self.liquid_p_ref(nb, rho));
-                            gp.push(self.pressure[nb] as f64);
+                        if self.liquid_target_gas(nb) && pockets[nb] != 2 {
+                            let tier = if self.body_fraction[nb] > 0.0 {
+                                2
+                            } else if self.neighbors4(nb).any(|(m, _, _)| self.body_fraction[m] > 0.0) {
+                                1
+                            } else {
+                                0
+                            };
+                            tiers[tier].0.push(self.liquid_p_ref(nb, rho));
+                            tiers[tier].1.push(self.pressure[nb] as f64);
                         }
                     }
                 }
-                if refs.is_empty() {
-                    refs = refs_near;
-                    gas_p = gas_near;
-                }
+                let k = (0..3).find(|&k| !tiers[k].0.is_empty()).unwrap_or(0);
+                let (mut refs, mut gas_p) = std::mem::take(&mut tiers[k]);
                 let median = |v: &mut Vec<f64>| -> f32 {
                     if v.is_empty() {
                         return f32::NAN;

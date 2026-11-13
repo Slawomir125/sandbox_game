@@ -171,6 +171,9 @@ pub struct Grid {
     /// Dla każdej bryły: (p_ref, gęstość, p gazu) cieczy, w której jest
     /// zanurzona (NaN/0 — nie dotyka cieczy). Przejściowe.
     body_liquid: Vec<(f32, f32, f32)>,
+    /// Ciśnienie małych kieszeni gazu zamkniętych cieczą przy mokrych
+    /// bryłach, używane w siłach na bryły (NaN — zwykły gaz). Przejściowe.
+    bubble_p: Vec<f32>,
     /// Bryła o największym udziale w komórce (−1 = brak).
     body_owner: Vec<i16>,
     /// Komórki zajęte w ostatniej rasteryzacji (do szybkiego czyszczenia).
@@ -230,6 +233,7 @@ impl Grid {
             liquid_ref: vec![f32::NAN; width * height],
             liquid_gas_p: vec![f32::NAN; width * height],
             body_liquid: Vec::new(),
+            bubble_p: Vec::new(),
             body_cells_touched: Vec::new(),
         };
         grid.rebuild_ambient_profile();

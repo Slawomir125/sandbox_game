@@ -70,6 +70,11 @@ pub struct RotatingBody {
     /// powierzchni bryły zanurzonej w cieczy/gazie (½·ρ·C_d·A).
     pub(crate) drag_k: f32,
     pub(crate) drag_k_ang: f32,
+    /// Masa i moment bezwładności dodane przez ciecz [kg, kg·m²]: ciało
+    /// przyspieszające w cieczy rozpędza też ciecz wokół siebie (C_a = 1 ×
+    /// masa wypartej cieczy). Tylko bezwładność — ciężar bez zmian.
+    pub(crate) added_mass: f32,
+    pub(crate) added_inertia: f32,
     /// Bryła nieruchoma (nieskończona masa) — np. przykręcona do podłoża.
     pub(crate) fixed: bool,
 
