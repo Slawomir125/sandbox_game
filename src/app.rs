@@ -413,7 +413,7 @@ impl App {
     pub(crate) fn load_arg(&mut self, arg: &str) {
         match arg {
             "otto" => self.load_engine(false),
-            "inline4" | "clutch" | "v2" | "compressor" | "steam" | "windmill" | "pump" | "wheel" => self.load_demo(arg),
+            "inline4" | "clutch" | "v2" | "compressor" | "steam" | "windmill" | "pump" | "wheel" | "turbine" | "pneumatic" | "governor" | "double" => self.load_demo(arg),
             "gears" => {
                 let (g, cam) = scenes::mechanisms_demo();
                 self.set_world(g, cam);
@@ -442,6 +442,19 @@ impl App {
             self.say("WINDMILL: FANS BLOW ON THE LOWER BLADES, BELT X4 TO THE WORK WHEEL");
             return;
         }
+        if which == "turbine" || which == "pneumatic" {
+            let (g, cam, msg) = if which == "turbine" {
+                let (g, cam) = scenes::turbine_demo();
+                (g, cam, "STEAM TURBINE: BOILER HEATERS HOLD 3 BAR, A WIDE DUCT BLOWS STEAM ON THE LOWER BLADES, BELT 1:2")
+            } else {
+                let (g, cam) = scenes::pneumatic_actuator_demo();
+                (g, cam, "PNEUMATIC ACTUATOR: AIR LIFTS THE WEIGHT UNTIL THE POSITION SENSOR CLOSES THE VALVE, EXHAUST AT 6 S")
+            };
+            self.set_world(g, cam);
+            self.show_joints = true;
+            self.say(msg);
+            return;
+        }
         if which == "wheel" {
             let (g, cam) = scenes::water_wheel_demo();
             self.set_world(g, cam);
@@ -461,6 +474,8 @@ impl App {
             "v2" => (scenes::engine_v2(), "V2 (90 DEG L-TWIN): VERTICAL + HORIZONTAL CYLINDER ON ONE CRANK PIN"),
             "compressor" => (scenes::engine_compressor(), "ENGINE + AIR COMPRESSOR: BELT 2:1, CHECK VALVES, CLUTCH WHEN RPM > 200 AND TANK < 4 BAR"),
             "steam" => (scenes::steam_engine(), "STEAM ENGINE: BOILER HEATER ON BELOW 5 BAR, STEAM CUT-OFF AT 70 DEG"),
+            "double" => (scenes::steam_engine_double_acting(), "DOUBLE-ACTING STEAM ENGINE: STEAM PUSHES ABOVE AND BELOW THE PISTON, VALVES 180 DEG APART"),
+            "governor" => (scenes::steam_engine_governor(), "STEAM ENGINE + CENTRIFUGAL GOVERNOR: FLYWEIGHTS ON SPRING SLIDES CUT THE STEAM ABOVE ~100 RPM"),
             _ => (scenes::engine_with_clutch(), "ENGINE + CLUTCH: BELT TO A LOADED WHEEL ENGAGES ABOVE 220 RPM"),
         };
         let fly = sc.flywheel;
@@ -1222,6 +1237,10 @@ impl App {
                     ("windmill", "DEMO: WINDMILL"),
                     ("pump", "DEMO: WATER PUMP"),
                     ("wheel", "DEMO: WATER WHEEL"),
+                    ("turbine", "DEMO: STEAM TURBINE"),
+                    ("double", "DEMO: DOUBLE-ACTING STEAM ENGINE"),
+                    ("pneumatic", "DEMO: PNEUMATIC ACTUATOR"),
+                    ("governor", "DEMO: CENTRIFUGAL GOVERNOR"),
                 ] {
                     if ui.button(label, false) {
                         self.load_demo(key);
@@ -1915,7 +1934,7 @@ impl App {
         if ui.button("ENGINE DRIVING A MACHINE", false) {
             self.load_demo("clutch");
         }
-        for (key, label) in [("v2", "V2 ENGINE"), ("steam", "STEAM ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL"), ("pump", "WATER PUMP"), ("wheel", "WATER WHEEL")] {
+        for (key, label) in [("v2", "V2 ENGINE"), ("steam", "STEAM ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL"), ("pump", "WATER PUMP"), ("wheel", "WATER WHEEL"), ("turbine", "STEAM TURBINE"), ("double", "DOUBLE-ACTING STEAM"), ("pneumatic", "PNEUMATIC ACTUATOR"), ("governor", "CENTRIFUGAL GOVERNOR")] {
             if ui.button(label, false) {
                 self.load_demo(key);
             }
@@ -2761,6 +2780,16 @@ const GUIDE: &[(&str, &[&str])] = &[
             "WATER PUMP: A MOTOR-DRIVEN PISTON SITS DIRECTLY ON THE WATER. GOING UP IT SUCKS WATER THROUGH THE INLET CHECK VALVE, GOING DOWN IT PUSHES WATER OUT THROUGH THE OUTLET CHECK VALVE UP TO THE TOP TANK.",
             "WATER WHEEL: A FLUME POURS WATER FROM THE TOP TANK INTO THE BUCKETS ON THE RIGHT SIDE OF A WOODEN WHEEL. THE WEIGHT OF THE WATER TURNS IT; THE BUCKETS EMPTY AT THE BOTTOM INTO THE BASIN.",
             "LIQUIDS FOLLOW PRESSURE: AIR PRESSURE PUSHES WATER, SUCTION LIFTS IT, CONNECTED TANKS LEVEL OUT. CHECK VALVES WORK FOR WATER TOO. BODIES DISPLACE WATER: A PISTON PUSHES IT, WOOD FLOATS, WATER FLOWS IN BEHIND A BODY THAT MOVES OUT.",
+        ],
+    ),
+    (
+        "MORE MACHINES: TURBINE, DOUBLE ACTION, PNEUMATICS, GOVERNOR",
+        &[
+            "STEAM TURBINE: A BOILER (WATER + HEATERS AT THE SURFACE, PRESSURE RULE) AND A VALVE INTO A WIDE DUCT AIMED AT THE LOWER BLADES OF A LIGHT ROTOR ON A JOINT. KEEP THE DUCT WIDE (8+ CELLS): A 1-2 CELL JET FADES AFTER A FEW CELLS. LEAVE A 2-CELL GAP BETWEEN THE BLADE TIPS AND ANY WALL.",
+            "DOUBLE-ACTING CYLINDER: CLOSE THE BOTTOM OF THE CYLINDER (THE CONNECTING ROD IS A JOINT, IT NEEDS NO HOLE). ADD AN INTAKE AND AN EXHAUST VALVE NEAR THE BOTTOM AND COPY THE TOP TIMING RULES SHIFTED BY 180 DEG. IT USES TWICE THE STEAM - GIVE THE BOILER MORE HEATERS.",
+            "PNEUMATIC ACTUATOR: AIR TANK -> VALVE -> CYLINDER WITH A PISTON ON A SLIDE JOINT. RULE: VALVE OPEN WHILE THE PISTON IS BELOW THE TOP (SENSOR POS Y), GATED BY TIME. A SECOND VALVE TO THE OPEN AIR LETS THE LOAD DOWN.",
+            "CENTRIFUGAL GOVERNOR: A DISK DRIVEN BY A BELT FROM THE SHAFT, TWO WEIGHTS ON SLIDE JOINTS POINTING OUT FROM THE DISK (BODY-TO-BODY), EACH PULLED IN BY A SPRING. FASTER = WEIGHTS FURTHER OUT.",
+            "SENSOR JOINT LEN (AUTO TAB): CLICK NEAR A SLIDE OR SPRING JOINT; THE VALUE IS THE DISTANCE BETWEEN ITS TWO ENDS IN CELLS. GOVERNOR: GATE THE STEAM INTAKE RULE WITH JOINT LEN BELOW ~3 CELLS.",
         ],
     ),
     (

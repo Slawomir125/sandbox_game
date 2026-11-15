@@ -800,7 +800,7 @@ pub fn water_wheel_demo() -> (Grid, (isize, isize)) {
     (g, (0, 0))
 }
 
-/// Turbina parowa: kocioł (woda + para 3 bar) z grzałkami przy lustrze
+/// Turbina parowa: kocioł (woda + para, do 3 bar) z grzałkami przy lustrze
 /// sterowanymi presostatem, zawór otwierany po rozgrzaniu (reguła czasu),
 /// szeroki kanał kierujący strumień pary na dolne łopatki lekkiego wirnika;
 /// pasek 1:2 na koło robocze. Wąska dysza nie nadaje się w tej skali: strumień
@@ -833,7 +833,7 @@ pub fn turbine_demo() -> (Grid, (isize, isize)) {
             Sensor::Pressure { x: 45, y: 60 },
             ThresholdMode::ActivateBelow,
             3.0e5,
-            Actuator::Heater { x: hx, y: 100, radius: 1, power_watts: 150_000.0 },
+            Actuator::Heater { x: hx, y: 100, radius: 1, power_watts: 300_000.0 },
             None,
         ));
     }
@@ -875,6 +875,17 @@ pub fn turbine_demo() -> (Grid, (isize, isize)) {
     let rotor = g.spawn_rotating_body(0.0, 0.0, cells).expect("wirnik");
     let (ox, oy, _, _) = g.body_kinematics(rotor).unwrap();
     g.add_revolute_joint(None, rotor, (ox, oy), None, 0.3).expect("oś wirnika");
+    // Osłona górnej połowy wirnika (półpierścień R 20,5..22): para odbita
+    // od łopatek nie hamuje łopatek wracających górą.
+    for y in 25..52usize {
+        for x in 150..202usize {
+            let (dx, dy) = (x as f32 - rcx, y as f32 - rcy);
+            let r = (dx * dx + dy * dy).sqrt();
+            if (20.5..22.0).contains(&r) && dy <= 2.0 {
+                g.set_material(x, y, steel);
+            }
+        }
+    }
     // Koło robocze za paskiem 1:2.
     let pulley = gear_body(&mut g, 220, 50, 6, Material::Aluminium);
     g.add_revolute_joint(None, pulley, (220.0, 50.0), None, 0.5).expect("oś");
@@ -1028,7 +1039,8 @@ pub fn steam_engine() -> EngineScene {
 /// (korbowód to przegub bez geometrii, więc dno jest szczelne), para
 /// pracuje na przemian nad i pod tłokiem. Druga rura z przestrzeni pary
 /// kotła prowadzi do zaworu dolotowego przy dnie; wylot dolnej komory w
-/// prawej ściance. Rozrząd dolnej komory przesunięty o 180°.
+/// prawej ściance. Rozrząd dolnej komory przesunięty o 180°. Palenisko
+/// dwa razy mocniejsze (para na dwa suwy pracy na obrót).
 pub fn steam_engine_double_acting() -> EngineScene {
     let mut sc = steam_engine();
     let g = &mut sc.grid;
@@ -1074,6 +1086,17 @@ pub fn steam_engine_double_acting() -> EngineScene {
     let angle = Sensor::BodyAngle { body: sc.flywheel, period_deg: 360.0 };
     g.add_automation_rule(rule(angle, ThresholdMode::Window { from: 162.0, to: 230.0 }, 0.0, Actuator::Valve { x: bx0 - 2, y: 178 }, None));
     g.add_automation_rule(rule(angle, ThresholdMode::Window { from: 340.0, to: 150.0 }, 0.0, Actuator::Valve { x: bx1 + 2, y: 178 }, None));
+    // Dwa razy więcej pary na obrót: drugi rząd grzałek na lustrze (między
+    // grzałkami maszyny jednostronnej), ten sam presostat 5 bar.
+    for hx in (61 + 2..100 - 1).step_by(3) {
+        g.add_automation_rule(rule(
+            Sensor::Pressure { x: 80, y: 50 },
+            ThresholdMode::ActivateBelow,
+            5.0e5,
+            Actuator::Heater { x: hx + 1, y: 70, radius: 1, power_watts: 40_000.0 },
+            None,
+        ));
+    }
     sc
 }
 
