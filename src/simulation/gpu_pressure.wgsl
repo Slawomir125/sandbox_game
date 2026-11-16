@@ -44,6 +44,9 @@ struct P {
 // Wejście transportu na komórkę (p po rozwiązaniu, ν_t) i ν_t z etapu prędkości.
 @group(0) @binding(17) var<storage, read_write> aux: array<vec2<f32>>;
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
+// Mianownik członu konwekcyjnego ścianek (≥ 1): [ściany u | ściany v],
+// jak `PressureScratch::f_u/f_v` na CPU.
+@group(0) @binding(19) var<storage, read> ffac: array<f32>;
 
 const RELATIVE_RESIDUAL: f64 = 1e-9;
 const CELL_RELATIVE_RESIDUAL: f64 = 1e-6;
@@ -149,14 +152,16 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
     let div = f64(divf) / dx;
     var bb = -div - f64(phi - cell[i].x) / dtd;
     // Ścianki: lewa, prawa, górna, dolna (kolejność jak na CPU).
+    let nu_f = (p.w + 1u) * p.h;
     for (var dir = 0; dir < 4; dir++) {
         var nx = x;
         var ny = y;
         var ap = al;
-        if (dir == 0) { nx = x - 1; ap = al; }
-        if (dir == 1) { nx = x + 1; ap = ar; }
-        if (dir == 2) { ny = y - 1; ap = au; }
-        if (dir == 3) { ny = y + 1; ap = ad; }
+        var fi = iu_l;
+        if (dir == 0) { nx = x - 1; ap = al; fi = iu_l; }
+        if (dir == 1) { nx = x + 1; ap = ar; fi = iu_l + 1u; }
+        if (dir == 2) { ny = y - 1; ap = au; fi = nu_f + iv_u; }
+        if (dir == 3) { ny = y + 1; ap = ad; fi = nu_f + iv_u + p.w; }
         let outside = nx < 0 || nx >= w || ny < 0 || ny >= h;
         // Ścianka otwarta: obie strony gazem (brzeg świata — strona wewnętrzna).
         var face_open = false;
@@ -165,7 +170,7 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (!face_open) { continue; }
         var rf = 1.0;
         if (outside) { rf = rho[i]; } else { rf = face_rho2(true, i, true, u32(ny) * p.w + u32(nx)); }
-        let k = f64(ap) * dtd / (f64(max(rf, 1e-6)) * dx * dx);
+        let k = f64(ap) * dtd / (f64(max(rf, 1e-6)) * dx * dx * f64(ffac[fi]));
         diag = diag + k;
         if (!outside && unknown(nx, ny)) {
             let j = u32(ny) * p.w + u32(nx);
@@ -376,7 +381,7 @@ fn rho_face(oa: bool, ia: u32, ob: bool, ib: u32) -> f32 {
 
 fn act_cell(x: i32, y: i32) -> bool { return cell[u32(y) * p.w + u32(x)].w > 0.5; }
 
-// u = u* − Δt/(ρ·Δx)·(p_prawa − p_lewa) na ściankach aktywnych i otwartych
+// u = u* − Δt/(ρ·f·Δx)·(p_prawa − p_lewa) na ściankach aktywnych i otwartych
 // (jak `correct_face_velocities`); przy okazji max |u| po korekcji (CFL
 // transportu) do scal[6].
 @compute @workgroup_size(256)
@@ -406,7 +411,7 @@ fn correct_faces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_i
             var ir = 0u;
             if (x > 0) { il = u32(y * w + x - 1); }
             if (x < w) { ir = u32(y * w + x); }
-            let rf = f64(max(rho_face(ol, il, orr, ir), 1e-6));
+            let rf = f64(max(rho_face(ol, il, orr, ir), 1e-6)) * f64(ffac[idx]);
             let un = fu[idx] - f32(dtd / (rf * dx) * (pr - pl));
             fu[idx] = un;
             vmax = f64(abs(un));
@@ -429,7 +434,7 @@ fn correct_faces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_i
             var id = 0u;
             if (y > 0) { iu = u32((y - 1) * w + x); }
             if (y < h) { id = u32(y * w + x); }
-            let rf = f64(max(rho_face(ou, iu, od, id), 1e-6));
+            let rf = f64(max(rho_face(ou, iu, od, id), 1e-6)) * f64(ffac[nu_f + j]);
             let vn = fv[j] - f32(dtd / (rf * dx) * (pd - pu));
             fv[j] = vn;
             vmax = f64(abs(vn));

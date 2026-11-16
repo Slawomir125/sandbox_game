@@ -51,6 +51,10 @@ struct Bufs {
     part: wgpu::Buffer,
     scal: wgpu::Buffer,
     read: wgpu::Buffer,
+    /// Mianowniki członu konwekcyjnego ścianek [u | v].
+    ffac: wgpu::Buffer,
+    /// `ffac` zawiera same jedynki (nie trzeba ponownie wysyłać).
+    ffac_ones: bool,
 }
 
 struct SolveKernels {
@@ -118,6 +122,7 @@ impl GpuPressure {
                 entry(16, rw),
                 entry(17, rw),
                 entry(18, rw),
+                entry(19, ro),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -176,6 +181,8 @@ impl GpuPressure {
             part: mk("p part", ((3 * n as u32).div_ceil(WG) as usize + 4) * 8, st),
             scal: mk("p scal", 64, st),
             read: mk("p read", n * 44, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            ffac: mk("p ffac", (2 * n + n / h.max(1) + h) * 4, st),
+            ffac_ones: false,
         });
     }
 
@@ -206,17 +213,40 @@ impl GpuPressure {
                 wgpu::BindGroupEntry { binding: 16, resource: pcg.coef_buffer().as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 17, resource: aux.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 18, resource: nut.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 19, resource: b.ffac.as_entire_binding() },
             ],
         })
     }
 
     /// Równanie stanu (wiersze [ya, yb)) i składanie układu (niewiadome w
     /// wierszach [y0, y1)) na stanie leżącym w buforach transportu.
+    /// `conv` — człon konwekcyjny policzony na CPU: prędkości ścianek u*'
+    /// (zastępują te na karcie) i mianowniki f (None — f = 1, ścianki bez
+    /// zmian).
     #[allow(clippy::too_many_arguments)]
-    pub fn assemble(&mut self, t: &GpuTransport, pcg: &mut super::gpu_pcg::GpuPcg, w: usize, h: usize, y0: usize, y1: usize, ya: usize, yb: usize, dt: f32, dx: f32, pamb: &[f64]) {
+    pub fn assemble(&mut self, t: &GpuTransport, pcg: &mut super::gpu_pcg::GpuPcg, w: usize, h: usize, y0: usize, y1: usize, ya: usize, yb: usize, dt: f32, dx: f32, pamb: &[f64], conv: Option<(&[f32], &[f32], &[f32], &[f32])>) {
         let (device, queue) = t.device_queue();
         let n = w * h;
         self.ensure(device, n, h);
+        {
+            let b = self.bufs.as_mut().unwrap();
+            let nu_f = (w + 1) * h;
+            match conv {
+                Some((fu, fv, f_u, f_v)) => {
+                    let (_, gfu, gfv, _) = t.shared_buffers();
+                    queue.write_buffer(gfu, 0, bytemuck::cast_slice(fu));
+                    queue.write_buffer(gfv, 0, bytemuck::cast_slice(fv));
+                    queue.write_buffer(&b.ffac, 0, bytemuck::cast_slice(f_u));
+                    queue.write_buffer(&b.ffac, (nu_f * 4) as u64, bytemuck::cast_slice(f_v));
+                    b.ffac_ones = false;
+                }
+                None if !b.ffac_ones => {
+                    queue.write_buffer(&b.ffac, 0, bytemuck::cast_slice(&vec![1.0f32; nu_f + w * (h + 1)]));
+                    b.ffac_ones = true;
+                }
+                None => {}
+            }
+        }
         pcg.layout_fine(16, 16, 1.0); // bufory PCG muszą istnieć do wiązania
         let b = self.bufs.as_ref().unwrap();
         let groups = (n as u32).div_ceil(WG);

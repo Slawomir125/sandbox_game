@@ -3641,3 +3641,152 @@ fn accept_double_acting_steam_engine() {
     assert!(dp > 1.8e5, "steam works below the piston: {dp}");
     assert!(dr > sr * 1.3, "double action pulls a heavy load faster: {dr} vs {sr}");
 }
+
+/// Diagnostyka: wydatek przez szczelinę w ściance zbiornika vs teoria
+/// izentropowa (poddźwiękowa / dławiona), Mach w gardle, wrażliwość na Δt.
+/// Parametry: DIAG_RATIOS, DIAG_WIDTHS, DIAG_DT (listy rozdzielone przecinkami).
+#[test]
+#[ignore]
+fn diag_orifice_discharge() {
+    use crate::simulation::species;
+    let list = |name: &str| -> Option<Vec<f64>> {
+        std::env::var(name).ok().map(|s| s.split(',').filter_map(|v| v.trim().parse().ok()).collect())
+    };
+    let ratios = list("DIAG_RATIOS").unwrap_or(vec![1.02, 1.2, 1.5, 2.0, 3.0, 5.0, 10.0]);
+    let widths: Vec<usize> = list("DIAG_WIDTHS").unwrap_or(vec![1.0, 2.0, 4.0]).iter().map(|&v| v as usize).collect();
+    let dts: Vec<f32> = list("DIAG_DT").unwrap_or(vec![60.0, 120.0, 240.0, 480.0]).iter().map(|&v| 1.0 / v as f32).collect();
+    let t_end = 0.05f32;
+    let t_meas0 = 0.0167f32;
+    let cs = heat::CELL_SIZE_M as f64;
+    let (w, h) = (240usize, 140usize);
+    let (tx0, tx1, ty0, ty1) = (10usize, 170usize, 20usize, 120usize); // wnętrze zbiornika [x0,x1)×[y0,y1)
+    let wall_x = tx1; // prawa ścianka
+    println!("ratio width dt     | mdot_sim  mdot_th   sim/th | Ma_max  umax   p_tank/pa  T_tank");
+    for &width in &widths {
+        for &ratio in &ratios {
+            for &dt in &dts {
+                let mut g = Grid::new(w, h);
+                if std::env::var_os("DIAG_GPU").is_some() {
+                    g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+                }
+                g.gravity_m_s2 = 0.0;
+                for x in tx0 - 1..=tx1 {
+                    for y in ty0 - 1..=ty1 {
+                        if x == tx0 - 1 || x == tx1 || y == ty0 - 1 || y == ty1 {
+                            g.set_material(x, y, Material::SteelPipe);
+                        }
+                    }
+                }
+                let hy0 = (ty0 + ty1) / 2 - width / 2;
+                let pa = g.ambient_pressure_row(hy0 as isize);
+                for x in tx0..tx1 {
+                    for y in ty0..ty1 {
+                        g.set_gas_state(x, y, species::air_state(pa * ratio, 300.0), 300.0);
+                    }
+                }
+                for y in hy0..hy0 + width {
+                    g.set_material(wall_x, y, Material::Empty);
+                    g.set_gas_state(wall_x, y, species::air_state(pa * ratio, 300.0), 300.0);
+                }
+                let tank_mass = |g: &Grid| -> f64 {
+                    let mut m = 0.0;
+                    for x in tx0..tx1 { for y in ty0..ty1 { m += g.gas[g.idx(x, y)].iter().map(|&v| v as f64).sum::<f64>(); } }
+                    m * cs * cs
+                };
+                let tank_pt = |g: &Grid| -> (f64, f64) {
+                    let (mut p, mut t, mut n) = (0.0, 0.0, 0.0);
+                    for x in tx0..tx1 { for y in ty0..ty1 { let i = g.idx(x, y); p += g.cell_gas_pressure(i); t += g.temperature[i] as f64; n += 1.0; } }
+                    (p / n, t / n)
+                };
+                let steps = (t_end / dt).round() as usize;
+                let s0 = (t_meas0 / dt).round() as usize;
+                let (mut m0, mut p_sum, mut t_sum, mut ns) = (0.0, 0.0, 0.0, 0.0);
+                let (mut ma_max, mut u_max) = (0.0f64, 0.0f64);
+                for s in 0..steps {
+                    if s == s0 { m0 = tank_mass(&g); }
+                    g.step(dt);
+                    if s >= s0 {
+                        let (p, t) = tank_pt(&g);
+                        p_sum += p; t_sum += t; ns += 1.0;
+                        // Ścianki u wokół gardła.
+                        for y in hy0..hy0 + width {
+                            for x in wall_x - 2..=wall_x + 3 {
+                                let u = g.face_u[y * (w + 1) + x] as f64;
+                                let up = if u > 0.0 { g.idx(x - 1, y) } else { g.idx(x, y) };
+                                let gam = species::gamma(&g.gas[up], g.temperature[up] as f64);
+                                let pr = g.cell_gas_pressure(up);
+                                let rho: f64 = g.gas[up].iter().map(|&v| v as f64).sum();
+                                let c = (gam * pr / rho.max(1e-9)).sqrt();
+                                u_max = u_max.max(u.abs());
+                                ma_max = ma_max.max(u.abs() / c);
+                            }
+                        }
+                    }
+                }
+                let m1 = tank_mass(&g);
+                let mdot = (m0 - m1) / (dt as f64 * (steps - s0) as f64);
+                let (p0, t0) = (p_sum / ns, t_sum / ns);
+                let gam = 1.4f64;
+                let r = species::R_UNIVERSAL / species::air_molar_mass();
+                let a = width as f64 * cs;
+                let pr = (pa / p0).min(1.0);
+                let crit = (2.0 / (gam + 1.0)).powf(gam / (gam - 1.0));
+                let mdot_th = if pr <= crit {
+                    a * p0 * (gam / (r * t0)).sqrt() * (2.0 / (gam + 1.0)).powf((gam + 1.0) / (2.0 * (gam - 1.0)))
+                } else {
+                    a * p0 * (2.0 * gam / ((gam - 1.0) * r * t0) * (pr.powf(2.0 / gam) - pr.powf((gam + 1.0) / gam))).sqrt()
+                };
+                println!("{ratio:5.2} {width:5} 1/{:<4.0} | {mdot:8.3} {mdot_th:8.3} {:7.3} | {ma_max:6.2} {u_max:6.0} {:9.3} {t0:7.1}",
+                    1.0 / dt, mdot / mdot_th, p0 / pa);
+            }
+        }
+    }
+}
+
+/// Diagnostyka: przebieg ciśnienia w zbiorniku 2×2 m przy szczelinie
+/// 0 (szczelność) i 1 komórki, p0 = 2 bar.
+#[test]
+#[ignore]
+fn diag_orifice_trace() {
+    use crate::simulation::species;
+    let cs = heat::CELL_SIZE_M as f64;
+    let (tx0, tx1, ty0, ty1) = (20usize, 60usize, 40usize, 80usize);
+    let ratio = std::env::var("DIAG_RATIO").ok().and_then(|s| s.parse().ok()).unwrap_or(2.0f64);
+    for width in [0usize, 1] {
+        for hz in [60.0f32, 480.0] {
+            let dt = 1.0 / hz;
+            let mut g = Grid::new(200, 120);
+            g.gravity_m_s2 = 0.0;
+            for x in tx0 - 1..=tx1 { for y in ty0 - 1..=ty1 {
+                if x == tx0 - 1 || x == tx1 || y == ty0 - 1 || y == ty1 { g.set_material(x, y, Material::SteelPipe); }
+            } }
+            let hy0 = (ty0 + ty1) / 2;
+            let pa = g.ambient_pressure_row(hy0 as isize);
+            for x in tx0..tx1 { for y in ty0..ty1 { g.set_gas_state(x, y, species::air_state(pa * ratio, 300.0), 300.0); } }
+            for y in hy0..hy0 + width { g.set_material(tx1, y, Material::Empty); g.set_gas_state(tx1, y, species::air_state(pa * ratio, 300.0), 300.0); }
+            let mass = |g: &Grid| { let mut m = 0.0f64; for x in tx0..tx1 { for y in ty0..ty1 { m += g.gas[g.idx(x, y)].iter().map(|&v| v as f64).sum::<f64>(); } } m * cs * cs };
+            let m_init = mass(&g);
+            let m_amb = species::air_density(pa, 300.0) * 1600.0 * cs * cs;
+            println!("width {width} dt 1/{hz}: tank excess mass {:.3} kg/m", m_init - m_amb);
+            let total = (0.1 / dt).round() as usize;
+            let every = (total / 20).max(1);
+            for s in 0..total {
+                g.step(dt);
+                if (s + 1) % every == 0 {
+                    let m = mass(&g);
+                    let pin = g.cell_gas_pressure(g.idx(tx1 - 1, hy0));
+                    let pc = g.cell_gas_pressure(g.idx((tx0 + tx1) / 2, hy0));
+                    let pout = g.cell_gas_pressure(g.idx(tx1 + 1, hy0));
+                    println!("  t={:.4} excess {:.3} kg  p_center/pa {:.3}  p_in {:.3} p_throat {:.3} p_out {:.3}  u_throat {:.0} {:.0}",
+                        (s + 1) as f32 * dt, m - m_amb, pc / pa, pin / pa, g.cell_gas_pressure(g.idx(tx1, hy0)) / pa, pout / pa,
+                        g.face_u[hy0 * 201 + tx1], g.face_u[hy0 * 201 + tx1 + 1]);
+                    let rho = |x: usize| g.gas[g.idx(x, hy0)].iter().sum::<f32>();
+                    println!("     f {:?}", (tx1 - 2..tx1 + 4).map(|x| g.pressure_scratch.f_u.get(hy0 * 201 + x).copied().unwrap_or(-1.0) as i32).collect::<Vec<_>>());
+                    println!("     faces x={}..: u {:?}  rho {:?}", tx1 - 2,
+                        (tx1 - 2..tx1 + 4).map(|x| g.face_u[hy0 * 201 + x] as i32).collect::<Vec<_>>(),
+                        (tx1 - 2..tx1 + 3).map(|x| (rho(x) * 100.0).round() / 100.0).collect::<Vec<_>>());
+                }
+            }
+        }
+    }
+}

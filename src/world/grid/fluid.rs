@@ -123,7 +123,15 @@ pub(crate) struct PressureScratch {
     /// obecne `q` (korekta ciśnienia ~ ∝ Δt).
     pub(super) q_range: (usize, usize),
     pub(super) q_dt: f64,
+    /// Prędkości ścianek z końca poprzedniego kroku (przed adwekcją) —
+    /// punkt linearyzacji członu konwekcyjnego.
+    u_prev: Vec<f32>,
+    v_prev: Vec<f32>,
+    /// Mianownik członu konwekcyjnego ścianki (≥ 1): u = (u*' − Δt/ρ·∂p)/f.
+    pub(super) f_u: Vec<f32>,
+    pub(super) f_v: Vec<f32>,
 }
+
 
 impl PressureScratch {
     pub(super) fn new(n: usize) -> Self {
@@ -164,6 +172,10 @@ impl PressureScratch {
             last_iterations: 0,
             q_range: (0, 0),
             q_dt: 0.0,
+            u_prev: Vec::new(),
+            v_prev: Vec::new(),
+            f_u: Vec::new(),
+            f_v: Vec::new(),
         }
     }
 }
@@ -175,6 +187,13 @@ enum Side {
     /// Poza siatką — atmosfera w danym wierszu.
     Outside(isize),
     Closed,
+}
+
+/// Punkt linearyzacji członu konwekcyjnego: prędkość z poprzedniego kroku,
+/// ale co do modułu nie mniejsza niż prędkość Bernoulliego ze skoku ciśnienia.
+#[inline]
+fn lin_point(prev: f32, bern: f32) -> f32 {
+    if prev.abs() >= bern.abs() { prev } else { bern }
 }
 
 #[inline]
@@ -447,6 +466,7 @@ impl Grid {
         };
         self.compute_open_and_thermo(ya, yb);
         lap(0);
+        self.save_prev_face_velocities();
         if let Some(gpu) = self.gpu.as_mut().filter(|_| (yb - ya) * w >= GPU_MIN_CELLS) {
             // Adwekcja, lepkość + grawitacja i ścianki na karcie (ten sam schemat).
             let ps = &self.pressure_scratch;
@@ -457,12 +477,16 @@ impl Grid {
                 .collect();
             let g = self.gravity_m_s2;
             gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
+            // Człon konwekcyjny na CPU (prędkości ścianek i tak wracają z
+            // karty); wynik idzie na kartę przy składaniu układu.
+            self.apply_convective_acceleration(dt, y0, y1);
             lap(1);
         } else {
             self.advect_face_velocities(dt, y0, y1);
             lap(1);
             self.apply_gravity_and_viscosity(dt, y0, y1);
             self.enforce_wall_faces(y0, y1);
+            self.apply_convective_acceleration(dt, y0, y1);
         }
         lap(2);
         self.solve_pressure(dt, y0, y1);
@@ -821,6 +845,181 @@ impl Grid {
             });
     }
 
+    // ── 2b. Niejawny człon konwekcyjny (przyspieszanie w przewężeniach) ──
+    //
+    // Semi-Lagrange przy CFL ≫ 1 (strumień setek m/s, krok 1/60 s) cofa się
+    // ze ścianki gardła daleko w spokojny zbiornik: u* ≈ 0, a ścianka dostaje
+    // impuls Δt·Δp/(ρΔx) za cały krok, choć cząstka spędza w gardle ułamek
+    // kroku. Wydatek przez szczelinę rósł przez to kilkanaście razy ponad
+    // teorię i zależał od Δt. Dokładamy człon ∂(u²/2)/∂x pod prąd wzdłuż
+    // normalnej ścianki, zlinearyzowany wokół u₀ (prędkość z końca
+    // poprzedniego kroku, nie mniej niż prędkość Bernoulliego) — Picard:
+    //   u·(1 + β) = u* + β·u_up − Δt/ρ·∂p,  β = max(0, Δt|u₀|/(2Δx) − 1)
+    // (ten sam β po obu stronach — kombinacja wypukła jak niejawny upwind;
+    // osobny β_up dla u_up wzmacniał i wysadzał przy małym Δt; „− 1”: przy
+    // CFL < 2 semi-Lagrange sam niesie przyspieszenie, nie liczymy podwójnie).
+    // Gaz w spoczynku (hydrostatyka) — bez zmian; jednorodny przepływ
+    // (u = u₀ = u_up) — bez zmian; w przewężeniu ze spokojnego zbiornika
+    // daje Bernoulliego (u² → 2Δp/ρ). Do tego miękki limit przepływu
+    // krytycznego (β podniesione tak, żeby strumień masy ≤ K(γ)·ρ₀·c₀).
+    // Mianownik f = 1 + β dzieli przewodność ścianki w macierzy — zostaje
+    // symetryczna i dodatnio określona; bilans masy spójny z transportem.
+    // Test: `diag_orifice_discharge` (wydatek/teoria 0,85–1,3 dla p0/pa
+    // 1,05–10, Δt 1/60–1/480; wcześniej 5–33× przy 1/60).
+
+    fn save_prev_face_velocities(&mut self) {
+        let ps = &mut self.pressure_scratch;
+        ps.u_prev.clear();
+        ps.u_prev.extend_from_slice(&self.face_u);
+        ps.v_prev.clear();
+        ps.v_prev.extend_from_slice(&self.face_v);
+    }
+
+    #[inline]
+    fn conv_f_u(&self, x: usize, y: usize) -> f32 {
+        self.pressure_scratch.f_u.get(self.u_idx(x, y)).copied().unwrap_or(1.0)
+    }
+
+    #[inline]
+    fn conv_f_v(&self, x: usize, y: usize) -> f32 {
+        self.pressure_scratch.f_v.get(self.v_idx(x, y)).copied().unwrap_or(1.0)
+    }
+
+    fn apply_convective_acceleration(&mut self, dt: f32, y0: usize, y1: usize) {
+        let w = self.width;
+        let h = self.height;
+        let mut f_u = std::mem::take(&mut self.pressure_scratch.f_u);
+        let mut f_v = std::mem::take(&mut self.pressure_scratch.f_v);
+        f_u.clear();
+        f_u.resize(self.face_u.len(), 1.0);
+        f_v.clear();
+        f_v.resize(self.face_v.len(), 1.0);
+        if std::env::var_os("SBX_NO_CONV").is_some() || self.pressure_scratch.u_prev.len() != self.face_u.len() {
+            self.pressure_scratch.f_u = f_u;
+            self.pressure_scratch.f_v = f_v;
+            return;
+        }
+        let mut fu = std::mem::take(&mut self.face_u);
+        let mut fv = std::mem::take(&mut self.face_v);
+        {
+            let this = &*self;
+            let open = &self.open_gas_scratch;
+            let pm = &self.process_mask;
+            let (up, vp) = (&self.pressure_scratch.u_prev, &self.pressure_scratch.v_prev);
+            let (u0, u1) = (y0 * (w + 1), y1 * (w + 1));
+            fu[u0..u1]
+                .par_chunks_mut(w + 1)
+                .zip(f_u[u0..u1].par_chunks_mut(w + 1))
+                .enumerate()
+                .for_each(|(ly, (row, frow))| {
+                    let y = y0 + ly;
+                    for x in 0..=w {
+                        if !Self::u_face_active(pm, w, x, y) || !Self::u_face_open(open, w, x, y) {
+                            continue;
+                        }
+                        let minus = (x > 0 && Self::u_face_open(open, w, x - 1, y)).then(|| up[y * (w + 1) + x - 1]);
+                        let plus = (x < w && Self::u_face_open(open, w, x + 1, y)).then(|| up[y * (w + 1) + x + 1]);
+                        let l = if x == 0 { Side::Outside(y as isize) } else { Side::Cell(y * w + x - 1) };
+                        let r = if x == w { Side::Outside(y as isize) } else { Side::Cell(y * w + x) };
+                        let (u, f) = this.convective_face(dt, row[x], up[y * (w + 1) + x], minus, plus, l, r, this.u_face_rho(x, y));
+                        row[x] = u;
+                        frow[x] = f;
+                    }
+                });
+            let (v0, v1) = (y0 * w, (y1 + 1).min(h + 1) * w);
+            fv[v0..v1]
+                .par_chunks_mut(w)
+                .zip(f_v[v0..v1].par_chunks_mut(w))
+                .enumerate()
+                .for_each(|(ly, (row, frow))| {
+                    let y = y0 + ly;
+                    for x in 0..w {
+                        if !Self::v_face_active(pm, w, h, x, y) || !Self::v_face_open(open, w, h, x, y) {
+                            continue;
+                        }
+                        let minus = (y > 0 && Self::v_face_open(open, w, h, x, y - 1)).then(|| vp[(y - 1) * w + x]);
+                        let plus = (y < h && Self::v_face_open(open, w, h, x, y + 1)).then(|| vp[(y + 1) * w + x]);
+                        let u = if y == 0 { Side::Outside(-1) } else { Side::Cell((y - 1) * w + x) };
+                        let d = if y == h { Side::Outside(h as isize) } else { Side::Cell(y * w + x) };
+                        let (v, f) = this.convective_face(dt, row[x], vp[y * w + x], minus, plus, u, d, this.v_face_rho(x, y));
+                        row[x] = v;
+                        frow[x] = f;
+                    }
+                });
+        }
+        self.face_u = fu;
+        self.face_v = fv;
+        self.pressure_scratch.f_u = f_u;
+        self.pressure_scratch.f_v = f_v;
+    }
+
+    /// Człon konwekcyjny jednej ścianki: (u*', f) takie, że po rozwiązaniu
+    /// u = u*' − Δt/(ρ·f)·∂p. `ustar` — prędkość po adwekcji/lepkości,
+    /// `prev` — z końca poprzedniego kroku, `minus`/`plus` — poprzednie
+    /// prędkości sąsiednich ścianek wzdłuż normalnej (None = zamknięta),
+    /// `a`/`b` — komórki po stronie ujemnej/dodatniej, `rho` — gęstość ścianki.
+    #[allow(clippy::too_many_arguments)]
+    fn convective_face(&self, dt: f32, ustar: f32, prev: f32, minus: Option<f32>, plus: Option<f32>, a: Side, b: Side, rho: f32) -> (f32, f32) {
+        let dx = heat::CELL_SIZE_M;
+        let c = dt / (2.0 * dx);
+        // Przyspieszenie od skoku ciśnienia rozwiązanego w poprzednim kroku
+        // (`pressure_solved`, zapisywane w scenie). Nie p*: równanie stanu po
+        // transporcie ma w gorącym, niejednorodnym gazie szum rzędu kPa,
+        // który udawał przepływ (dolna granica u₀ poniżej) i podtrzymywał
+        // cyrkulację w zamkniętej komorze; a w gardle skok p* bywa
+        // wielokrotnie mniejszy niż ten, który solver faktycznie wytwarza.
+        let p_of = |side: Side| -> f64 {
+            match side {
+                Side::Cell(i) => self.pressure_solved[i] as f64,
+                Side::Outside(row) => self.ambient_pressure_row(row),
+                Side::Closed => 0.0,
+            }
+        };
+        let d = (dt as f64 * (p_of(a) - p_of(b)) / (rho.max(1e-6) as f64 * dx as f64)) as f32;
+        // Punkt linearyzacji nie mniejszy niż prędkość Bernoulliego (stan
+        // ustalony u·(c·u) = |d|) — inaczej pierwszy krok ze spoczynku
+        // (u₀ = 0) nie miałby żadnego ograniczenia.
+        let ub = (d.abs() / c).sqrt();
+        let u0 = lin_point(prev, ub.copysign(d));
+        let u_up = if u0 > 0.0 { minus.unwrap_or(0.0) } else { plus.unwrap_or(0.0) };
+        // Tylko część nierozwiązana przez semi-Lagrange'a (CFL > 2): przy
+        // wolnym przepływie adwekcja już niesie przyspieszenie — podwójne
+        // liczenie tłumiło np. konwekcję nad płomieniem.
+        let mut beta = (c * u0.abs() - 1.0).max(0.0);
+        // Przepływ krytyczny (miękko, bez odcinania ścianki): strumień masy
+        // ≤ K(γ)·ρ₀·c₀ (spiętrzenie komórki, z której płynie gaz). Gardło w
+        // jednej komórce ma gęstość prawie spiętrzenia, więc limit prędkości
+        // ≈ 0,58·c. Gdy przewidywana prędkość przekracza limit, β rośnie
+        // tak, żeby ścianka ustaliła się na limicie. (Twarde zadanie u = limit
+        // jako warunek Neumanna rozprzęgało komórki i wysadzało przy małym Δt.)
+        let pred = (ustar + beta * u_up + d) / (1.0 + beta);
+        let mut u_up_used = u_up;
+        if pred.abs() > 100.0 {
+            let s = pred.signum();
+            let (from, up_vel) = if s > 0.0 { (a, minus.unwrap_or(0.0)) } else { (b, plus.unwrap_or(0.0)) };
+            let (g, cs) = match from {
+                Side::Cell(i) => {
+                    let ps = &self.pressure_scratch;
+                    let g = species::gamma(&self.gas[i], self.temperature[i] as f64);
+                    let p = ps.p_star[i].max(1.0);
+                    (g as f32, (g * p / ps.rho_tot[i].max(1e-6) as f64).sqrt() as f32)
+                }
+                _ => (1.4, 340.0),
+            };
+            let m2 = (up_vel / cs).powi(2).min(1.0);
+            let t0 = 1.0 + 0.5 * (g - 1.0) * m2;
+            let k = (2.0 / (g + 1.0)).powf((g + 1.0) / (2.0 * (g - 1.0)));
+            let cap = k * cs * t0.sqrt() * t0.powf(1.0 / (g - 1.0));
+            if pred.abs() > cap && cap.is_finite() {
+                u_up_used = u_up.clamp(-cap, cap);
+                let need = (s * (ustar + d) - cap) / (cap - s * u_up_used).max(0.05 * cap);
+                beta = beta.max(need.min(1e4));
+            }
+        }
+        let f = 1.0 + beta;
+        ((ustar + beta * u_up_used) / f, f)
+    }
+
     // ── 3. Ciśnienie: składanie układu i PCG/MIC(0) ─────────────────────
 
     /// Ciśnienie po drugiej stronie ścianki dla komórki, która NIE jest
@@ -891,11 +1090,12 @@ impl Grid {
                 3,
             ),
         ];
+        let fconv = [self.conv_f_u(x, y), self.conv_f_u(x + 1, y), self.conv_f_v(x, y), self.conv_f_v(x, y + 1)];
         for (is_open, rho_f, side, dir) in faces {
             if !is_open {
                 continue;
             }
-            let k = apertures[dir as usize] as f64 * dtd / (rho_f.max(1e-6) as f64 * dx * dx);
+            let k = apertures[dir as usize] as f64 * dtd / (rho_f.max(1e-6) as f64 * dx * dx * fconv[dir as usize] as f64);
             diag += k;
             match side {
                 Side::Cell(n) if ps.unknown[n] => {
@@ -1330,7 +1530,9 @@ impl Grid {
         let gf = self.gpu.as_mut().unwrap();
         let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
         let pr = pressure.as_mut().unwrap();
-        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb);
+        let ps = &self.pressure_scratch;
+        let conv = (!ps.f_u.is_empty()).then_some((&self.face_u[..], &self.face_v[..], &ps.f_u[..], &ps.f_v[..]));
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
         let mut rate = GPU_RATE;
         let mut prev: Option<(f64, usize)> = None;
         let res = pr.solve(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, (bx0, by0, bx1 - bx0, by1 - by0), q_range, scale, tol_base, |round, max_r| {
@@ -1371,7 +1573,9 @@ impl Grid {
         let Some(gf) = self.gpu.as_mut() else { return };
         let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
         let Some(pr) = pressure.as_mut() else { return };
-        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb);
+        let ps = &self.pressure_scratch;
+        let conv = (!ps.f_u.is_empty()).then_some((&self.face_u[..], &self.face_v[..], &ps.f_u[..], &ps.f_v[..]));
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
         let (pst, rho, a) = pr.download(transport);
         let n = w * h;
         let ps = &self.pressure_scratch;
@@ -1459,7 +1663,7 @@ impl Grid {
                     let right = if x == w { Side::Outside(y as isize) } else { Side::Cell(y * w + x) };
                     let pl = this.solved_pressure(left);
                     let pr = this.solved_pressure(right);
-                    let rho = this.u_face_rho(x, y).max(1e-6) as f64;
+                    let rho = this.u_face_rho(x, y).max(1e-6) as f64 * this.conv_f_u(x, y) as f64;
                     Some((this.u_idx(x, y), (dtd / (rho * dx) * (pr - pl)) as f32))
                 })
             })
@@ -1475,7 +1679,7 @@ impl Grid {
                     let down = if y == h { Side::Outside(h as isize) } else { Side::Cell(y * w + x) };
                     let pu = this.solved_pressure(up);
                     let pd = this.solved_pressure(down);
-                    let rho = this.v_face_rho(x, y).max(1e-6) as f64;
+                    let rho = this.v_face_rho(x, y).max(1e-6) as f64 * this.conv_f_v(x, y) as f64;
                     Some((this.v_idx(x, y), (dtd / (rho * dx) * (pd - pu)) as f32))
                 })
             })
