@@ -6,7 +6,8 @@ use super::*;
 use crate::simulation::falling_body::FallingBody;
 
 const MAGIC: &[u8; 8] = b"SBXSCENE";
-const VERSION: u32 = 3;
+/// v4: wtryskiwacz z dawką na cykl (`dose_g`).
+const VERSION: u32 = 4;
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SceneData<R> {
@@ -132,6 +133,46 @@ impl SceneDataV2 {
     }
 }
 
+impl<R> SceneData<R> {
+    /// Ta sama scena z regułami przekonwertowanymi do bieżącego formatu.
+    fn map_rules<T>(self, f: impl Fn(R) -> T) -> SceneData<T> {
+        SceneData {
+            width: self.width,
+            height: self.height,
+            material: self.material,
+            temperature: self.temperature,
+            fuel_fraction: self.fuel_fraction,
+            latent_energy_buffer: self.latent_energy_buffer,
+            composition: self.composition,
+            ignition_progress: self.ignition_progress,
+            heat_release: self.heat_release,
+            gas: self.gas,
+            face_u: self.face_u,
+            face_v: self.face_v,
+            pressure: self.pressure,
+            pressure_peak: self.pressure_peak,
+            pressure_solved: self.pressure_solved,
+            automation_rules: self.automation_rules.into_iter().map(f).collect(),
+            automation_prev: self.automation_prev,
+            ambient_pressure_pa: self.ambient_pressure_pa,
+            gravity_m_s2: self.gravity_m_s2,
+            flame_target_k: self.flame_target_k,
+            tick: self.tick,
+            chunk_active: self.chunk_active,
+            falling_bodies: self.falling_bodies,
+            rotating_bodies: self.rotating_bodies,
+            joints: self.joints,
+            phi_prev: self.phi_prev,
+            pcg_q: self.pcg_q,
+            pcg_q_range: self.pcg_q_range,
+            pcg_q_dt: self.pcg_q_dt,
+            nu_t: self.nu_t,
+            camera: self.camera,
+            sim_time_s: self.sim_time_s,
+        }
+    }
+}
+
 impl Grid {
     /// Serializuje scenę (z położeniem kamery) do bajtów.
     pub fn save_scene_bytes(&self, camera: (isize, isize)) -> Vec<u8> {
@@ -184,6 +225,12 @@ impl Grid {
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let d: SceneData<AutomationRule> = match version {
             VERSION => bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?,
+            3 => {
+                // v3: wtryskiwacz bez dawki.
+                let old: SceneData<crate::simulation::automation::AutomationRuleV3> =
+                    bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
+                old.map_rules(Into::into)
+            }
             2 => {
                 // v2: reguły bez `enabled`, brak czasu symulacji na końcu.
                 let old: SceneDataV2 = bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;

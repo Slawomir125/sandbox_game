@@ -2009,6 +2009,43 @@ fn window_mode_handles_angle_wraparound() {
     assert!(n.is_active(120.0, 0.0) && !n.is_active(200.0, 0.0));
 }
 
+/// Wtryskiwacz z dawką: na każde okno kąta wału trafia ta sama masa paliwa
+/// niezależnie od obrotów (wtrysk ciągły: dawka ∝ 1/obroty).
+#[test]
+fn dose_injector_delivers_the_same_fuel_per_cycle_at_any_rpm() {
+    let per_rev = |rpm: f32, dose_g: f32, nozzle: f32| -> f64 {
+        let mut g = closed_box(16, 16);
+        for y in 2..8 { g.set_material(3, y, Material::Diesel); }
+        g.set_material(4, 5, Material::Injector);
+        let b = g.spawn_rotating_body(10.0, 10.0, vec![RotatingBodyCellSpec { dx: 0, dy: 0, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 }]).unwrap();
+        g.add_automation_rule(AutomationRule {
+            sensor: Sensor::BodyAngle { body: b, period_deg: 360.0 },
+            threshold: 0.0,
+            mode: ThresholdMode::Window { from: 20.0, to: 200.0 },
+            actuator: Actuator::Injector { x: 4, y: 5, nozzle_area_mm2: nozzle, rail_pressure_bar: 200.0, dose_g },
+            gate: None,
+            enabled: true,
+        });
+        let w = rpm / 60.0 * std::f32::consts::TAU;
+        let dt = 1.0 / 600.0;
+        let revs = 3.0;
+        let steps = (revs * std::f32::consts::TAU / w / dt).round() as usize;
+        for _ in 0..steps {
+            g.rotating_bodies[b].angular_vel = w;
+            g.rotating_bodies[b].angle += w * dt;
+            g.step_automation(dt);
+        }
+        let mist: f64 = g.gas.iter().map(|s| s[Species::DieselMist as usize] as f64).sum::<f64>() * combustion::CELL_VOLUME_M3 as f64;
+        mist * 1000.0 / revs as f64
+    };
+    let (slow, fast) = (per_rev(100.0, 0.5, 20.0), per_rev(600.0, 0.5, 20.0));
+    println!("dose 0.5 g: {slow:.3} g/rev at 100 rpm, {fast:.3} g/rev at 600 rpm");
+    assert!((slow - 0.5).abs() < 0.03 && (fast - 0.5).abs() < 0.03, "{slow} {fast}");
+    let (slow, fast) = (per_rev(100.0, 0.0, 0.5), per_rev(600.0, 0.0, 0.5));
+    println!("flow mode: {slow:.3} g/rev at 100 rpm, {fast:.3} g/rev at 600 rpm");
+    assert!(slow > 4.0 * fast, "flow mode: fuel per cycle falls with rpm");
+}
+
 #[test]
 fn injector_sprays_fuel_droplets_until_backpressure_exceeds_rail_pressure() {
     let make = || {
@@ -2017,7 +2054,7 @@ fn injector_sprays_fuel_droplets_until_backpressure_exceeds_rail_pressure() {
         g.set_material(4, 5, Material::Injector);
         g
     };
-    let act = Actuator::Injector { x: 4, y: 5, nozzle_area_mm2: 4.0, rail_pressure_bar: 200.0 };
+    let act = Actuator::Injector { x: 4, y: 5, nozzle_area_mm2: 4.0, rail_pressure_bar: 200.0, dose_g: 0.0 };
     let mut g = make();
     let fill0 = g.fuel_fraction_at(3, 5);
     for _ in 0..5 {
@@ -3219,6 +3256,35 @@ fn accept_boxer_runs() {
     println!("boxer fires {fires:?} tail rpm {mean:.0}");
     assert!(fires[0] >= 3 && fires[1] >= 3, "both cylinders fire: {fires:?}");
     assert!(mean > 100.0, "runs without starter: {mean}");
+}
+
+/// Bokser z wtryskiem dawkowanym rozkręca się do ~600 obr/min (cel 650,
+/// lekkie obciążenie) i zapala w obu cylindrach prawie w każdym cyklu.
+#[test]
+#[ignore]
+fn accept_boxer_revs_high_with_dose_injection() {
+    let mut sc = crate::scenes::engine_boxer();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    g.set_rpm_limit(sc.flywheel, 650.0);
+    g.set_joint_friction(sc.crank_joint, 200.0);
+    let (mut fires, mut hot) = ([0usize; 2], [false; 2]);
+    let mut tail = Vec::new();
+    for t in 0..600 {
+        g.step(1.0 / 60.0);
+        for (k, (x0, x1, y0, y1)) in [(65usize, 101usize, 190usize, 210usize), (140, 176, 190, 210)].into_iter().enumerate() {
+            let h = max_t_in(g, x0, x1, y0, y1) > 1800.0;
+            if h && !hot[k] { fires[k] += 1; }
+            hot[k] = h;
+        }
+        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        if t >= 420 { tail.push(rpm); }
+        if t % 120 == 119 { println!("t={t} rpm={rpm:.0} fires={fires:?}"); }
+    }
+    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+    println!("boxer high: fires {fires:?}, last 3 s {mean:.0} rpm");
+    assert!(mean > 520.0, "revs high: {mean}");
+    assert!(fires[0].min(fires[1]) as f32 > 0.8 * fires[0].max(fires[1]) as f32, "both cylinders fire alike: {fires:?}");
 }
 
 /// Suwak docelowych obrotów: obniżenie progu bramek RPM zwalnia silnik.

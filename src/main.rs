@@ -95,6 +95,9 @@ fn main() {
                                     if app.quit {
                                         elwt.exit();
                                     }
+                                } else if app.program_press(cx, cy, ww, wh) {
+                                    // Okno programu nad światem.
+                                    press_in_panel = true;
                                 } else if app.popup_press(cx, cy, ww, wh) {
                                     // Okienko podglądu nad światem i panelem.
                                     press_in_panel = true;
@@ -155,6 +158,7 @@ fn main() {
                     } else {
                         app.run_panel(&mut verts, input, ww, wh);
                         app.overlay(&mut verts, ww, wh);
+                        app.draw_program(&mut verts, ww, wh);
                         app.draw_popups(&mut verts, ww, wh);
                     }
                     gpu.upload_ui(&verts);

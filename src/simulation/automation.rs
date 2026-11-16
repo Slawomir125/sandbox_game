@@ -49,7 +49,11 @@ pub enum Actuator {
     Spark { x: usize, y: usize },
     /// Wtryskiwacz: póki aktywny, rozpyla ciekłe paliwo z sąsiedniej
     /// komórki; wydatek z równania kryzy ṁ = C_d·A·√(2ρ·Δp).
-    Injector { x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32 },
+    /// `dose_g` > 0 (reguła na oknie kąta wału): dawka na cykl [g] —
+    /// rozłożona na okno proporcjonalnie do obrotu wału, więc nie zależy od
+    /// obrotów (jak pompa wtryskowa); dysza nadal ogranicza wydatek. 0 —
+    /// wtrysk ciągły przez całe okno (dawka maleje z obrotami).
+    Injector { x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32, dose_g: f32 },
     /// Silnik przegubu (np. rozrusznik): aktywny = włączony.
     JointMotor { joint: usize, speed_rad_s: f32, max_torque: f32 },
     /// Sprzęgło przekładni (zębatej, pasowej, listwowej): aktywne = sprzęgnięte.
@@ -105,18 +109,62 @@ pub struct AutomationRule {
     pub enabled: bool,
 }
 
+/// Siłownik w formacie scen v2/v3 (wtryskiwacz bez dawki) — kolejność
+/// wariantów jak w `Actuator` (bincode koduje numer wariantu).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub enum ActuatorV3 {
+    Valve { x: usize, y: usize },
+    Heater { x: usize, y: usize, radius: isize, power_watts: f32 },
+    Pump { x: usize, y: usize, radius: isize, vx: f32, vy: f32 },
+    Spark { x: usize, y: usize },
+    Injector { x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32 },
+    JointMotor { joint: usize, speed_rad_s: f32, max_torque: f32 },
+    Clutch { joint: usize },
+}
+
+impl From<ActuatorV3> for Actuator {
+    fn from(a: ActuatorV3) -> Self {
+        match a {
+            ActuatorV3::Valve { x, y } => Actuator::Valve { x, y },
+            ActuatorV3::Heater { x, y, radius, power_watts } => Actuator::Heater { x, y, radius, power_watts },
+            ActuatorV3::Pump { x, y, radius, vx, vy } => Actuator::Pump { x, y, radius, vx, vy },
+            ActuatorV3::Spark { x, y } => Actuator::Spark { x, y },
+            ActuatorV3::Injector { x, y, nozzle_area_mm2, rail_pressure_bar } => Actuator::Injector { x, y, nozzle_area_mm2, rail_pressure_bar, dose_g: 0.0 },
+            ActuatorV3::JointMotor { joint, speed_rad_s, max_torque } => Actuator::JointMotor { joint, speed_rad_s, max_torque },
+            ActuatorV3::Clutch { joint } => Actuator::Clutch { joint },
+        }
+    }
+}
+
+/// Reguła w formacie sceny v3 (siłownik bez dawki wtrysku).
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AutomationRuleV3 {
+    pub sensor: Sensor,
+    pub threshold: f32,
+    pub mode: ThresholdMode,
+    pub actuator: ActuatorV3,
+    pub gate: Option<Gate>,
+    pub enabled: bool,
+}
+
+impl From<AutomationRuleV3> for AutomationRule {
+    fn from(r: AutomationRuleV3) -> Self {
+        AutomationRule { sensor: r.sensor, threshold: r.threshold, mode: r.mode, actuator: r.actuator.into(), gate: r.gate, enabled: r.enabled }
+    }
+}
+
 /// Reguła w formacie sceny v2 (bez `enabled`) — wczytywanie starych zapisów.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AutomationRuleV2 {
     pub sensor: Sensor,
     pub threshold: f32,
     pub mode: ThresholdMode,
-    pub actuator: Actuator,
+    pub actuator: ActuatorV3,
     pub gate: Option<Gate>,
 }
 
 impl From<AutomationRuleV2> for AutomationRule {
     fn from(r: AutomationRuleV2) -> Self {
-        AutomationRule { sensor: r.sensor, threshold: r.threshold, mode: r.mode, actuator: r.actuator, gate: r.gate, enabled: true }
+        AutomationRule { sensor: r.sensor, threshold: r.threshold, mode: r.mode, actuator: r.actuator.into(), gate: r.gate, enabled: true }
     }
 }

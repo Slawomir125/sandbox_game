@@ -222,7 +222,7 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
                 0.0,
                 // 4 mm²: ok. stechiometryczna mieszanka w cylindrze (1 mm² dawało
                 // φ ≈ 0,3 — zbyt ubogo, płomień od iskry gasł).
-                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 4.0, rail_pressure_bar: 3.0 },
+                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 4.0, rail_pressure_bar: 3.0, dose_g: 0.0 },
                 governor,
             ));
             g.add_automation_rule(rule(
@@ -238,7 +238,7 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
                 angle,
                 shifted(345.0, 380.0, cycle_deg),
                 0.0,
-                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 0.3, rail_pressure_bar: 400.0 },
+                Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 0.3, rail_pressure_bar: 400.0, dose_g: 0.0 },
                 governor,
             ));
             // Świeca żarowa przy rozruchu (zimne ścianki odbierają ciepło
@@ -596,7 +596,7 @@ pub fn engine_v2() -> EngineScene {
     let fly = sc.flywheel;
     // Cylinder poziomy (w lewo od wału) na wspólnym czopie korby (u góry
     // przy kącie 0); GMP przy kącie wału 270° (czop w lewo).
-    horizontal_cylinder(&mut sc.grid, fly, false, (CX, CY - CRANK_R), 270.0, true, 4.0);
+    horizontal_cylinder(&mut sc.grid, fly, false, (CX, CY - CRANK_R), 270.0, true, 4.0, 0.0);
     // Dwa cylindry: większe obciążenie wału.
     let g = &mut sc.grid;
     g.set_joint_friction(sc.crank_joint, 2.0 * CRANK_LOAD_NM);
@@ -612,11 +612,13 @@ pub fn engine_boxer() -> EngineScene {
     let mut g = engine_world();
     let (flywheel, crank_joint) = flywheel_on_bearing(&mut g, CX);
     let starter_rule = add_starter(&mut g, flywheel, crank_joint, 20_000.0);
-    // Dysza 8 mm² (V2: 4 mm²): wtrysk trwa stałe okno kątowe, więc dawka na
-    // cykl maleje z obrotami — przy 4 mm² mieszanka przy ~500 obr/min ma
-    // φ ≈ 0,3 i prawie nie zapala; 8 mm² pozwala dojść do ~600 obr/min.
-    let piston = horizontal_cylinder(&mut g, flywheel, false, (CX, CY - CRANK_R), 270.0, false, 8.0);
-    horizontal_cylinder(&mut g, flywheel, true, (CX, CY + CRANK_R), 630.0, false, 8.0);
+    // Wtrysk z dawką 6 g na cykl (jak pompa wtryskowa): ta sama mieszanka
+    // przy każdych obrotach. Przy wtrysku ciągłym przez okno (V2: 4 mm²)
+    // dawka maleje z obrotami — przy ~500 obr/min φ ≈ 0,3 i silnik gubi
+    // zapłony. Dysza 16 mm² zdąży podać dawkę w oknie 150° przy ~650 obr/min.
+    let (noz, dose) = (16.0, 6.0);
+    let piston = horizontal_cylinder(&mut g, flywheel, false, (CX, CY - CRANK_R), 270.0, false, noz, dose);
+    horizontal_cylinder(&mut g, flywheel, true, (CX, CY + CRANK_R), 630.0, false, noz, dose);
     // Jeden zbiornik i jedna linia paliwa do obu wtryskiwaczy (x 45 i 195).
     shared_fuel_line(&mut g, &[45, 2 * CX as usize - 45], 190);
     g.set_joint_friction(crank_joint, 2.0 * CRANK_LOAD_NM);
@@ -632,7 +634,7 @@ pub fn engine_boxer() -> EngineScene {
 /// wtryskiwaczem (inaczej zasilanie z `shared_fuel_line`), `nozzle_mm2` —
 /// przekrój dyszy wtryskiwacza. Zwraca indeks tłoka.
 #[allow(clippy::too_many_arguments)]
-fn horizontal_cylinder(g: &mut Grid, fly: usize, right: bool, pin: (f32, f32), phase: f32, own_fuel: bool, nozzle_mm2: f32) -> usize {
+fn horizontal_cylinder(g: &mut Grid, fly: usize, right: bool, pin: (f32, f32), phase: f32, own_fuel: bool, nozzle_mm2: f32, dose_g: f32) -> usize {
     let steel = Material::SteelPipe;
     // Lustro komórek względem osi wału x = CX (120,5): x → 240 − x.
     let mx = |x: usize| if right { (2.0 * CX) as usize - 1 - x } else { x };
@@ -685,7 +687,7 @@ fn horizontal_cylinder(g: &mut Grid, fly: usize, right: bool, pin: (f32, f32), p
         angle,
         shifted(10.0, 160.0, phase),
         0.0,
-        Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: nozzle_mm2, rail_pressure_bar: 3.0 },
+        Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: nozzle_mm2, rail_pressure_bar: 3.0, dose_g },
         governor,
     ));
     g.add_automation_rule(rule(angle, shifted(330.0, 355.0, phase), 0.0, Actuator::Spark { x: plug.0, y: plug.1 }, None));

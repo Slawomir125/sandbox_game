@@ -10,5 +10,6 @@ pub mod gpu_refine;
 pub mod gpu_transport;
 pub mod multigrid;
 pub mod pressure;
+pub mod program;
 pub mod rotating_body;
 pub mod species;

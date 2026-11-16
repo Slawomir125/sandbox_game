@@ -188,7 +188,7 @@ impl UiState {
             _ => {
                 if let Some(t) = text {
                     for c in t.chars() {
-                        if (c.is_ascii_alphanumeric() || "._-+ ".contains(c)) && buf.len() < 40 {
+                        if (c.is_ascii_alphanumeric() || "._-+ ,:<>#[]".contains(c)) && buf.len() < 200 {
                             buf.push(c);
                         }
                     }
@@ -299,7 +299,16 @@ impl<'a> ImUi<'a> {
 
     /// Pole tekstowe: klik → edycja, Enter → zwraca zatwierdzony tekst.
     pub(crate) fn text_field(&mut self, label: &str, value: &str) -> Option<String> {
+        self.text_field_focus(label, value, false)
+    }
+
+    /// Jak `text_field`; `focus` — od razu edycja z tekstem `value`
+    /// (np. wybrana linia programu). Długi tekst pokazuje swój koniec.
+    pub(crate) fn text_field_focus(&mut self, label: &str, value: &str, focus: bool) -> Option<String> {
         let id = self.next_id;
+        if focus {
+            self.state.edit = Some((id, value.to_string()));
+        }
         self.next_id += 1;
         draw_text(self.v, label, self.left(), self.y, 1.2, COL_DIM, self.ww, self.wh);
         self.y += 9.0;
@@ -308,6 +317,9 @@ impl<'a> ImUi<'a> {
         let editing = self.state.edit.as_ref().is_some_and(|(e, _)| *e == id);
         push_rect(self.v, x, y, w, h, if editing { [0.15, 0.20, 0.30, 1.0] } else { [0.13, 0.14, 0.16, 1.0] }, self.ww, self.wh);
         let shown = if editing { format!("{}_", self.state.edit.as_ref().unwrap().1) } else { value.to_string() };
+        let fit = ((w - 8.0) / (5.0 * TEXT_SCALE)).max(1.0) as usize;
+        let n = shown.chars().count();
+        let shown: String = shown.chars().skip(n.saturating_sub(fit)).collect();
         draw_text(self.v, &shown, x + 4.0, y + 4.5, TEXT_SCALE, COL_TEXT, self.ww, self.wh);
         if self.pressed_in(x, y, w, h) {
             self.state.edit = Some((id, value.to_string()));

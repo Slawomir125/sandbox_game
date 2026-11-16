@@ -17,6 +17,14 @@ impl Grid {
         self.automation_prev.push(false);
     }
 
+    /// Wstawia regułę na pozycję `idx` (program tekstowy: makro w miejscu
+    /// edytowanej linii).
+    pub fn insert_automation_rule(&mut self, idx: usize, rule: AutomationRule) {
+        let idx = idx.min(self.automation_rules.len());
+        self.automation_rules.insert(idx, rule);
+        self.automation_prev.insert(idx, false);
+    }
+
     pub fn automation_rules(&self) -> &[AutomationRule] {
         &self.automation_rules
     }
@@ -137,6 +145,15 @@ impl Grid {
             let active = rule.enabled && gate_ok && rule.mode.is_active(value, rule.threshold);
             let rising = active && !self.automation_prev[k];
             self.automation_prev[k] = active;
+            if let Actuator::Injector { x, y, nozzle_area_mm2, rail_pressure_bar, dose_g } = rule.actuator {
+                if dose_g > 0.0 {
+                    if active {
+                        let cap = self.dose_this_step(rule, dose_g, dt);
+                        self.inject_fuel(x, y, nozzle_area_mm2, rail_pressure_bar, dt, cap);
+                    }
+                    continue;
+                }
+            }
             self.apply_actuator_edge(&rule.actuator, active, rising, dt);
         }
     }
@@ -257,9 +274,9 @@ impl Grid {
                     self.fire_spark(x, y);
                 }
             }
-            Actuator::Injector { x, y, nozzle_area_mm2, rail_pressure_bar } => {
+            Actuator::Injector { x, y, nozzle_area_mm2, rail_pressure_bar, .. } => {
                 if active {
-                    self.inject_fuel(x, y, nozzle_area_mm2, rail_pressure_bar, dt);
+                    self.inject_fuel(x, y, nozzle_area_mm2, rail_pressure_bar, dt, None);
                 }
             }
             Actuator::JointMotor { joint, speed_rad_s, max_torque } => {
@@ -361,8 +378,26 @@ impl Grid {
         }
     }
 
+    /// Dawka wtrysku na ten krok [kg]: część dawki na cykl proporcjonalna do
+    /// kąta, o jaki wał obrócił się w kroku, względem szerokości okna kąta
+    /// reguły — w sumie na całe okno dokładnie `dose_g`, niezależnie od
+    /// obrotów. Reguła bez okna kąta wału: dawka rozłożona na 0,1 s.
+    fn dose_this_step(&self, rule: &AutomationRule, dose_g: f32, dt: f32) -> Option<f64> {
+        let dose = dose_g as f64 * 1e-3;
+        if let (Sensor::BodyAngle { body, period_deg }, ThresholdMode::Window { from, to }) = (rule.sensor, rule.mode) {
+            let period = period_deg.max(1.0);
+            let width = if from <= to { to - from } else { period - from + to };
+            let omega_deg = self.rotating_bodies.get(body).map(|b| b.angular_vel.abs().to_degrees()).unwrap_or(0.0);
+            if width > 0.0 {
+                return Some(dose * (omega_deg * dt / width).min(1.0) as f64);
+            }
+        }
+        Some(dose * (dt / 0.1).min(1.0) as f64)
+    }
+
     /// Wtrysk: paliwo ciekłe z sąsiedniej komórki → krople w sąsiednim gazie.
-    fn inject_fuel(&mut self, x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32, dt: f32) {
+    /// `cap` — najwięcej paliwa w tym kroku [kg] (dawka; None — tylko dysza).
+    fn inject_fuel(&mut self, x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32, dt: f32, cap: Option<f64>) {
         const DISCHARGE_COEFFICIENT: f64 = 0.7;
         let (xi, yi) = (x as isize, y as isize);
         let mut supply = None;
@@ -404,7 +439,7 @@ impl Grid {
         let mdot = DISCHARGE_COEFFICIENT * area * (2.0 * rho_l * dp).sqrt();
         let v = combustion::CELL_VOLUME_M3 as f64;
         let available = self.fuel_fraction[s].max(0.0) as f64 * rho_l * v;
-        let m = (mdot * dt as f64).min(available);
+        let m = (mdot * dt as f64).min(available).min(cap.unwrap_or(f64::INFINITY));
         if m <= 0.0 {
             return;
         }

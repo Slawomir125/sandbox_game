@@ -18,6 +18,7 @@ use crate::simulation::species::{self, Species};
 use crate::world::grid::{Grid, ViewMode};
 
 mod popups;
+mod program_win;
 use popups::Popup;
 #[cfg(test)]
 use popups::PopupTarget;
@@ -180,6 +181,8 @@ struct AutoState {
     fan_speed: f32,
     nozzle_mm2: f32,
     rail_bar: f32,
+    /// Dawka wtrysku na cykl [g] (0 — wtrysk ciągły w oknie).
+    dose_g: f32,
     motor_rpm: f32,
     motor_torque: f32,
     gate: bool,
@@ -251,6 +254,8 @@ pub(crate) struct App {
     popups: Vec<Popup>,
     /// Przeciągane okienko: (indeks, przesunięcie kursora w okienku).
     pub(crate) popup_drag: Option<(usize, f32, f32)>,
+    /// Okno programu tekstowego automatyki.
+    pub(crate) program: program_win::ProgramWin,
     /// Rozmiar okna [px] (ostatnia klatka).
     pub(crate) win: (f32, f32),
 }
@@ -312,6 +317,7 @@ impl App {
                 fan_speed: 5.0,
                 nozzle_mm2: 1.0,
                 rail_bar: 3.0,
+                dose_g: 0.0,
                 motor_rpm: 60.0,
                 motor_torque: 20000.0,
                 gate: false,
@@ -344,6 +350,7 @@ impl App {
             inspect: false,
             popups: Vec::new(),
             popup_drag: None,
+            program: Default::default(),
             win: (1280.0, 720.0),
         }
     }
@@ -794,6 +801,9 @@ impl App {
     /// Pojedynczy klik LPM w świecie (narzędzia zakładek).
     pub(crate) fn world_press(&mut self) {
         let Some((fx, fy)) = self.cursor_world else { return };
+        if self.program_pick(fx, fy) {
+            return;
+        }
         if self.inspect {
             let (ww, wh) = self.win;
             self.inspect_at(fx, fy, ww, wh);
@@ -1060,7 +1070,7 @@ impl App {
                             self.warn("CLICK AN INJECTOR CELL");
                             return;
                         }
-                        Actuator::Injector { x: cx, y: cy, nozzle_area_mm2: a.nozzle_mm2, rail_pressure_bar: a.rail_bar }
+                        Actuator::Injector { x: cx, y: cy, nozzle_area_mm2: a.nozzle_mm2, rail_pressure_bar: a.rail_bar, dose_g: a.dose_g }
                     }
                     ActKind::Heater => Actuator::Heater { x: cx, y: cy, radius: self.brush.radius.max(0), power_watts: a.heater_kw * 1000.0 },
                     ActKind::Fan => {
@@ -1671,6 +1681,13 @@ impl App {
     }
 
     fn panel_auto(&mut self, ui: &mut ImUi) {
+        if ui.button(if self.program.open { "PROGRAM (TEXT) - OPEN" } else { "PROGRAM (TEXT)" }, self.program.open) {
+            if self.program.open {
+                self.program.open = false;
+            } else {
+                self.open_program();
+            }
+        }
         self.target_rpm_ui(ui);
         if let Some(k) = self.selected_rule.filter(|&k| k < self.grid.automation_rules().len()) {
             self.panel_rule_edit(ui, k);
@@ -1723,6 +1740,8 @@ impl App {
                 ui.slider("NOZZLE AREA", &mut self.auto.nozzle_mm2, 0.01, 20.0, true, &format!("{n:.2} MM2"));
                 let r = self.auto.rail_bar;
                 ui.slider("FUEL PRESSURE", &mut self.auto.rail_bar, 0.2, 2000.0, true, &format!("{r:.1} BAR"));
+                let d = self.auto.dose_g;
+                ui.slider("DOSE PER CYCLE", &mut self.auto.dose_g, 0.0, 20.0, false, &dose_label(d));
             }
             ActKind::Heater => {
                 let k = self.auto.heater_kw;
@@ -1848,10 +1867,11 @@ impl App {
             }
         }
         match &mut r.actuator {
-            Actuator::Injector { nozzle_area_mm2, rail_pressure_bar, .. } => {
-                let (n, rb) = (*nozzle_area_mm2, *rail_pressure_bar);
+            Actuator::Injector { nozzle_area_mm2, rail_pressure_bar, dose_g, .. } => {
+                let (n, rb, d) = (*nozzle_area_mm2, *rail_pressure_bar, *dose_g);
                 ui.slider("NOZZLE AREA", nozzle_area_mm2, 0.01, 20.0, true, &format!("{n:.2} MM2"));
                 ui.slider("FUEL PRESSURE", rail_pressure_bar, 0.2, 2000.0, true, &format!("{rb:.1} BAR"));
+                ui.slider("DOSE PER CYCLE", dose_g, 0.0, 20.0, false, &dose_label(d));
             }
             Actuator::Heater { power_watts, .. } => {
                 let mut kw = *power_watts / 1000.0;
@@ -2270,6 +2290,11 @@ impl App {
     }
 }
 
+/// Opis dawki wtrysku: 0 = wtrysk ciągły przez okno (dawka maleje z obrotami).
+fn dose_label(d: f32) -> String {
+    if d <= 0.0 { "OFF - FLOW WHILE OPEN".to_string() } else { format!("{d:.2} G") }
+}
+
 fn sensor_desc(s: &Sensor) -> String {
     match *s {
         Sensor::Temperature { x, y } => format!("T@{x},{y}"),
@@ -2500,6 +2525,44 @@ mod tests {
         app.key(K::Escape, None);
         assert_eq!(app.menu, None);
         assert!(!app.quit);
+    }
+
+    /// Okno programu: klik w pole edycji, klik w świat dopisuje współrzędne,
+    /// linia CYL po Enter dodaje cały cylinder (4 reguły); błąd składni
+    /// zostawia tekst do poprawienia.
+    #[test]
+    fn program_window_adds_a_cylinder_from_one_line() {
+        let mut app = App::new();
+        app.load_engine(false);
+        app.menu = None;
+        let n0 = app.grid.automation_rules().len();
+        app.open_program();
+        let (ww, wh) = (1280.0, 720.0);
+        let mut v = Vec::new();
+        app.draw_program(&mut v, ww, wh);
+        // Klik wewnątrz okna jest zużyty (nie trafia w świat ani panel).
+        assert!(app.program_press(PANEL_WIDTH_PX + 60.0, wh * 0.7, ww, wh));
+        app.program_press_new_line_for_test();
+        app.draw_program(&mut v, ww, wh);
+        assert!(app.ui.edit.is_some(), "new line field focused");
+        app.ui.edit.as_mut().unwrap().1 = "CYL OTTO SHAFT 0 PHASE 360 IN".into();
+        // Klik w świat wstawia X,Y komórki pod kursorem.
+        app.cursor_world = Some((113.0, 146.0));
+        app.world_press();
+        assert_eq!(app.ui.edit.as_ref().unwrap().1, "CYL OTTO SHAFT 0 PHASE 360 IN 113,146");
+        app.ui.edit.as_mut().unwrap().1.push_str(" EX 125,146 INJ 112,125 PLUG 120,146 MAXRPM 250");
+        app.key(winit::keyboard::KeyCode::Enter, None);
+        app.draw_program(&mut v, ww, wh);
+        assert_eq!(app.grid.automation_rules().len(), n0 + 4, "CYL adds four rules");
+        // Błąd składni: nic nie dodaje, tekst wraca do pola.
+        app.program_press_new_line_for_test();
+        app.draw_program(&mut v, ww, wh);
+        app.ui.edit.as_mut().unwrap().1 = "RPM#0<40 MOTOR J0".into();
+        app.key(winit::keyboard::KeyCode::Enter, None);
+        app.draw_program(&mut v, ww, wh);
+        assert_eq!(app.grid.automation_rules().len(), n0 + 4);
+        app.draw_program(&mut v, ww, wh); // następna klatka: tekst wraca do pola
+        assert_eq!(app.ui.edit.as_ref().map(|e| e.1.as_str()), Some("RPM#0<40 MOTOR J0"), "text kept for fixing");
     }
 
     #[test]
@@ -2800,6 +2863,18 @@ const GUIDE: &[(&str, &[&str])] = &[
             "WATER PUMP: A MOTOR-DRIVEN PISTON SITS DIRECTLY ON THE WATER. GOING UP IT SUCKS WATER THROUGH THE INLET CHECK VALVE, GOING DOWN IT PUSHES WATER OUT THROUGH THE OUTLET CHECK VALVE UP TO THE TOP TANK.",
             "WATER WHEEL: A FLUME POURS WATER FROM THE TOP TANK INTO THE BUCKETS ON THE RIGHT SIDE OF A WOODEN WHEEL. THE WEIGHT OF THE WATER TURNS IT; THE BUCKETS EMPTY AT THE BOTTOM INTO THE BASIN.",
             "LIQUIDS FOLLOW PRESSURE: AIR PRESSURE PUSHES WATER, SUCTION LIFTS IT, CONNECTED TANKS LEVEL OUT. CHECK VALVES WORK FOR WATER TOO. BODIES DISPLACE WATER: A PISTON PUSHES IT, WOOD FLOATS, WATER FLOWS IN BEHIND A BODY THAT MOVES OUT.",
+        ],
+    ),
+    (
+        "PROGRAM YOUR ENGINE AS TEXT",
+        &[
+            "AUTO TAB > PROGRAM (TEXT) OPENS A WINDOW WITH ALL RULES AS LINES. CLICK A LINE TO EDIT IT, ENTER APPLIES, AN EMPTY LINE DELETES IT.",
+            "ONE LINE = ONE RULE:  ANG720#0 700-200 : VALVE 61,192   (ANGLE OF BODY 0 IN A 720 DEG CYCLE, WINDOW 700-200, OPENS THE VALVE AT 61,192).",
+            "AND ADDS A SECOND CONDITION:  ANG720#0 10-160 AND RPM#0<300 : INJECT 45,191 NOZ 16 DOSE 6G",
+            "A WHOLE CYLINDER IN ONE LINE:  CYL OTTO SHAFT 0 PHASE 0 IN X,Y EX X,Y INJ X,Y DOSE 6G PLUG X,Y MAXRPM 300  (DIESEL: GLOW X,Y INSTEAD OF PLUG).",
+            "STARTER IN ONE LINE:  STARTER J0 SHAFT 0 60RPM 20000NM.  MORE CYLINDERS: THE SAME CYL LINE WITH THE OTHER PARTS AND PHASE +180 / +360 / +540.",
+            "WHILE TYPING, CLICK THE WORLD: THE CELL X,Y (OR THE BODY NUMBER) IS INSERTED. SHOW SYNTAX IN THE WINDOW LISTS ALL SENSORS AND ACTUATORS.",
+            "INJECTOR DOSE: WITH DOSE (G PER CYCLE) THE INJECTOR GIVES THE SAME FUEL AT ANY RPM (LIKE AN INJECTION PUMP). WITHOUT IT, IT SPRAYS WHILE THE WINDOW IS OPEN - LESS FUEL PER CYCLE AT HIGH RPM. THE NOZZLE MUST BE BIG ENOUGH TO DELIVER THE DOSE IN THE WINDOW.",
         ],
     ),
     (
