@@ -1,6 +1,7 @@
 //! Automatyka: odczyt czujników i sterowanie siłownikami.
 
 use super::*;
+use crate::simulation::automation::{Gate, ThresholdMode};
 
 /// Najwyższa temperatura elementu grzejnego (świeca żarowa, grzałka) [K].
 pub const HEATER_MAX_T: f32 = 1300.0;
@@ -23,6 +24,84 @@ impl Grid {
     /// Edycja istniejącej reguły (UI — strojenie progów i okien na żywo).
     pub fn automation_rule_mut(&mut self, idx: usize) -> Option<&mut AutomationRule> {
         self.automation_rules.get_mut(idx)
+    }
+
+    /// Bryły sprzężone z `body` włączonymi przekładniami (łańcuch, pasek,
+    /// zębatka) wraz z przełożeniem |ω_b| / |ω_body|; `body` z 1,0.
+    fn rpm_linked_bodies(&self, body: usize) -> Vec<(usize, f32)> {
+        use crate::simulation::joints::JointKind;
+        let mut out = vec![(body, 1.0f32)];
+        let mut k = 0;
+        while k < out.len() {
+            let (b, f) = out[k];
+            for j in &self.joints {
+                let JointKind::Gear { ratio, engaged: true, .. } = j.kind else { continue };
+                let Some(a) = j.body_a else { continue };
+                let r = ratio.abs().max(1e-6);
+                let next = if a == b { Some((j.body_b, f * r)) } else if j.body_b == b { Some((a, f / r)) } else { None };
+                if let Some((n, fr)) = next {
+                    if !out.iter().any(|&(o, _)| o == n) {
+                        out.push((n, fr));
+                    }
+                }
+            }
+            k += 1;
+        }
+        out
+    }
+
+    /// Bramka ograniczenia obrotów: „RPM bryły `b` poniżej progu”.
+    fn is_rpm_limit_gate(g: &Gate, b: usize) -> bool {
+        matches!(g.sensor, Sensor::BodyRpm { body } if body == b) && matches!(g.mode, ThresholdMode::ActivateBelow)
+    }
+
+    /// Docelowe obroty wału `body` [obr/min]: próg pierwszej bramki
+    /// „RPM poniżej” tej bryły albo bryły z nią sprzężonej (przeliczony
+    /// przez przełożenie). None — wał nie ma ograniczenia obrotów.
+    pub fn rpm_limit(&self, body: usize) -> Option<f32> {
+        let linked = self.rpm_linked_bodies(body);
+        self.automation_rules.iter().find_map(|r| {
+            let g = r.gate?;
+            linked.iter().find(|&&(b, _)| Self::is_rpm_limit_gate(&g, b)).map(|&(_, f)| g.threshold / f)
+        })
+    }
+
+    /// Ustawia docelowe obroty wału: progi wszystkich bramek „RPM poniżej”
+    /// bryły `body` i brył z nią sprzężonych (przez przełożenie). Zwraca
+    /// liczbę zmienionych reguł.
+    pub fn set_rpm_limit(&mut self, body: usize, rpm: f32) -> usize {
+        let linked = self.rpm_linked_bodies(body);
+        let mut n = 0;
+        for r in &mut self.automation_rules {
+            let Some(g) = r.gate.as_mut() else { continue };
+            if let Some(&(_, f)) = linked.iter().find(|&&(b, _)| Self::is_rpm_limit_gate(g, b)) {
+                g.threshold = rpm * f;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Dodaje ograniczenie obrotów do silnika gracza: reguły wtrysku
+    /// sterowane kątem wału `body` (lub wału z nim sprzężonego) bez bramki
+    /// dostają bramkę „RPM tego wału poniżej `rpm`”. Zwraca liczbę reguł
+    /// (`apply` = false — tylko liczy, nic nie zmienia).
+    pub fn add_rpm_limit(&mut self, body: usize, rpm: f32, apply: bool) -> usize {
+        let linked = self.rpm_linked_bodies(body);
+        let mut n = 0;
+        for r in &mut self.automation_rules {
+            if r.gate.is_some() || !matches!(r.actuator, Actuator::Injector { .. }) {
+                continue;
+            }
+            let Sensor::BodyAngle { body: b, .. } = r.sensor else { continue };
+            if let Some(&(_, f)) = linked.iter().find(|&&(l, _)| l == b) {
+                if apply {
+                    r.gate = Some(Gate { sensor: Sensor::BodyRpm { body: b }, threshold: rpm * f, mode: ThresholdMode::ActivateBelow });
+                }
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Bieżąca wartość czujnika (podgląd w UI).

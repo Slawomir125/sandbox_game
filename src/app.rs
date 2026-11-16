@@ -413,7 +413,7 @@ impl App {
     pub(crate) fn load_arg(&mut self, arg: &str) {
         match arg {
             "otto" => self.load_engine(false),
-            "inline4" | "clutch" | "v2" | "compressor" | "steam" | "windmill" | "pump" | "wheel" | "turbine" | "pneumatic" | "governor" | "double" => self.load_demo(arg),
+            "inline4" | "clutch" | "v2" | "boxer" | "compressor" | "windmill" | "pump" | "wheel" | "pneumatic" => self.load_demo(arg),
             "gears" => {
                 let (g, cam) = scenes::mechanisms_demo();
                 self.set_world(g, cam);
@@ -442,17 +442,11 @@ impl App {
             self.say("WINDMILL: FANS BLOW ON THE LOWER BLADES, BELT X4 TO THE WORK WHEEL");
             return;
         }
-        if which == "turbine" || which == "pneumatic" {
-            let (g, cam, msg) = if which == "turbine" {
-                let (g, cam) = scenes::turbine_demo();
-                (g, cam, "STEAM TURBINE: BOILER HEATERS HOLD 3 BAR, A WIDE DUCT BLOWS STEAM ON THE LOWER BLADES, BELT 1:2")
-            } else {
-                let (g, cam) = scenes::pneumatic_actuator_demo();
-                (g, cam, "PNEUMATIC ACTUATOR: AIR LIFTS THE WEIGHT UNTIL THE POSITION SENSOR CLOSES THE VALVE, EXHAUST AT 6 S")
-            };
+        if which == "pneumatic" {
+            let (g, cam) = scenes::pneumatic_actuator_demo();
             self.set_world(g, cam);
             self.show_joints = true;
-            self.say(msg);
+            self.say("PNEUMATIC ACTUATOR: AIR LIFTS THE WEIGHT UNTIL THE POSITION SENSOR CLOSES THE VALVE, EXHAUST AT 6 S");
             return;
         }
         if which == "wheel" {
@@ -473,9 +467,7 @@ impl App {
             "inline4" => (scenes::engine_inline4(), "INLINE-4: FOUR CYLINDERS ON A CHAINED CRANKSHAFT, FIRING ORDER 1-3-4-2"),
             "v2" => (scenes::engine_v2(), "V2 (90 DEG L-TWIN): VERTICAL + HORIZONTAL CYLINDER ON ONE CRANK PIN"),
             "compressor" => (scenes::engine_compressor(), "ENGINE + AIR COMPRESSOR: BELT 2:1, CHECK VALVES, CLUTCH WHEN RPM > 200 AND TANK < 4 BAR"),
-            "steam" => (scenes::steam_engine(), "STEAM ENGINE: BOILER HEATER ON BELOW 5 BAR, STEAM CUT-OFF AT 70 DEG"),
-            "double" => (scenes::steam_engine_double_acting(), "DOUBLE-ACTING STEAM ENGINE: STEAM PUSHES ABOVE AND BELOW THE PISTON, VALVES 180 DEG APART"),
-            "governor" => (scenes::steam_engine_governor(), "STEAM ENGINE + CENTRIFUGAL GOVERNOR: FLYWEIGHTS ON SPRING SLIDES CUT THE STEAM ABOVE ~100 RPM"),
+            "boxer" => (scenes::engine_boxer(), "BOXER: TWO OPPOSED CYLINDERS, CRANK PINS 180 DEG APART, FIRING EVERY 360 DEG"),
             _ => (scenes::engine_with_clutch(), "ENGINE + CLUTCH: BELT TO A LOADED WHEEL ENGAGES ABOVE 220 RPM"),
         };
         let fly = sc.flywheel;
@@ -1232,15 +1224,12 @@ impl App {
                 }
                 for (key, label) in [
                     ("v2", "DEMO: V2 ENGINE"),
-                    ("steam", "DEMO: STEAM ENGINE"),
+                    ("boxer", "DEMO: BOXER ENGINE"),
                     ("compressor", "DEMO: ENGINE + AIR COMPRESSOR"),
                     ("windmill", "DEMO: WINDMILL"),
                     ("pump", "DEMO: WATER PUMP"),
                     ("wheel", "DEMO: WATER WHEEL"),
-                    ("turbine", "DEMO: STEAM TURBINE"),
-                    ("double", "DEMO: DOUBLE-ACTING STEAM ENGINE"),
                     ("pneumatic", "DEMO: PNEUMATIC ACTUATOR"),
-                    ("governor", "DEMO: CENTRIFUGAL GOVERNOR"),
                 ] {
                     if ui.button(label, false) {
                         self.load_demo(key);
@@ -1431,6 +1420,7 @@ impl App {
             BodyTool::Delete => ui.text("CLICK A BODY TO DELETE IT", COL_DIM),
         }
         if let Some(b) = self.selected_body.filter(|&b| b < self.grid.rotating_body_count()) {
+            self.target_rpm_ui(ui);
             ui.heading(&format!("BODY {b}"));
             if let Some((x, y, ang, w)) = self.grid.body_kinematics(b) {
                 ui.text(&format!("MASS {:.1} KG", self.grid.body_mass_kg(b)), COL_TEXT);
@@ -1653,7 +1643,35 @@ impl App {
         }
     }
 
+    /// Sterowanie obrotami wybranego wału: suwak docelowych RPM (progi bramek
+    /// „RPM poniżej” jego reguł) albo przycisk dodający takie ograniczenie do
+    /// reguł wtrysku silnika gracza.
+    fn target_rpm_ui(&mut self, ui: &mut ImUi) {
+        let Some(b) = self.selected_body.filter(|&b| b < self.grid.rotating_body_count()) else { return };
+        match self.grid.rpm_limit(b) {
+            Some(mut rpm) => {
+                ui.heading("ENGINE SPEED");
+                let label = format!("{rpm:.0} RPM");
+                if ui.slider("TARGET RPM", &mut rpm, 100.0, 600.0, false, &label) {
+                    self.grid.set_rpm_limit(b, rpm.max(1.0));
+                }
+                ui.text("INJECTION SKIPS CYCLES ABOVE THE TARGET. TOO LOW + HEAVY LOAD = STALL (USE A HEAVIER FLYWHEEL)", COL_DIM);
+                ui.space(4.0);
+            }
+            None if self.grid.add_rpm_limit(b, 300.0, false) > 0 => {
+                ui.heading("ENGINE SPEED");
+                if ui.button("ADD SPEED LIMIT (300 RPM)", false) {
+                    let n = self.grid.add_rpm_limit(b, 300.0, true);
+                    self.say(format!("SPEED LIMIT ADDED TO {n} INJECTOR RULE(S) - MOVE TARGET RPM"));
+                }
+                ui.space(4.0);
+            }
+            None => {}
+        }
+    }
+
     fn panel_auto(&mut self, ui: &mut ImUi) {
+        self.target_rpm_ui(ui);
         if let Some(k) = self.selected_rule.filter(|&k| k < self.grid.automation_rules().len()) {
             self.panel_rule_edit(ui, k);
             ui.space(4.0);
@@ -1934,7 +1952,7 @@ impl App {
         if ui.button("ENGINE DRIVING A MACHINE", false) {
             self.load_demo("clutch");
         }
-        for (key, label) in [("v2", "V2 ENGINE"), ("steam", "STEAM ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL"), ("pump", "WATER PUMP"), ("wheel", "WATER WHEEL"), ("turbine", "STEAM TURBINE"), ("double", "DOUBLE-ACTING STEAM"), ("pneumatic", "PNEUMATIC ACTUATOR"), ("governor", "CENTRIFUGAL GOVERNOR")] {
+        for (key, label) in [("v2", "V2 ENGINE"), ("boxer", "BOXER ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL"), ("pump", "WATER PUMP"), ("wheel", "WATER WHEEL"), ("pneumatic", "PNEUMATIC ACTUATOR")] {
             if ui.button(label, false) {
                 self.load_demo(key);
             }
@@ -2489,6 +2507,8 @@ mod tests {
         let mut app = App::new();
         app.load_engine(false);
         app.menu = None;
+        // Bez zaznaczonej bryły (inaczej nad edytorem stoi suwak TARGET RPM).
+        app.selected_body = None;
         // Wybór reguły zaworu dolotowego i zmiana okna "FROM" wpisaną liczbą.
         let k = app.grid.automation_rules().iter().position(|r| matches!(r.mode, ThresholdMode::Window { .. }) && matches!(r.actuator, Actuator::Valve { .. })).unwrap();
         app.tab = Tab::Auto;
@@ -2770,10 +2790,10 @@ const GUIDE: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "MORE DEMOS: V2, STEAM, COMPRESSOR, WINDMILL, PUMP, WATER WHEEL",
+        "MORE DEMOS: V2, BOXER, COMPRESSOR, WINDMILL, PUMP, WATER WHEEL",
         &[
             "V2: TWO CYLINDERS AT 90 DEG ON ONE CRANK PIN (VERTICAL + HORIZONTAL). THE SECOND CYLINDER'S TIMING WINDOWS ARE SHIFTED BY 270 DEG.",
-            "STEAM ENGINE: NO FUEL - A WATER BOILER, HEATERS AT THE WATER SURFACE SWITCHED BY A PRESSURE RULE, A STEAM PIPE TO THE INTAKE. INTAKE OPEN 0-70 DEG (CUT-OFF), EXHAUST 180-350 DEG, EVERY REVOLUTION.",
+            "BOXER: TWO HORIZONTAL CYLINDERS FACING EACH OTHER ACROSS THE SHAFT. THE RODS GO TO TWO PINS ON OPPOSITE SIDES OF THE FLYWHEEL (180 DEG APART), SO THE PISTONS MOVE IN MIRROR AND SHAKE LESS. TIMING OF THE SECOND CYLINDER SHIFTED BY 360 DEG: ONE FIRES EVERY REVOLUTION.",
             "AIR COMPRESSOR: A SECOND CYLINDER WITHOUT FUEL, DRIVEN BY THE ENGINE THROUGH A 2:1 BELT AND A CLUTCH RULE. NO TIMING RULES: TWO CHECK VALVES (INTAKE LETS AIR DOWN INTO THE CYLINDER, OUTLET LETS IT UP INTO THE TANK) OPEN BY THEMSELVES.",
             "CHECK VALVE (MAT TAB, CHECK): GAS FLOWS ONE WAY ONLY. R ROTATES THE DIRECTION BEFORE PAINTING; THE LIGHT EDGE IS THE OUTLET. OPENS AT +0.01 BAR, CLOSES ON BACKFLOW.",
             "WINDMILL: A FAN ACTUATOR BLOWS THROUGH A DUCT ONTO A BLADED ROTOR; A 1:4 BELT SPEEDS UP THE WORK PULLEY.",
@@ -2783,13 +2803,12 @@ const GUIDE: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "MORE MACHINES: TURBINE, DOUBLE ACTION, PNEUMATICS, GOVERNOR",
+        "MORE MACHINES: PNEUMATICS, GOVERNOR, SPEED CONTROL",
         &[
-            "STEAM TURBINE: A BOILER (WATER + HEATERS AT THE SURFACE, PRESSURE RULE) AND A VALVE INTO A WIDE DUCT AIMED AT THE LOWER BLADES OF A LIGHT ROTOR ON A JOINT. KEEP THE DUCT WIDE (8+ CELLS): A 1-2 CELL JET FADES AFTER A FEW CELLS. LEAVE A 2-CELL GAP BETWEEN THE BLADE TIPS AND ANY WALL.",
-            "DOUBLE-ACTING CYLINDER: CLOSE THE BOTTOM OF THE CYLINDER (THE CONNECTING ROD IS A JOINT, IT NEEDS NO HOLE). ADD AN INTAKE AND AN EXHAUST VALVE NEAR THE BOTTOM AND COPY THE TOP TIMING RULES SHIFTED BY 180 DEG. IT USES TWICE THE STEAM - GIVE THE BOILER MORE HEATERS.",
+            "TARGET RPM: SELECT THE FLYWHEEL (BODY TAB, SELECT) AND MOVE THE TARGET RPM SLIDER. IT SETS EVERY 'RPM BELOW' GATE OF THAT SHAFT (AND OF SHAFTS CHAINED TO IT). NO GATE YET? PRESS ADD SPEED LIMIT: IT GATES THE INJECTOR RULES OF THAT SHAFT.",
             "PNEUMATIC ACTUATOR: AIR TANK -> VALVE -> CYLINDER WITH A PISTON ON A SLIDE JOINT. RULE: VALVE OPEN WHILE THE PISTON IS BELOW THE TOP (SENSOR POS Y), GATED BY TIME. A SECOND VALVE TO THE OPEN AIR LETS THE LOAD DOWN.",
             "CENTRIFUGAL GOVERNOR: A DISK DRIVEN BY A BELT FROM THE SHAFT, TWO WEIGHTS ON SLIDE JOINTS POINTING OUT FROM THE DISK (BODY-TO-BODY), EACH PULLED IN BY A SPRING. FASTER = WEIGHTS FURTHER OUT.",
-            "SENSOR JOINT LEN (AUTO TAB): CLICK NEAR A SLIDE OR SPRING JOINT; THE VALUE IS THE DISTANCE BETWEEN ITS TWO ENDS IN CELLS. GOVERNOR: GATE THE STEAM INTAKE RULE WITH JOINT LEN BELOW ~3 CELLS.",
+            "SENSOR JOINT LEN (AUTO TAB): CLICK NEAR A SLIDE OR SPRING JOINT; THE VALUE IS THE DISTANCE BETWEEN ITS TWO ENDS IN CELLS. GOVERNOR: GATE THE INJECTOR RULE WITH JOINT LEN BELOW ~3 CELLS.",
         ],
     ),
     (

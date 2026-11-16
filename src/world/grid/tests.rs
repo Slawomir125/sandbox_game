@@ -3194,6 +3194,91 @@ fn accept_v2_runs() {
     assert!(mean > 100.0, "runs without starter: {mean}");
 }
 
+/// Bokser: dwa przeciwległe cylindry, oba zapalają na przemian, wał kręci
+/// się bez rozrusznika.
+#[test]
+#[ignore]
+fn accept_boxer_runs() {
+    let mut sc = crate::scenes::engine_boxer();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let (mut fires, mut hot) = ([0usize; 2], [false; 2]);
+    let mut tail = Vec::new();
+    for t in 0..900 {
+        g.step(1.0 / 60.0);
+        for (k, (x0, x1, y0, y1)) in [(65usize, 101usize, 190usize, 210usize), (140, 176, 190, 210)].into_iter().enumerate() {
+            let h = max_t_in(g, x0, x1, y0, y1) > 1800.0;
+            if h && !hot[k] { fires[k] += 1; }
+            hot[k] = h;
+        }
+        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        if t >= 600 { tail.push(rpm); }
+        if t % 150 == 149 { println!("t={t} rpm={rpm:.0} fires={fires:?}"); }
+    }
+    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+    println!("boxer fires {fires:?} tail rpm {mean:.0}");
+    assert!(fires[0] >= 3 && fires[1] >= 3, "both cylinders fire: {fires:?}");
+    assert!(mean > 100.0, "runs without starter: {mean}");
+}
+
+/// Suwak docelowych obrotów: obniżenie progu bramek RPM zwalnia silnik.
+#[test]
+#[ignore]
+fn accept_target_rpm_slows_engine() {
+    let mut sc = crate::scenes::engine_otto();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let rpm_of = |g: &Grid| g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+    let mut fast = Vec::new();
+    let mut slow = Vec::new();
+    for t in 0..1500 {
+        if t == 750 {
+            assert!(g.set_rpm_limit(sc.flywheel, 200.0) > 0);
+        }
+        g.step(1.0 / 60.0);
+        let rpm = rpm_of(g);
+        if (450..750).contains(&t) { fast.push(rpm); }
+        if t >= 1200 { slow.push(rpm); }
+        if t % 150 == 149 { println!("t={t} rpm={rpm:.0}"); }
+    }
+    let (f, s) = (fast.iter().sum::<f32>() / fast.len() as f32, slow.iter().sum::<f32>() / slow.len() as f32);
+    println!("target 300: {f:.0} rpm, target 200: {s:.0} rpm");
+    assert!(f > 250.0, "runs near the default target: {f}");
+    // Regulator „hit-and-miss” (pomija cały cykl wtrysku) trzyma średnią
+    // trochę powyżej progu; poniżej ~170 obr/min lekkie koło przy 600 N·m
+    // obciążenia nie przeciąga przez sprężanie i silnik gaśnie.
+    assert!(s < 0.85 * f && s > 170.0, "slows down to the new target but keeps running: {s} vs {f}");
+}
+
+/// Docelowe obroty: odczyt i zmiana progów bramek RPM, także przez łańcuch
+/// wału (rzędowa czwórka: cztery koła, każde z własną bramką), oraz
+/// dodanie ograniczenia do reguł wtrysku silnika gracza.
+#[test]
+fn target_rpm_sets_rpm_gates_through_chained_shafts() {
+    let mut sc = crate::scenes::engine_inline4();
+    let g = &mut sc.grid;
+    assert_eq!(g.rpm_limit(sc.flywheel), Some(300.0));
+    assert_eq!(g.set_rpm_limit(sc.flywheel, 180.0), 4, "all four cylinders' injector gates");
+    let gates: Vec<f32> = g.automation_rules().iter().filter_map(|r| r.gate).filter(|g| matches!(g.sensor, Sensor::BodyRpm { .. })).map(|g| g.threshold).collect();
+    assert_eq!(gates, vec![180.0; 4]);
+    // Starter (reguła na czujniku RPM, nie bramka) bez zmian.
+    assert_eq!(g.automation_rules()[sc.starter_rule].threshold, 40.0);
+
+    // Silnik gracza bez bramki: przycisk dodaje ją do reguł wtrysku.
+    for r in 0..g.automation_rules().len() {
+        if let Some(rule) = g.automation_rule_mut(r) {
+            if matches!(rule.gate, Some(crate::simulation::automation::Gate { sensor: Sensor::BodyRpm { .. }, .. })) {
+                rule.gate = None;
+            }
+        }
+    }
+    assert_eq!(g.rpm_limit(sc.flywheel), None);
+    assert_eq!(g.add_rpm_limit(sc.flywheel, 250.0, false), 4);
+    assert_eq!(g.rpm_limit(sc.flywheel), None, "dry run changes nothing");
+    assert_eq!(g.add_rpm_limit(sc.flywheel, 250.0, true), 4);
+    assert_eq!(g.rpm_limit(sc.flywheel), Some(250.0));
+}
+
 /// Sprężarka: silnik przez sprzęgło pompuje powietrze do zbiornika.
 #[test]
 #[ignore]
@@ -3219,25 +3304,6 @@ fn accept_compressor_fills_tank() {
     assert!(rpm > 150.0, "engine survives the compressor load: {rpm:.0} rpm");
 }
 
-/// Maszyna parowa: pracuje na parze z kotła po wyłączeniu rozruchu.
-#[test]
-#[ignore]
-fn accept_steam_engine_runs() {
-    let mut sc = crate::scenes::steam_engine();
-    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
-    let g = &mut sc.grid;
-    let mut tail = Vec::new();
-    for t in 0..900 {
-        g.step(1.0 / 60.0);
-        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
-        if t >= 600 { tail.push(rpm); }
-        if t % 150 == 149 { println!("t={t} rpm={rpm:.0} boiler {:.2} bar", g.absolute_pressure_at(80, 50) / 1e5); }
-    }
-    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
-    let min = tail.iter().copied().fold(f32::MAX, f32::min);
-    println!("steam tail rpm mean {mean:.0} min {min:.0}");
-    assert!(mean > 50.0 && min > 20.0, "steam keeps the engine running: mean {mean}, min {min}");
-}
 
 /// Wiatrak: dmuchawa rozkręca wirnik, pasek ×4 kręci kołem roboczym.
 #[test]
@@ -3512,30 +3578,6 @@ fn wooden_blocks_of_any_shape_settle_at_the_surface() {
     }
 }
 
-/// Turbina parowa: strumień pary z kotła rozpędza wirnik, pasek przenosi
-/// obroty (1:2). Szeroki kanał zużywa więcej pary, niż dają grzałki — kocioł
-/// pracuje przy ~1,2 bar.
-#[test]
-#[ignore]
-fn accept_turbine_spins() {
-    let (mut g, _) = crate::scenes::turbine_demo();
-    let mut rpm_end = 0.0f32;
-    for t in 0..600 {
-        g.step(1.0 / 60.0);
-        let rpm = omega(&g, 0).abs() * 60.0 / std::f32::consts::TAU;
-        if t >= 480 {
-            rpm_end += rpm / 120.0;
-        }
-        if t % 60 == 0 {
-            println!("t={}s rotor {rpm:.0} rpm, boiler {:.2} bar, jet {:.0} m/s", t / 60, g.absolute_pressure_at(45, 60) / 1e5, g.velocity_at(140, 63).0);
-        }
-    }
-    let (wr, wp) = (omega(&g, 0), omega(&g, 1));
-    println!("rotor {rpm_end:.0} rpm (last 2 s), boiler {:.2} bar", g.absolute_pressure_at(45, 60) / 1e5);
-    assert!(rpm_end > 5.0, "steam spins the rotor up: {rpm_end} rpm");
-    assert!(g.absolute_pressure_at(45, 60) > 1.1e5, "the boiler still raises steam above atmospheric: {}", g.absolute_pressure_at(45, 60));
-    assert!((wp - 0.5 * wr).abs() < 0.05 * wr.abs().max(0.1), "belt 1:2: {wr} vs {wp}");
-}
 
 
 
@@ -3573,74 +3615,7 @@ fn accept_pneumatic_actuator_lifts_and_lowers() {
 }
 
 
-/// Regulator odśrodkowy: maszyna parowa z regulatorem trzyma obroty po
-/// zmniejszeniu obciążenia, bez regulatora rozpędza się.
-#[test]
-#[ignore]
-fn accept_governor_holds_speed() {
-    use crate::simulation::automation::Sensor;
-    let run = |governed: bool| -> (f32, f32, f32) {
-        let sc = if governed { crate::scenes::steam_engine_governor() } else { crate::scenes::steam_engine() };
-        let mut g = sc.grid;
-        let slide = g.joints().len().saturating_sub(4);
-        let rpm = |g: &Grid| omega(g, sc.flywheel).abs() * 60.0 / std::f32::consts::TAU;
-        let (mut before, mut after, mut peak) = (0.0f32, 0.0f32, 0.0f32);
-        for t in 0..1500 {
-            if t == 900 {
-                // Obciążenie wału zmniejszone 3×.
-                g.set_joint_friction(sc.crank_joint, 330.0);
-            }
-            g.step(1.0 / 60.0);
-            let r = rpm(&g);
-            if (720..900).contains(&t) { before += r / 180.0; }
-            if (1320..1500).contains(&t) { after += r / 180.0; }
-            if t >= 900 { peak = peak.max(r); }
-            if t % 60 == 0 {
-                let len = if governed { g.sensor_value(&Sensor::JointLength { joint: slide }) } else { 0.0 };
-                println!("{} t={}s {r:.0} rpm slide {len:.2}", if governed { "GOV" } else { "RAW" }, t / 60);
-            }
-        }
-        (before, after, peak)
-    };
-    let (gb, ga, gp) = run(true);
-    let (rb, ra, rp) = run(false);
-    println!("governed {gb:.0} -> {ga:.0} rpm (peak {gp:.0}); raw {rb:.0} -> {ra:.0} rpm (peak {rp:.0})");
-    assert!(gb > 40.0, "the governed engine runs: {gb}");
-    assert!(ra > rb * 1.3, "without a governor the engine speeds up when unloaded: {rb} -> {ra}");
-    assert!(ga < gb * 1.2, "the governor holds the speed: {gb} -> {ga}");
-}
 
-/// Maszyna parowa dwustronnego działania: para pracuje także pod tłokiem
-/// (ciśnienie w dolnej komorze rośnie w suwie w górę), a przy ciężkim
-/// obciążeniu wału kręci się wyraźnie szybciej niż jednostronna.
-#[test]
-#[ignore]
-fn accept_double_acting_steam_engine() {
-    let run = |double: bool| -> (f32, f32) {
-        let sc = if double { crate::scenes::steam_engine_double_acting() } else { crate::scenes::steam_engine() };
-        let mut g = sc.grid;
-        // Ciężkie obciążenie wału (2,2× demo).
-        g.set_joint_friction(sc.crank_joint, 2200.0);
-        let (mut rpm_avg, mut p_low_max) = (0.0f32, 0.0f32);
-        for t in 0..900 {
-            g.step(1.0 / 60.0);
-            let rpm = omega(&g, sc.flywheel).abs() * 60.0 / std::f32::consts::TAU;
-            if t >= 600 {
-                rpm_avg += rpm / 300.0;
-                p_low_max = p_low_max.max(g.absolute_pressure_at(120, 179));
-            }
-            if t % 60 == 0 {
-                println!("{} t={}s {rpm:.0} rpm, below piston {:.2} bar, boiler {:.2} bar, above piston {:.2}", if double { "DBL" } else { "ONE" }, t / 60, g.absolute_pressure_at(120, 179) / 1e5, g.absolute_pressure_at(80, 50) / 1e5, g.absolute_pressure_at(120, 147) / 1e5);
-            }
-        }
-        (rpm_avg, p_low_max)
-    };
-    let (dr, dp) = run(true);
-    let (sr, _) = run(false);
-    println!("double-acting {dr:.0} rpm (max {:.2} bar below the piston), single-acting {sr:.0} rpm", dp / 1e5);
-    assert!(dp > 1.8e5, "steam works below the piston: {dp}");
-    assert!(dr > sr * 1.3, "double action pulls a heavy load faster: {dr} vs {sr}");
-}
 
 /// Diagnostyka: wydatek przez szczelinę w ściance zbiornika vs teoria
 /// izentropowa (poddźwiękowa / dławiona), Mach w gardle, wrażliwość na Δt.
@@ -3789,4 +3764,82 @@ fn diag_orifice_trace() {
             }
         }
     }
+}
+
+/// Diagnostyka: bokser przy wysokim docelowym RPM (DIAG_TARGET, domyślnie
+/// 650) — per cylinder i cykl 720°: zapłon (szczyt T w suwie pracy),
+/// ciśnienie w cylindrze przy otwarciu dolotu, cofanie się gazu w kanale
+/// dolotowym (najmniejsza prędkość wlotu) i najwięcej CO₂ w kanale.
+#[test]
+#[ignore]
+fn diag_boxer_high_rpm() {
+    let target: f32 = std::env::var("DIAG_TARGET").ok().and_then(|s| s.parse().ok()).unwrap_or(650.0);
+    let secs: f32 = std::env::var("DIAG_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(20.0);
+    let mut sc = crate::scenes::engine_boxer();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let fly = sc.flywheel;
+    let g = &mut sc.grid;
+    g.set_rpm_limit(fly, target);
+    if let Some(load) = std::env::var("DIAG_LOAD").ok().and_then(|s| s.parse::<f32>().ok()) {
+        g.set_joint_friction(sc.crank_joint, load);
+    }
+    // (faza GMP zapłonu, środek cylindra, komórka kanału dolotowego, znak wlotu)
+    let cyl = [(270.0f32, (80usize, 200usize), (57usize, 193usize), 1.0f32), (630.0, (160, 200), (183, 193), -1.0)];
+    #[derive(Default, Clone, Copy)]
+    struct Acc { peak_t: f32, p_ivo: f32, min_in: f32, co2: f32, prev_r: f32, n: usize, fires: usize, phi: f32, fuel_g: f32 }
+    let mut acc = [Acc { prev_r: -1.0, ..Default::default() }; 2];
+    let angle = Sensor::BodyAngle { body: fly, period_deg: 720.0 };
+    let steps = (secs * 60.0) as usize;
+    for t in 0..steps {
+        g.step(1.0 / 60.0);
+        let a = g.sensor_value(&angle);
+        let rpm = g.body_kinematics(fly).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        for (k, &(phase, (cx, cy), (dx, dy), s)) in cyl.iter().enumerate() {
+            let r = (a - phase + 360.0).rem_euclid(720.0); // 0 = GMP wydechu (początek dolotu ~700..)
+            let c = &mut acc[k];
+            if c.prev_r >= 0.0 && r < c.prev_r - 360.0 {
+                // nowy cykl: wypisz poprzedni
+                c.n += 1;
+                let fired = c.peak_t > 1800.0;
+                if fired { c.fires += 1; }
+                if t > 240 {
+                    println!("t={:5.2}s cyl{k} cyc{:3} rpm {rpm:4.0} {} peakT {:5.0} phi {:4.2} fuel {:5.1} g  min inflow {:6.1} m/s  duct CO2 {:4.1}%",
+                        t as f32 / 60.0, c.n, if fired { "FIRE" } else { "MISS" }, c.peak_t, c.phi, c.fuel_g, c.min_in, 100.0 * c.co2);
+                }
+                c.peak_t = 0.0; c.min_in = f32::MAX; c.co2 = 0.0; c.p_ivo = 0.0;
+            }
+            c.prev_r = r;
+            // r: dolot ~(−20..200)+360 → tu przesunięte o 360: dolot 340..560, praca 0..140 (720..860)
+            let rel = (r + 360.0).rem_euclid(720.0); // jak w regułach: 0/720 GMP wydechu, 360 GMP zapłonu
+            if (360.0..520.0).contains(&rel) {
+                c.peak_t = c.peak_t.max(max_t_in(g, cx - 18, cx + 18, cy - 10, cy + 10));
+            }
+            if (690.0..710.0).contains(&rel) {
+                c.p_ivo = g.absolute_pressure_at(cx, cy) / 1e5;
+            }
+            if (300.0..330.0).contains(&rel) {
+                // Skład ładunku tuż przed iskrą (cała przestrzeń gazu w cylindrze).
+                let (mut fuel, mut o2) = (0.0f32, 0.0f32);
+                for x in cx - 18..cx + 18 { for y in cy - 10..cy + 10 {
+                    let i = g.idx(x, y);
+                    if !g.gas_open(i) { continue; }
+                    fuel += g.gas[i][Species::Gasoline as usize] + g.gas[i][Species::GasolineMist as usize];
+                    o2 += g.gas[i][Species::O2 as usize];
+                } }
+                c.phi = if o2 > 0.0 { fuel / o2 * 3.51 } else { 0.0 };
+                c.fuel_g = fuel * 0.0025 * 1000.0;
+            }
+            if !(200.0..690.0).contains(&rel) {
+                let (u, _) = g.velocity_at(dx, dy);
+                c.min_in = c.min_in.min(s * u);
+                let tot: f32 = (0..crate::simulation::species::NS).map(|q| g.gas[g.idx(dx, dy)][q]).sum();
+                if tot > 0.0 { c.co2 = c.co2.max(g.gas[g.idx(dx, dy)][Species::CO2 as usize] / tot); }
+            }
+        }
+    }
+    println!("fires {} / {} cycles (cyl0), {} / {} (cyl1)", acc[0].fires, acc[0].n, acc[1].fires, acc[1].n);
+    let col = |x: usize| (83..191).filter(|&y| g.material_at(x, y) == Material::Gasoline).count();
+    let tank = (40..80).flat_map(|y| (100..140).map(move |x| (x, y))).filter(|&(x, y)| g.material_at(x, y) == Material::Gasoline).count();
+    let manifold: Vec<usize> = [50usize, 80, 110, 130, 160, 190].iter().map(|&x| (g.material_at(x, 82) == Material::Gasoline) as usize).collect();
+    println!("fuel: left drop {} / 108, right drop {} / 108, tank {tank}, manifold samples {manifold:?}", col(45), col(195));
 }
