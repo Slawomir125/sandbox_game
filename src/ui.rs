@@ -890,6 +890,25 @@ mod tests {
     }
 
     #[test]
+    fn hovered_widget_marks_the_ui_hot() {
+        let mut st = UiState { cursor: Some((40.0, 18.0)), ..Default::default() };
+        let mut v = Vec::new();
+        {
+            let mut ui = ImUi::new(&mut v, &mut st, UiInput::None, 800.0, 600.0);
+            ui.button("hover me", false);
+        }
+        assert!(st.hot, "cursor over a button");
+        st.hot = false;
+        st.cursor = Some((600.0, 18.0));
+        let mut v = Vec::new();
+        {
+            let mut ui = ImUi::new(&mut v, &mut st, UiInput::None, 800.0, 600.0);
+            ui.button("hover me", false);
+        }
+        assert!(!st.hot, "cursor over the world");
+    }
+
+    #[test]
     fn wrap_breaks_on_words() {
         assert_eq!(wrap("one two three", 7), vec!["one two", "three"]);
         assert_eq!(wrap("żółw ćma", 4), vec!["żółw", "ćma"]);

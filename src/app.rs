@@ -2851,6 +2851,50 @@ mod tests {
         assert_eq!(app.grid.material_at(50, 50), before);
     }
 
+    /// Zakładka Scene w niskim oknie: kółko przewija do ostatniego dema,
+    /// a klik w nie (już po przewinięciu) wczytuje scenę.
+    #[test]
+    fn scene_tab_scrolls_to_the_last_demo_and_loads_it() {
+        let mut app = App::new();
+        app.menu = None;
+        app.tab = Tab::Scene;
+        let (ww, wh) = (900.0, 360.0);
+        let mut v = Vec::new();
+        app.run_panel(&mut v, UiInput::None, ww, wh);
+        assert!(app.panel_scroll_max > 0.0, "scene tab overflows a short window");
+        for _ in 0..60 {
+            app.wheel(-1.0, 40.0, 200.0, ww, wh);
+            let mut v = Vec::new();
+            app.run_panel(&mut v, UiInput::None, ww, wh);
+        }
+        let i = app.tab_index();
+        assert!(app.panel_scroll[i] > 0.0 && (app.panel_scroll[i] - app.panel_scroll_max).abs() < 1e-3);
+        // Prawa kolumna od dołu: pierwszy trafiony przycisk to ostatnie demo.
+        let mut y = wh - 2.0;
+        while y > 0.0 && !app.status.starts_with("Gears demo") {
+            let mut s = Vec::new();
+            app.run_panel(&mut s, UiInput::Press(PANEL_WIDTH_PX * 0.75, y), ww, wh);
+            app.tab = Tab::Scene;
+            y -= 3.0;
+        }
+        assert!(app.status.starts_with("Gears demo"), "status: {}", app.status);
+        // Kółko nad światem nie przewija panelu.
+        let before = app.panel_scroll;
+        app.wheel(1.0, PANEL_WIDTH_PX + 50.0, 200.0, ww, wh);
+        assert_eq!(app.panel_scroll, before);
+    }
+
+    #[test]
+    fn every_demo_in_the_table_loads() {
+        for (key, label, short) in DEMOS {
+            let mut app = App::new();
+            app.load_demo(key);
+            assert!(!app.status_warn, "{label}: {}", app.status);
+            assert!(app.grid.rotating_body_count() > 0, "{label} has no bodies");
+            assert!(text_width(short, TXT) <= text_width(label, TXT));
+        }
+    }
+
     /// Okienko świecy liczy iskry podczas pracy silnika (wolny, --ignored).
     #[test]
     #[ignore]
