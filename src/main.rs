@@ -12,10 +12,10 @@ use std::time::Instant;
 
 use winit::{
     dpi::PhysicalPosition,
-    event::{ElementState, Event, MouseButton, WindowEvent},
+    event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ControlFlow, EventLoop},
-    keyboard::PhysicalKey,
-    window::WindowBuilder,
+    keyboard::{KeyCode, ModifiersState, PhysicalKey},
+    window::{CursorIcon, WindowBuilder},
 };
 
 pub(crate) use app::{VIEWPORT_H, VIEWPORT_W};
@@ -27,7 +27,7 @@ fn main() {
     let event_loop = EventLoop::new().unwrap();
     let window = Arc::new(
         WindowBuilder::new()
-            .with_title("sandbox — physics engine builder")
+            .with_title("Engine Sandbox")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 720.0))
             .build(&event_loop)
             .unwrap(),
@@ -41,14 +41,23 @@ fn main() {
         app.menu = None;
     }
     if let Some(v) = args.get(1) {
-        // Drugi argument (diagnostyka): widok startowy.
+        // Drugi argument (diagnostyka): widok startowy albo zakładka panelu.
+        let tab = match v.as_str() {
+            "mat" => Some(app::Tab::Mat),
+            "body" => Some(app::Tab::Body),
+            "joint" => Some(app::Tab::Joint),
+            "auto" => Some(app::Tab::Auto),
+            "scene" => Some(app::Tab::Scene),
+            "view" => Some(app::Tab::View),
+            _ => None,
+        };
         let view = match v.as_str() {
             "pressure" => world::grid::ViewMode::Pressure,
             "temp" => world::grid::ViewMode::Temperature,
             "fuel" => world::grid::ViewMode::Fuel,
             _ => world::grid::ViewMode::Normal,
         };
-        app.set_tab_view(app::Tab::Auto, view);
+        app.set_tab_view(tab.unwrap_or(app::Tab::Auto), view);
     }
     let mut rgba_buf = vec![0u8; VIEWPORT_W * VIEWPORT_H * 4];
 
@@ -60,6 +69,12 @@ fn main() {
     let mut dragging_slider: Option<u32> = None;
     let mut last_frame = Instant::now();
     let mut verts: Vec<UiVertex> = Vec::with_capacity(MAX_UI_VERTICES);
+    let mut modifiers = ModifiersState::empty();
+    let mut cursor_icon = CursorIcon::Default;
+    // Na ekranie bez skalowania czcionka 5×7 w 1 px jest drobna — domyślnie
+    // większy interfejs; Ctrl+= / Ctrl+- / Ctrl+0 zmieniają go w grze.
+    app.ui_zoom_default = default_zoom(window.scale_factor());
+    app.ui_zoom = app.ui_zoom_default;
 
     event_loop
         .run(move |event, elwt| {
@@ -68,20 +83,34 @@ fn main() {
             if window_id != window.id() {
                 return;
             }
-            let (ww, wh) = (gpu.config.width as f32, gpu.config.height as f32);
+            // Całe UI w pikselach logicznych: fizyczne / skala.
+            let scale = (window.scale_factor() as f32 * app.ui_zoom).max(0.25);
+            set_ui_scale(scale);
+            let (ww, wh) = (gpu.config.width as f32 / scale, gpu.config.height as f32 / scale);
+            let (cx, cy) = (cursor_pos.x as f32 / scale, cursor_pos.y as f32 / scale);
             match event {
                 WindowEvent::CloseRequested => elwt.exit(),
                 WindowEvent::Resized(size) => gpu.resize(size.width, size.height),
+                WindowEvent::ScaleFactorChanged { .. } => {}
+                WindowEvent::ModifiersChanged(m) => modifiers = m.state(),
                 WindowEvent::CursorMoved { position, .. } => {
                     cursor_pos = position;
+                    let (cx, cy) = (position.x as f32 / scale, position.y as f32 / scale);
                     if left_down {
-                        app.popup_drag_to(position.x as f32, position.y as f32, ww, wh);
+                        app.popup_drag_to(cx, cy, ww, wh);
                     }
-                    app.cursor_world = cursor_to_world(position.x as f32, position.y as f32, ww, wh, app.cam);
+                    app.cursor_world = cursor_to_world(cx, cy, ww, wh, app.cam);
+                }
+                WindowEvent::CursorLeft { .. } => app.ui.cursor = None,
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let lines = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(p) => p.y as f32 / 20.0,
+                    };
+                    app.wheel(lines, cx, cy, ww, wh);
                 }
                 WindowEvent::MouseInput { state, button, .. } => {
                     let pressed = state == ElementState::Pressed;
-                    let (cx, cy) = (cursor_pos.x as f32, cursor_pos.y as f32);
                     match button {
                         MouseButton::Left => {
                             left_down = pressed;
@@ -127,7 +156,15 @@ fn main() {
                 WindowEvent::KeyboardInput { event, .. } => {
                     if event.state == ElementState::Pressed {
                         if let PhysicalKey::Code(code) = event.physical_key {
-                            app.key(code, event.text.as_deref());
+                            if modifiers.control_key() && matches!(code, KeyCode::Equal | KeyCode::NumpadAdd | KeyCode::Minus | KeyCode::NumpadSubtract | KeyCode::Digit0) {
+                                app.zoom_ui(match code {
+                                    KeyCode::Equal | KeyCode::NumpadAdd => 1,
+                                    KeyCode::Minus | KeyCode::NumpadSubtract => -1,
+                                    _ => 0,
+                                });
+                            } else {
+                                app.key(code, event.text.as_deref());
+                            }
                         }
                     }
                 }
@@ -137,7 +174,7 @@ fn main() {
                     let frame_dt = (now - last_frame).as_secs_f64();
                     last_frame = now;
 
-                    app.cursor_world = cursor_to_world(cursor_pos.x as f32, cursor_pos.y as f32, ww, wh, app.cam);
+                    app.cursor_world = cursor_to_world(cx, cy, ww, wh, app.cam);
                     if !press_in_panel && app.menu.is_none() {
                         app.world_hold(left_down, right_down);
                     }
@@ -148,9 +185,11 @@ fn main() {
 
                     verts.clear();
                     let input = match dragging_slider {
-                        Some(id) if left_down => UiInput::Drag(cursor_pos.x as f32, id),
+                        Some(id) if left_down => UiInput::Drag(cx, id),
                         _ => UiInput::None,
                     };
+                    app.ui.cursor = Some((cx, cy));
+                    app.ui.hot = false;
                     if app.menu.is_some() {
                         app.run_panel(&mut verts, UiInput::None, ww, wh);
                         app.overlay(&mut verts, ww, wh);
@@ -162,8 +201,13 @@ fn main() {
                         app.draw_popups(&mut verts, ww, wh);
                     }
                     gpu.upload_ui(&verts);
+                    let want = if app.ui.hot || dragging_slider.is_some() { CursorIcon::Pointer } else { CursorIcon::Default };
+                    if want != cursor_icon {
+                        window.set_cursor_icon(want);
+                        cursor_icon = want;
+                    }
 
-                    match gpu.render(PANEL_WIDTH_PX, verts.len() as u32) {
+                    match gpu.render(PANEL_WIDTH_PX * scale, verts.len() as u32) {
                         Ok(_) => {}
                         Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => gpu.resize(gpu.config.width, gpu.config.height),
                         Err(wgpu::SurfaceError::OutOfMemory) => elwt.exit(),
@@ -177,7 +221,12 @@ fn main() {
         .unwrap();
 }
 
-/// Kursor (piksele okna) → punkt świata [komórki; środek komórki = liczba
+/// Domyślny zoom UI: na ekranie bez skalowania systemowego 1.5×.
+fn default_zoom(scale_factor: f64) -> f32 {
+    if scale_factor < 1.2 { 1.5 } else { 1.0 }
+}
+
+/// Kursor (piksele logiczne okna) → punkt świata [komórki; środek komórki = liczba
 /// całkowita]. None nad panelem.
 fn cursor_to_world(cursor_x: f32, cursor_y: f32, window_w: f32, window_h: f32, cam: (isize, isize)) -> Option<(f32, f32)> {
     let viewport_w = window_w - PANEL_WIDTH_PX;

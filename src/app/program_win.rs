@@ -25,13 +25,13 @@ pub(crate) struct ProgramWin {
 }
 
 const HELP: &[&str] = &[
-    "ONE LINE = ONE RULE:  [OFF] CONDITION [AND CONDITION] : ACTUATOR",
-    "CONDITION: SENSOR<300  SENSOR>40  SENSOR 700-200 (WINDOW, WRAPS)",
-    "SENSORS: ANG720#0 (ANGLE OF BODY 0, PERIOD 720)  RPM#0  X#2  Y#2  LEN#3  TIME  T[X,Y] K  P[X,Y] BAR  LVL[X,TOP,BOTTOM]",
-    "ACTUATORS: VALVE X,Y  SPARK X,Y  INJECT X,Y NOZ 4 RAIL 3 DOSE 5G  HEAT X,Y R1 3KW  FAN X,Y R2 VX 10 VY 0  MOTOR J0 60RPM 20000NM  CLUTCH J1",
-    "WHOLE CYLINDER: CYL OTTO SHAFT 0 PHASE 0 IN X,Y EX X,Y INJ X,Y DOSE 5G PLUG X,Y MAXRPM 300",
-    "   DIESEL: CYL DIESEL SHAFT 0 IN X,Y EX X,Y INJ X,Y DOSE 0.5G GLOW X,Y MAXRPM 300.  STARTER J0 SHAFT 0 60RPM 20000NM",
-    "WHILE TYPING, CLICK THE WORLD TO INSERT X,Y (OR #BODY). MORE CYLINDERS: SAME CYL LINE, OTHER PARTS, PHASE +180/+360/+540.",
+    "One line = one rule:  [OFF] CONDITION [AND CONDITION] : ACTUATOR   (letter case does not matter)",
+    "Condition:  SENSOR<300   SENSOR>40   SENSOR 700-200 (window, wraps around)",
+    "Sensors:  ANG720#0 (angle of body 0, period 720)  RPM#0  X#2  Y#2  LEN#3  TIME  T[X,Y] (K)  P[X,Y] (bar)  LVL[X,TOP,BOTTOM]",
+    "Actuators:  VALVE X,Y   SPARK X,Y   INJECT X,Y NOZ 4 RAIL 3 DOSE 5G   HEAT X,Y R1 3KW   FAN X,Y R2 VX 10 VY 0   MOTOR J0 60RPM 20000NM   CLUTCH J1",
+    "Whole cylinder:  CYL OTTO SHAFT 0 PHASE 0 IN X,Y EX X,Y INJ X,Y DOSE 5G PLUG X,Y MAXRPM 300",
+    "Diesel:  CYL DIESEL SHAFT 0 IN X,Y EX X,Y INJ X,Y DOSE 0.5G GLOW X,Y MAXRPM 300     Starter:  STARTER J0 SHAFT 0 60RPM 20000NM",
+    "While typing, click the world to insert X,Y (or #body). More cylinders: the same CYL line with other parts and PHASE +180 / +360 / +540.",
 ];
 
 impl App {
@@ -48,6 +48,20 @@ impl App {
         self.program.focus = false;
         let n = self.grid.automation_rules().len();
         self.program.scroll = n.saturating_sub(12);
+    }
+
+    /// Kółko myszy nad oknem programu: przewija listę linii.
+    pub(crate) fn program_wheel(&mut self, lines: f32, cx: f32, cy: f32, ww: f32, wh: f32) -> bool {
+        if !self.program.open {
+            return false;
+        }
+        let (x, y, w, h) = self.program_rect(ww, wh);
+        if cx < x || cx >= x + w || cy < y || cy >= y + h {
+            return false;
+        }
+        let d = (lines * 3.0).round() as isize;
+        self.program.scroll = (self.program.scroll as isize - d).max(0) as usize;
+        true
     }
 
     /// Klik w okno programu (true — zużyty).
@@ -90,11 +104,23 @@ impl App {
 
     fn run_program(&mut self, v: &mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) {
         let (x, y, w, h) = self.program_rect(ww, wh);
-        push_rect(v, x - 2.0, y - 2.0, w + 4.0, h + 4.0, [0.35, 0.40, 0.48, 1.0], ww, wh);
-        push_rect(v, x, y, w, h, [0.07, 0.08, 0.10, 0.96], ww, wh);
+        let n = self.grid.automation_rules().len();
+        let close_hov = self.ui.cursor.is_some_and(|(cx, cy)| cx >= x + w - WINDOW_TITLE_H && cx < x + w && cy >= y && cy < y + WINDOW_TITLE_H);
+        let title = format!("Engine program · {n} rules · click a line to edit");
+        let close = draw_window_frame(v, x, y, w, h, Some(&title), close_hov, ww, wh);
+        if close_hov {
+            self.ui.hot = true;
+        }
+        if let UiInput::Press(px, py) = input {
+            if px >= close.0 && px < close.0 + close.2 && py >= close.1 && py < close.1 + close.3 {
+                self.program.open = false;
+                self.ui.edit = None;
+                return;
+            }
+        }
         let mut st = std::mem::take(&mut self.ui);
         {
-            let mut ui = ImUi::floating(v, &mut st, input, ww, wh, x, y, w, PROGRAM_ID_BASE);
+            let mut ui = ImUi::floating(v, &mut st, input, ww, wh, x, y + WINDOW_TITLE_H, w, PROGRAM_ID_BASE);
             self.program_body(&mut ui, y + h);
         }
         self.ui = st;
@@ -102,23 +128,21 @@ impl App {
 
     fn program_body(&mut self, ui: &mut ImUi, bottom: f32) {
         let n = self.grid.automation_rules().len();
-        ui.heading(&format!("ENGINE PROGRAM - {n} RULES (CLICK A LINE TO EDIT, X DELETES)"));
-        if ui.button(if self.program.help { "HIDE SYNTAX" } else { "SHOW SYNTAX" }, self.program.help) {
-            self.program.help = !self.program.help;
-        }
         if self.program.help {
             for l in HELP {
                 ui.text(l, COL_DIM);
             }
+            ui.space(4.0);
         }
-        // Lista linii z przewijaniem (miejsce na pole edycji i przyciski na dole).
-        let rows = (((bottom - ui.y - 70.0) / 13.0).max(1.0)) as usize;
+        // Lista linii z przewijaniem kółkiem (miejsce na pole edycji i przyciski na dole).
+        let footer = line_height(TXT) * 2.0 + ROW_H * 2.0 + 24.0;
+        let rows = (((bottom - ui.y - footer) / 17.0).max(1.0)) as usize;
         self.program.scroll = self.program.scroll.min(n.saturating_sub(rows));
         let (mut del, mut sel) = (None, None);
         for k in self.program.scroll..(self.program.scroll + rows).min(n) {
             let r = self.grid.automation_rules()[k];
             let active = self.grid.automation_rule_active(k);
-            let dot = if !r.enabled { [0.6, 0.15, 0.15, 1.0] } else if active { [0.3, 1.0, 0.4, 1.0] } else { [0.3, 0.3, 0.32, 1.0] };
+            let dot = if !r.enabled { theme::DOT_OFF } else if active { theme::DOT_ACTIVE } else { theme::DOT_IDLE };
             match ui.list_row(&format!("{k:>2} {}", format_rule(&r)), Some(dot), if r.enabled { COL_TEXT } else { COL_DIM }, self.program.sel == Some(k)) {
                 Some(RowHit::Delete) => del = Some(k),
                 Some(RowHit::Select) => sel = Some(k),
@@ -126,14 +150,13 @@ impl App {
             }
         }
         if n > rows {
-            if ui.button(&format!("SCROLL ({}-{} OF {n})", self.program.scroll, (self.program.scroll + rows).min(n) - 1), false) {
-                self.program.scroll = if self.program.scroll + rows >= n { 0 } else { self.program.scroll + rows / 2 };
-            }
+            let txt = format!("Lines {}–{} of {n} · scroll with the mouse wheel", self.program.scroll, (self.program.scroll + rows).min(n) - 1);
+            ui.text(&txt, COL_DIM);
         }
         if let Some(k) = del {
             self.grid.remove_automation_rule(k);
             self.program.sel = None;
-            self.program.msg = Some((format!("LINE {k} DELETED"), false));
+            self.program.msg = Some((format!("Line {k} deleted"), false));
         }
         if let Some(k) = sel {
             if self.program.sel == Some(k) {
@@ -145,8 +168,8 @@ impl App {
         }
         let sel = self.program.sel.filter(|&k| k < self.grid.automation_rules().len());
         let (label, mut value) = match sel {
-            Some(k) => (format!("LINE {k}: ENTER = APPLY, EMPTY = DELETE, ESC = CANCEL"), format_rule(&self.grid.automation_rules()[k])),
-            None => ("NEW LINE: TYPE, ENTER = ADD (CYL ... ADDS A WHOLE CYLINDER)".to_string(), String::new()),
+            Some(k) => (format!("Line {k}: Enter = apply, empty = delete, Esc = cancel"), format_rule(&self.grid.automation_rules()[k])),
+            None => ("New line: type, Enter = add (CYL … adds a whole cylinder)".to_string(), String::new()),
         };
         let mut focus = std::mem::take(&mut self.program.focus);
         if let Some(t) = self.program.retry.take() {
@@ -157,15 +180,20 @@ impl App {
             self.program_commit(sel, &text);
         }
         if let Some((m, err)) = &self.program.msg {
-            ui.text(m, if *err { [1.0, 0.45, 0.4, 1.0] } else { COL_DIM });
+            ui.text(m, if *err { COL_WARN } else { COL_DIM });
         }
-        if ui.button("NEW LINE", sel.is_none()) {
-            self.program.sel = None;
-            self.program.focus = true;
-        }
-        if ui.button("CLOSE PROGRAM", false) {
-            self.program.open = false;
-            self.ui.edit = None;
+        let help_label = if self.program.help { "Hide syntax" } else { "Show syntax" };
+        match ui.choice(&["New line", help_label, "Close"], if sel.is_none() { Some(0) } else { None }, 3) {
+            Some(0) => {
+                self.program.sel = None;
+                self.program.focus = true;
+            }
+            Some(1) => self.program.help = !self.program.help,
+            Some(2) => {
+                self.program.open = false;
+                self.ui.edit = None;
+            }
+            _ => {}
         }
     }
 
@@ -181,7 +209,7 @@ impl App {
             Ok(rules) if rules.is_empty() => {
                 if let Some(k) = sel {
                     self.grid.remove_automation_rule(k);
-                    self.program.msg = Some((format!("LINE {k} DELETED"), false));
+                    self.program.msg = Some((format!("Line {k} deleted"), false));
                 }
                 self.program.sel = None;
             }
@@ -199,8 +227,8 @@ impl App {
                 }
                 self.program.msg = Some((
                     match sel {
-                        Some(k) => format!("LINE {k} REPLACED BY {added} RULE(S)"),
-                        None => format!("{added} RULE(S) ADDED AS LINES {at}-{}", at + added - 1),
+                        Some(k) => format!("Line {k} replaced by {added} rule(s)"),
+                        None => format!("{added} rule(s) added as lines {at}–{}", at + added - 1),
                     },
                     false,
                 ));
@@ -210,7 +238,7 @@ impl App {
             }
             Err(e) => {
                 // Tekst wraca do pola do poprawienia (ta sama linia).
-                self.program.msg = Some((format!("ERROR: {e}"), true));
+                self.program.msg = Some((format!("Error: {e}"), true));
                 self.program.retry = Some(text.to_string());
             }
         }

@@ -38,34 +38,34 @@ impl PaintKind {
     pub(crate) fn label(self) -> &'static str {
         match self {
             PaintKind::Material(m) => match m {
-                Material::Sand => "SAND",
-                Material::Water => "WATER",
-                Material::Wall => "WALL",
-                Material::Wood => "WOOD",
-                Material::Iron => "IRON",
-                Material::Copper => "COPPER",
-                Material::Aluminium => "ALUMIN",
-                Material::SteelPipe => "STEEL",
-                Material::PlasticPipe => "PLASTIC",
-                Material::Ice => "ICE",
+                Material::Sand => "Sand",
+                Material::Water => "Water",
+                Material::Wall => "Wall",
+                Material::Wood => "Wood",
+                Material::Iron => "Iron",
+                Material::Copper => "Copper",
+                Material::Aluminium => "Aluminium",
+                Material::SteelPipe => "Steel pipe",
+                Material::PlasticPipe => "Plastic",
+                Material::Ice => "Ice",
                 Material::LiquidNitrogen => "LN2",
-                Material::Empty => "ERASE",
-                Material::Gunpowder => "POWDER",
-                Material::Gasoline => "PETROL",
-                Material::Diesel => "DIESEL",
-                Material::Coal => "COAL",
-                Material::Valve => "VALVE",
-                Material::CheckValve => "CHECK",
-                Material::SparkPlug => "SPARK",
-                Material::Injector => "INJECT",
-                Material::Rubble => "RUBBLE",
+                Material::Empty => "Erase",
+                Material::Gunpowder => "Gunpowder",
+                Material::Gasoline => "Petrol",
+                Material::Diesel => "Diesel",
+                Material::Coal => "Coal",
+                Material::Valve => "Valve",
+                Material::CheckValve => "Check valve",
+                Material::SparkPlug => "Spark plug",
+                Material::Injector => "Injector",
+                Material::Rubble => "Rubble",
                 _ => "?",
             },
-            PaintKind::Mash => "MASH",
-            PaintKind::PureEthanol => "ETHANOL",
-            PaintKind::PressureAdd => "P +",
-            PaintKind::PressureRemove => "P -",
-            PaintKind::PumpPlace => "FAN",
+            PaintKind::Mash => "Mash",
+            PaintKind::PureEthanol => "Ethanol",
+            PaintKind::PressureAdd => "Pressure +",
+            PaintKind::PressureRemove => "Pressure -",
+            PaintKind::PumpPlace => "Fan",
         }
     }
 }
@@ -156,7 +156,7 @@ pub(crate) fn commit_body_buffer(
     fixed: bool,
 ) -> String {
     if buffer.is_empty() {
-        return "NOTHING DRAWN".into();
+        return "Nothing drawn".into();
     }
     let min_x = buffer.keys().map(|(x, _)| *x).min().unwrap();
     let min_y = buffer.keys().map(|(_, y)| *y).min().unwrap();
@@ -177,9 +177,9 @@ pub(crate) fn commit_body_buffer(
                 if fixed {
                     grid.set_body_fixed(idx, true);
                 }
-                format!("BODY {idx} CREATED ({n} CELLS, {:.1} KG)", grid.body_mass_kg(idx))
+                format!("Body {idx} created ({n} cells, {:.1} kg)", grid.body_mass_kg(idx))
             }
-            None => format!("REJECTED ({n} CELLS: LIMIT OR ZERO DENSITY)"),
+            None => format!("Rejected ({n} cells: limit or zero density)"),
         }
     } else {
         let cells: Vec<FallingBodyCellSpec> = buffer
@@ -193,9 +193,9 @@ pub(crate) fn commit_body_buffer(
             })
             .collect();
         if grid.spawn_falling_body(min_x as f32, min_y as f32, cells) {
-            format!("FALLING BODY ({n} CELLS)")
+            format!("Falling body ({n} cells)")
         } else {
-            format!("REJECTED ({n} CELLS)")
+            format!("Rejected ({n} cells)")
         }
     };
     buffer.clear();

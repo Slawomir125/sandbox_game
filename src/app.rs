@@ -51,7 +51,28 @@ pub(crate) enum Tab {
 }
 
 const TABS: [(Tab, &str); 6] =
-    [(Tab::Mat, "MAT"), (Tab::Body, "BODY"), (Tab::Joint, "JOINT"), (Tab::Auto, "AUTO"), (Tab::Scene, "SCENE"), (Tab::View, "VIEW")];
+    [(Tab::Mat, "Paint"), (Tab::Body, "Bodies"), (Tab::Joint, "Joints"), (Tab::Auto, "Auto"), (Tab::Scene, "Scene"), (Tab::View, "View")];
+
+/// Dema z menu i zakładki Scene: (klucz, nazwa, krótka nazwa).
+const DEMOS: &[(&str, &str, &str)] = &[
+    ("otto", "Otto engine", "Otto"),
+    ("diesel", "Diesel engine", "Diesel"),
+    ("inline4", "Inline-4 engine", "Inline-4"),
+    ("v2", "V2 engine", "V2"),
+    ("boxer", "Boxer engine", "Boxer"),
+    ("clutch", "Engine driving a machine", "Clutch drive"),
+    ("compressor", "Engine + air compressor", "Compressor"),
+    ("windmill", "Windmill", "Windmill"),
+    ("pump", "Water pump", "Water pump"),
+    ("wheel", "Water wheel", "Water wheel"),
+    ("pneumatic", "Pneumatic actuator", "Pneumatic"),
+    ("gears", "Gears and mechanisms", "Gears"),
+];
+
+/// Kroki zoomu interfejsu (Ctrl+= / Ctrl+-).
+const UI_ZOOM_STEPS: [f32; 8] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+/// Jak długo widać komunikat stanu [s].
+const STATUS_SECS: f32 = 5.0;
 
 /// Kształt pędzla: okrąg (malowanie ciągłe) albo figura przeciągana
 /// myszą od punktu naciśnięcia do puszczenia.
@@ -63,7 +84,7 @@ pub(crate) enum BrushShape {
     Box,
 }
 
-const SHAPES: [(BrushShape, &str); 4] = [(BrushShape::Circle, "BRUSH"), (BrushShape::Line, "LINE"), (BrushShape::Rect, "RECT"), (BrushShape::Box, "BOX")];
+const SHAPES: [(BrushShape, &str); 4] = [(BrushShape::Circle, "Brush"), (BrushShape::Line, "Line"), (BrushShape::Rect, "Fill"), (BrushShape::Box, "Box")];
 
 #[derive(Clone, Copy, PartialEq)]
 enum BodyTool {
@@ -100,15 +121,15 @@ enum SensorKind {
 }
 
 const SENSOR_KINDS: [(SensorKind, &str); 9] = [
-    (SensorKind::Temp, "TEMP"),
-    (SensorKind::Pres, "PRES"),
-    (SensorKind::Level, "LEVEL"),
-    (SensorKind::Angle, "ANGLE"),
+    (SensorKind::Temp, "Temp"),
+    (SensorKind::Pres, "Press"),
+    (SensorKind::Level, "Level"),
+    (SensorKind::Angle, "Angle"),
     (SensorKind::Rpm, "RPM"),
-    (SensorKind::PosX, "POS X"),
-    (SensorKind::PosY, "POS Y"),
-    (SensorKind::Time, "TIME"),
-    (SensorKind::JointLen, "JOINT LEN"),
+    (SensorKind::PosX, "Pos X"),
+    (SensorKind::PosY, "Pos Y"),
+    (SensorKind::Time, "Time"),
+    (SensorKind::JointLen, "Length"),
 ];
 
 impl SensorKind {
@@ -129,13 +150,13 @@ enum ActKind {
 }
 
 const ACT_KINDS: [(ActKind, &str); 7] = [
-    (ActKind::Valve, "VALVE"),
-    (ActKind::Spark, "SPARK"),
-    (ActKind::Injector, "INJECT"),
-    (ActKind::Heater, "HEATER"),
-    (ActKind::Fan, "FAN"),
-    (ActKind::Motor, "MOTOR"),
-    (ActKind::Clutch, "CLUTCH"),
+    (ActKind::Valve, "Valve"),
+    (ActKind::Spark, "Spark"),
+    (ActKind::Injector, "Inject"),
+    (ActKind::Heater, "Heater"),
+    (ActKind::Fan, "Fan"),
+    (ActKind::Motor, "Motor"),
+    (ActKind::Clutch, "Clutch"),
 ];
 
 #[derive(Clone, Copy, PartialEq)]
@@ -247,7 +268,7 @@ pub(crate) struct App {
     pub(crate) menu: Option<Menu>,
     save_name: String,
     scene_files: Vec<String>,
-    /// Gracz wybrał "QUIT".
+    /// Gracz wybrał "Quit".
     pub(crate) quit: bool,
     /// Narzędzie INSPECT: klik w świecie otwiera okienko podglądu.
     pub(crate) inspect: bool,
@@ -256,8 +277,20 @@ pub(crate) struct App {
     pub(crate) popup_drag: Option<(usize, f32, f32)>,
     /// Okno programu tekstowego automatyki.
     pub(crate) program: program_win::ProgramWin,
-    /// Rozmiar okna [px] (ostatnia klatka).
+    /// Rozmiar okna [px logiczne] (ostatnia klatka).
     pub(crate) win: (f32, f32),
+    /// Kiedy pojawił się komunikat stanu (toast znika po STATUS_SECS).
+    status_time: Instant,
+    /// Zoom interfejsu (mnożnik skali systemowej) i jego wartość domyślna.
+    pub(crate) ui_zoom: f32,
+    pub(crate) ui_zoom_default: f32,
+    /// Przewinięcie treści panelu dla każdej zakładki [px] i jego maksimum.
+    panel_scroll: [f32; 6],
+    panel_scroll_max: f32,
+    /// Przewinięcie treści strony menu [px], maksimum i strona, której dotyczy.
+    menu_scroll: f32,
+    menu_scroll_max: f32,
+    menu_scroll_page: Option<Menu>,
 }
 
 fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f32) {
@@ -330,7 +363,7 @@ impl App {
             show_joints: true,
             sim_speed: 1.0,
             paused: false,
-            status: "ESC: MENU AND BUILD GUIDE. TAB: NEXT PANEL".into(),
+            status: "Esc: menu and build guide · Tab: next panel".into(),
             status_warn: false,
             probe: Probe::None,
             probe_hist: VecDeque::new(),
@@ -352,17 +385,54 @@ impl App {
             popup_drag: None,
             program: Default::default(),
             win: (1280.0, 720.0),
+            status_time: Instant::now(),
+            ui_zoom: 1.0,
+            ui_zoom_default: 1.0,
+            panel_scroll: [0.0; 6],
+            panel_scroll_max: 0.0,
+            menu_scroll: 0.0,
+            menu_scroll_max: 0.0,
+            menu_scroll_page: None,
         }
     }
 
     fn say(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_warn = false;
+        self.status_time = Instant::now();
     }
 
     fn warn(&mut self, msg: impl Into<String>) {
         self.status = msg.into();
         self.status_warn = true;
+        self.status_time = Instant::now();
+    }
+
+    /// Zoom interfejsu: +1 / -1 krok, 0 = domyślny.
+    pub(crate) fn zoom_ui(&mut self, dir: i32) {
+        let cur = UI_ZOOM_STEPS.iter().position(|&z| (z - self.ui_zoom).abs() < 1e-3).unwrap_or(1);
+        self.ui_zoom = match dir {
+            0 => self.ui_zoom_default,
+            d if d > 0 => UI_ZOOM_STEPS[(cur + 1).min(UI_ZOOM_STEPS.len() - 1)],
+            _ => UI_ZOOM_STEPS[cur.saturating_sub(1)],
+        };
+        self.say(format!("Interface size {:.0}%  (Ctrl+= / Ctrl+- / Ctrl+0)", self.ui_zoom * 100.0));
+    }
+
+    fn tab_index(&self) -> usize {
+        TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0)
+    }
+
+    /// Kółko myszy [linie, + = w górę] nad menu, oknem programu albo panelem.
+    pub(crate) fn wheel(&mut self, lines: f32, cx: f32, cy: f32, ww: f32, wh: f32) {
+        let step = lines * 3.0 * line_height(TXT);
+        if self.menu.is_some() {
+            self.menu_scroll = (self.menu_scroll - step).clamp(0.0, self.menu_scroll_max);
+        } else if self.program_wheel(lines, cx, cy, ww, wh) {
+        } else if cx < PANEL_WIDTH_PX {
+            let i = self.tab_index();
+            self.panel_scroll[i] = (self.panel_scroll[i] - step).clamp(0.0, self.panel_scroll_max);
+        }
     }
 
     // ── Scena ────────────────────────────────────────────────────────────
@@ -400,8 +470,8 @@ impl App {
         let path = Self::slot_path(name);
         let res = std::fs::create_dir_all(SCENE_DIR).and_then(|_| self.grid.save_scene_file(&path, self.cam));
         match res {
-            Ok(()) => self.say(format!("SAVED {}", path.display())),
-            Err(e) => self.warn(format!("SAVE FAILED: {e}")),
+            Ok(()) => self.say(format!("Saved {}", path.display())),
+            Err(e) => self.warn(format!("Save failed: {e}")),
         }
     }
 
@@ -410,29 +480,24 @@ impl App {
         match Grid::load_scene_file(&path) {
             Ok((g, cam)) => {
                 self.set_world(g, cam);
-                self.say(format!("LOADED {}", path.display()));
+                self.say(format!("Loaded {}", path.display()));
             }
-            Err(e) => self.warn(format!("LOAD FAILED: {e}")),
+            Err(e) => self.warn(format!("Load failed: {e}")),
         }
     }
 
     /// Start z argumentu wiersza poleceń: "otto", "diesel" albo ścieżka .sbx.
     pub(crate) fn load_arg(&mut self, arg: &str) {
-        match arg {
-            "otto" => self.load_engine(false),
-            "inline4" | "clutch" | "v2" | "boxer" | "compressor" | "windmill" | "pump" | "wheel" | "pneumatic" => self.load_demo(arg),
-            "gears" => {
-                let (g, cam) = scenes::mechanisms_demo();
+        if DEMOS.iter().any(|d| d.0 == arg) {
+            self.load_demo(arg);
+            return;
+        }
+        match Grid::load_scene_file(std::path::Path::new(arg)) {
+            Ok((g, cam)) => {
                 self.set_world(g, cam);
+                self.say(format!("Loaded {arg}"));
             }
-            "diesel" => self.load_engine(true),
-            path => match Grid::load_scene_file(std::path::Path::new(path)) {
-                Ok((g, cam)) => {
-                    self.set_world(g, cam);
-                    self.say(format!("LOADED {path}"));
-                }
-                Err(e) => self.warn(format!("LOAD FAILED: {e}")),
-            },
+            Err(e) => self.warn(format!("Load failed: {e}")),
         }
     }
 
@@ -441,41 +506,54 @@ impl App {
         self.view = view;
     }
 
+    /// Wczytuje demo o kluczu z tabeli DEMOS.
     fn load_demo(&mut self, which: &str) {
+        match which {
+            "otto" => return self.load_engine(false),
+            "diesel" => return self.load_engine(true),
+            "gears" => {
+                let (g, cam) = scenes::mechanisms_demo();
+                self.set_world(g, cam);
+                self.show_joints = true;
+                self.say("Gears demo: motor → gears → belt (clutch at 4 s), rack jack, spring");
+                return;
+            }
+            _ => {}
+        }
         if which == "windmill" {
             let (g, cam) = scenes::windmill_demo();
             self.set_world(g, cam);
             self.show_joints = true;
-            self.say("WINDMILL: FANS BLOW ON THE LOWER BLADES, BELT X4 TO THE WORK WHEEL");
+            self.say("Windmill: fans blow on the lower blades, belt ×4 to the work wheel");
             return;
         }
         if which == "pneumatic" {
             let (g, cam) = scenes::pneumatic_actuator_demo();
             self.set_world(g, cam);
             self.show_joints = true;
-            self.say("PNEUMATIC ACTUATOR: AIR LIFTS THE WEIGHT UNTIL THE POSITION SENSOR CLOSES THE VALVE, EXHAUST AT 6 S");
+            self.say("Pneumatic actuator: air lifts the weight until the position sensor closes the valve, exhaust at 6 s");
             return;
         }
         if which == "wheel" {
             let (g, cam) = scenes::water_wheel_demo();
             self.set_world(g, cam);
             self.show_joints = true;
-            self.say("WATER WHEEL: WATER FROM THE TOP TANK FILLS THE BUCKETS, ITS WEIGHT TURNS THE WHEEL");
+            self.say("Water wheel: water from the top tank fills the buckets, its weight turns the wheel");
             return;
         }
         if which == "pump" {
             let (g, cam) = scenes::water_pump_demo();
             self.set_world(g, cam);
             self.show_joints = true;
-            self.say("WATER PUMP: PISTON PUSHES AND SUCKS WATER, TWO CHECK VALVES LIFT IT TO THE TOP TANK");
+            self.say("Water pump: the piston pushes and sucks water, two check valves lift it to the top tank");
             return;
         }
         let (sc, msg) = match which {
-            "inline4" => (scenes::engine_inline4(), "INLINE-4: FOUR CYLINDERS ON A CHAINED CRANKSHAFT, FIRING ORDER 1-3-4-2"),
-            "v2" => (scenes::engine_v2(), "V2 (90 DEG L-TWIN): VERTICAL + HORIZONTAL CYLINDER ON ONE CRANK PIN"),
-            "compressor" => (scenes::engine_compressor(), "ENGINE + AIR COMPRESSOR: BELT 2:1, CHECK VALVES, CLUTCH WHEN RPM > 200 AND TANK < 4 BAR"),
-            "boxer" => (scenes::engine_boxer(), "BOXER: TWO OPPOSED CYLINDERS, CRANK PINS 180 DEG APART, FIRING EVERY 360 DEG"),
-            _ => (scenes::engine_with_clutch(), "ENGINE + CLUTCH: BELT TO A LOADED WHEEL ENGAGES ABOVE 220 RPM"),
+            "inline4" => (scenes::engine_inline4(), "Inline-4: four cylinders on a chained crankshaft, firing order 1-3-4-2"),
+            "v2" => (scenes::engine_v2(), "V2 (90° L-twin): vertical + horizontal cylinder on one crank pin"),
+            "compressor" => (scenes::engine_compressor(), "Engine + air compressor: belt 2:1, check valves, clutch when RPM > 200 and tank < 4 bar"),
+            "boxer" => (scenes::engine_boxer(), "Boxer: two opposed cylinders, crank pins 180° apart, firing every 360°"),
+            _ => (scenes::engine_with_clutch(), "Engine + clutch: belt to a loaded wheel engages above 220 RPM"),
         };
         let fly = sc.flywheel;
         self.set_world(sc.grid, sc.camera);
@@ -492,9 +570,9 @@ impl App {
         self.selected_body = Some(fly);
         self.probe = Probe::Body(fly);
         self.say(if diesel {
-            "DIESEL DEMO: STARTER RULE SPINS THE CRANK, COMPRESSION IGNITES"
+            "Diesel demo: the starter rule spins the crank, compression ignites"
         } else {
-            "OTTO DEMO: STARTER RULE SPINS THE CRANK, SPARK IGNITES"
+            "Otto demo: the starter rule spins the crank, the spark ignites"
         });
     }
 
@@ -562,7 +640,7 @@ impl App {
                 self.joint.pending = None;
                 self.auto.stage = AutoStage::Sensor;
                 self.body_buffer.clear();
-                self.say("CANCELLED");
+                self.say("Cancelled");
             } else {
                 self.menu = match self.menu {
                     None => Some(Menu::Main),
@@ -584,7 +662,7 @@ impl App {
             K::F9 => self.load_from("quick"),
             K::Space => {
                 self.paused = !self.paused;
-                self.say(if self.paused { "PAUSED (SPACE)" } else { "RUNNING" });
+                self.say(if self.paused { "Paused (Space)" } else { "Running" });
             }
             K::Period if self.paused => {
                 self.grid.step(SIM_DT as f32);
@@ -598,17 +676,17 @@ impl App {
             K::BracketRight => self.brush.radius = (self.brush.radius + 1).min(30),
             K::KeyI => {
                 self.inspect = !self.inspect;
-                self.say(if self.inspect { "INSPECT ON: CLICK ANY PART TO SEE HOW IT WORKS" } else { "INSPECT OFF" });
+                self.say(if self.inspect { "Inspect on: click any part to see how it works" } else { "Inspect off" });
             }
             K::KeyB => {
                 let i = SHAPES.iter().position(|(sh, _)| *sh == self.shape).unwrap_or(0);
                 self.shape = SHAPES[(i + 1) % SHAPES.len()].0;
-                self.say(format!("BRUSH SHAPE: {}", SHAPES[(i + 1) % SHAPES.len()].1));
+                self.say(format!("Brush shape: {}", SHAPES[(i + 1) % SHAPES.len()].1));
             }
             K::KeyR => {
                 self.brush.pump_dir = (self.brush.pump_dir + 1) % 4;
-                let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
-                self.say(format!("FAN / CHECK VALVE DIRECTION: {d}"));
+                let d = ["Right", "Left", "Down", "Up"][self.brush.pump_dir as usize];
+                self.say(format!("Fan / check valve direction: {d}"));
             }
             K::KeyW | K::ArrowUp => self.cam.1 -= 8,
             K::KeyS | K::ArrowDown => self.cam.1 += 8,
@@ -665,7 +743,7 @@ impl App {
             Tab::Mat => self.paint(gx, gy, r),
             Tab::Body if self.body_tool == BodyTool::Draw => {
                 let PaintKind::Material(m) = self.brush.paint else {
-                    self.warn("PICK A SOLID MATERIAL IN MAT TAB");
+                    self.warn("Pick a solid material in Paint tab");
                     return;
                 };
                 if m == Material::Empty {
@@ -825,7 +903,7 @@ impl App {
                     None => Probe::Cell(cx, cy),
                 };
                 self.probe_hist.clear();
-                self.say("PROBE SET");
+                self.say("Probe set");
             }
             _ => {}
         }
@@ -846,18 +924,18 @@ impl App {
                 Some(b) => {
                     let f = !self.grid.body_is_fixed(b);
                     self.grid.set_body_fixed(b, f);
-                    self.say(format!("BODY {b} {}", if f { "FIXED" } else { "FREE" }));
+                    self.say(format!("Body {b} {}", if f { "Fixed" } else { "Free" }));
                 }
-                None => self.warn("NO BODY HERE"),
+                None => self.warn("No body here"),
             },
             BodyTool::Delete => match hit {
                 Some(b) => {
                     self.grid.remove_rotating_body(b);
                     self.selected_body = None;
                     self.probe = Probe::None;
-                    self.say(format!("BODY {b} DELETED (WITH ITS JOINTS AND RULES)"));
+                    self.say(format!("Body {b} deleted (with its joints and rules)"));
                 }
-                None => self.warn("NO BODY HERE"),
+                None => self.warn("No body here"),
             },
         }
     }
@@ -871,7 +949,7 @@ impl App {
                 // Przegub w punkcie: dwie nałożone bryły → między nimi; jedna
                 // → do świata.
                 let Some(b) = top else {
-                    self.warn("CLICK ON A BODY (OR WHERE TWO BODIES OVERLAP)");
+                    self.warn("Click on a body (or where two bodies overlap)");
                     return;
                 };
                 let a = if bodies.len() >= 2 { Some(bodies[bodies.len() - 2]) } else { None };
@@ -880,8 +958,8 @@ impl App {
                     max_torque: self.joint.motor_torque,
                 });
                 match self.grid.add_revolute_joint(a, b, (fx, fy), motor, friction) {
-                    Some(j) => self.say(format!("PIN J{j}: BODY {b} TO {}", a.map_or("WORLD".to_string(), |a| format!("BODY {a}")))),
-                    None => self.warn("PIN FAILED"),
+                    Some(j) => self.say(format!("Pin J{j}: body {b} to {}", a.map_or("World".to_string(), |a| format!("Body {a}")))),
+                    None => self.warn("Pin failed"),
                 }
             }
             JointTool::Gear | JointTool::Belt | JointTool::Rack | JointTool::Spring => {
@@ -891,7 +969,7 @@ impl App {
                     let res = match self.joint.tool {
                         JointTool::Gear | JointTool::Belt => {
                             let Some(b) = top.filter(|&t| t != a) else {
-                                self.warn("SECOND CLICK MUST BE ON ANOTHER BODY");
+                                self.warn("Second click must be on another body");
                                 return;
                             };
                             let mag = if self.joint.auto_ratio {
@@ -903,19 +981,19 @@ impl App {
                             };
                             // Zazębione koła kręcą się w przeciwne strony, pasek w tę samą.
                             let ratio = if self.joint.tool == JointTool::Gear { -mag } else { mag };
-                            let name = if self.joint.tool == JointTool::Gear { "GEAR" } else { "BELT" };
-                            self.grid.add_gear_joint(a, b, ratio).map(|j| format!("{name} J{j}: BODY {b} TURNS {:.2}X BODY {a}", ratio))
+                            let name = if self.joint.tool == JointTool::Gear { "Gear" } else { "Belt" };
+                            self.grid.add_gear_joint(a, b, ratio).map(|j| format!("{name} J{j}: body {b} turns {:.2}× body {a}", ratio))
                         }
                         JointTool::Rack => {
                             let Some(b) = top.filter(|&t| t != a) else {
-                                self.warn("SECOND CLICK MUST BE ON THE RACK BODY");
+                                self.warn("Second click must be on the rack body");
                                 return;
                             };
                             // Oś listwy: styczna do koła w punkcie styku.
                             let (cx, cy, _, _) = self.grid.body_kinematics(a).unwrap_or((px, py, 0.0, 0.0));
                             let d = (fx - cx, fy - cy);
                             let axis = (-d.1, d.0);
-                            self.grid.add_rack_joint(a, b, axis, (fx, fy)).map(|j| format!("RACK J{j}"))
+                            self.grid.add_rack_joint(a, b, axis, (fx, fy)).map(|j| format!("Rack J{j}"))
                         }
                         _ => {
                             let b_other = bodies.iter().rev().copied().find(|&t| t != a);
@@ -923,23 +1001,23 @@ impl App {
                                 Some(b) => self.grid.add_spring_joint(Some(a), (px, py), b, (fx, fy), self.joint.stiffness, self.joint.damping),
                                 None => self.grid.add_spring_joint(None, (fx, fy), a, (px, py), self.joint.stiffness, self.joint.damping),
                             }
-                            .map(|j| format!("SPRING J{j}"))
+                            .map(|j| format!("Spring J{j}"))
                         }
                     };
                     match res {
                         Some(m) => self.say(m),
-                        None => self.warn("JOINT FAILED"),
+                        None => self.warn("Joint failed"),
                     }
                 } else {
                     let Some(b) = top else {
-                        self.warn("FIRST CLICK MUST BE ON A BODY");
+                        self.warn("First click must be on a body");
                         return;
                     };
                     self.joint.pending = Some(((fx, fy), Some(b)));
                     self.say(match self.joint.tool {
-                        JointTool::Gear | JointTool::Belt => "NOW CLICK THE SECOND WHEEL",
-                        JointTool::Rack => "NOW CLICK THE RACK WHERE THE WHEEL TOUCHES IT",
-                        _ => "NOW CLICK THE OTHER END (BODY OR WORLD)",
+                        JointTool::Gear | JointTool::Belt => "Now click the second wheel",
+                        JointTool::Rack => "Now click the rack where the wheel touches it",
+                        _ => "Now click the other end (body or world)",
                     });
                 }
             }
@@ -950,11 +1028,11 @@ impl App {
                     let res = match self.joint.tool {
                         JointTool::Weld => {
                             let a = top.filter(|&t| t != b);
-                            self.grid.add_weld_joint(a, b).map(|j| format!("WELD J{j}"))
+                            self.grid.add_weld_joint(a, b).map(|j| format!("Weld J{j}"))
                         }
                         JointTool::Rod => {
                             let a = bodies.iter().rev().copied().find(|&t| t != b);
-                            self.grid.add_distance_joint(a, (fx, fy), b, (px, py)).map(|j| format!("ROD J{j}"))
+                            self.grid.add_distance_joint(a, (fx, fy), b, (px, py)).map(|j| format!("Rod J{j}"))
                         }
                         _ => {
                             // Prowadnica: oś = kierunek od pierwszego do drugiego
@@ -964,32 +1042,32 @@ impl App {
                             let a = others.iter().rev().copied().find(|&t| t != b);
                             self.grid
                                 .add_prismatic_joint(a, b, (px, py), (fx - px, fy - py), None, friction)
-                                .map(|j| format!("SLIDER J{j}"))
+                                .map(|j| format!("Slider J{j}"))
                         }
                     };
                     match res {
                         Some(m) => self.say(m),
-                        None => self.warn("JOINT FAILED (SAME BODY OR ZERO AXIS?)"),
+                        None => self.warn("Joint failed (same body or zero axis?)"),
                     }
                 } else {
                     let Some(b) = top else {
-                        self.warn("FIRST CLICK MUST BE ON A BODY");
+                        self.warn("First click must be on a body");
                         return;
                     };
                     self.joint.pending = Some(((fx, fy), Some(b)));
                     self.say(match self.joint.tool {
-                        JointTool::Weld => "NOW CLICK THE OTHER BODY (EMPTY = WORLD)",
-                        JointTool::Rod => "NOW CLICK THE OTHER END (BODY OR WORLD)",
-                        _ => "NOW CLICK ALONG THE SLIDE DIRECTION",
+                        JointTool::Weld => "Now click the other body (empty = world)",
+                        JointTool::Rod => "Now click the other end (body or world)",
+                        _ => "Now click along the slide direction",
                     });
                 }
             }
             JointTool::Delete => match self.grid.joint_near(fx, fy, 3.0) {
                 Some(j) => {
                     self.grid.remove_joint(j);
-                    self.say(format!("JOINT J{j} DELETED"));
+                    self.say(format!("Joint J{j} deleted"));
                 }
-                None => self.warn("NO JOINT NEAR"),
+                None => self.warn("No joint near"),
             },
         }
     }
@@ -997,7 +1075,7 @@ impl App {
     fn make_sensor(&mut self, kind: SensorKind, fx: f32, fy: f32, cx: usize, cy: usize) -> Option<Sensor> {
         if kind.on_body() {
             let Some(body) = self.grid.body_at_world(fx, fy) else {
-                self.warn("CLICK ON A BODY FOR THIS SENSOR");
+                self.warn("Click on a body for this sensor");
                 return None;
             };
             let period_deg = if self.auto.period720 { 720.0 } else { 360.0 };
@@ -1010,7 +1088,7 @@ impl App {
         }
         if kind == SensorKind::JointLen {
             let Some(joint) = self.grid.joint_near(fx, fy, 3.0) else {
-                self.warn("CLICK NEAR A JOINT (SLIDE OR SPRING) FOR THIS SENSOR");
+                self.warn("Click near a joint (slide or spring) for this sensor");
                 return None;
             };
             return Some(Sensor::JointLength { joint });
@@ -1044,7 +1122,7 @@ impl App {
             AutoStage::Sensor => {
                 if let Some(s) = self.make_sensor(self.auto.sensor, fx, fy, cx, cy) {
                     self.auto.stage = AutoStage::Actuator(s);
-                    self.say(format!("SENSOR {}. NOW CLICK THE ACTUATOR", sensor_desc(&s)));
+                    self.say(format!("Sensor {}. Now click the actuator", sensor_desc(&s)));
                 }
             }
             AutoStage::Actuator(sensor) => {
@@ -1053,21 +1131,21 @@ impl App {
                 let act = match a.act {
                     ActKind::Valve => {
                         if !matches!(m, Material::Valve | Material::ValveOpen) {
-                            self.warn("CLICK A VALVE CELL");
+                            self.warn("Click a valve cell");
                             return;
                         }
                         Actuator::Valve { x: cx, y: cy }
                     }
                     ActKind::Spark => {
                         if m != Material::SparkPlug {
-                            self.warn("CLICK A SPARK PLUG CELL");
+                            self.warn("Click a spark plug cell");
                             return;
                         }
                         Actuator::Spark { x: cx, y: cy }
                     }
                     ActKind::Injector => {
                         if m != Material::Injector {
-                            self.warn("CLICK AN INJECTOR CELL");
+                            self.warn("Click an injector cell");
                             return;
                         }
                         Actuator::Injector { x: cx, y: cy, nozzle_area_mm2: a.nozzle_mm2, rail_pressure_bar: a.rail_bar, dose_g: a.dose_g }
@@ -1080,7 +1158,7 @@ impl App {
                     ActKind::Motor => {
                         let joint = self.grid.joint_near(fx, fy, 3.0).filter(|&j| matches!(self.grid.joints()[j].kind, JointKind::Revolute { .. }));
                         let Some(joint) = joint else {
-                            self.warn("CLICK NEAR A PIN JOINT");
+                            self.warn("Click near a pin joint");
                             return;
                         };
                         Actuator::JointMotor {
@@ -1102,7 +1180,7 @@ impl App {
                             .min_by(|a, b| a.1.total_cmp(&b.1))
                             .map(|(j, _)| j);
                         let Some(joint) = joint else {
-                            self.warn("CLICK A WHEEL OF A GEAR, BELT OR RACK JOINT");
+                            self.warn("Click a wheel of a gear, belt or rack joint");
                             return;
                         };
                         Actuator::Clutch { joint }
@@ -1110,7 +1188,7 @@ impl App {
                 };
                 if self.auto.gate {
                     self.auto.stage = AutoStage::Gate(sensor, act);
-                    self.say("NOW CLICK THE GATE SENSOR TARGET");
+                    self.say("Now click the gate sensor target");
                 } else {
                     self.finish_rule(sensor, act, None);
                 }
@@ -1140,7 +1218,7 @@ impl App {
         self.grid.add_automation_rule(rule);
         self.auto.stage = AutoStage::Sensor;
         let n = self.grid.automation_rules().len();
-        self.say(format!("RULE {} ADDED", n - 1));
+        self.say(format!("Rule {} added", n - 1));
     }
 
     // ── Przebiegi UI (stan pól tekstowych pożyczany na czas przebiegu) ────
@@ -1148,11 +1226,17 @@ impl App {
     /// Panel boczny; zwraca (klik zużyty, chwycony suwak).
     pub(crate) fn run_panel(&mut self, v: &mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) -> (bool, Option<u32>) {
         let mut st = std::mem::take(&mut self.ui);
+        // Pod otwartym menu panel nie reaguje na kursor.
+        let cursor = st.cursor;
+        if self.menu.is_some() {
+            st.cursor = None;
+        }
         let r = {
             let mut ui = ImUi::new(v, &mut st, input, ww, wh);
             self.panel(&mut ui);
             (ui.consumed, ui.grabbed_slider)
         };
+        st.cursor = cursor;
         self.ui = st;
         r
     }
@@ -1160,10 +1244,15 @@ impl App {
     /// Okno menu nad światem (gdy otwarte).
     pub(crate) fn run_menu(&mut self, v: &mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) -> (bool, Option<u32>) {
         let Some(page) = self.menu else { return (false, None) };
+        if self.menu_scroll_page != Some(page) {
+            self.menu_scroll_page = Some(page);
+            self.menu_scroll = 0.0;
+        }
         let mut st = std::mem::take(&mut self.ui);
         let (w, h) = match page {
-            Menu::Guide(_) | Menu::Controls => (560.0f32.min(ww - 40.0), (wh - 60.0).min(620.0)),
-            _ => (320.0, (wh - 60.0).min(560.0)),
+            Menu::Guide(_) | Menu::Controls => (620.0f32.min(ww - 32.0), (wh - 48.0).min(640.0)),
+            Menu::Main => (460.0f32.min(ww - 32.0), (wh - 48.0).min(600.0)),
+            _ => (380.0f32.min(ww - 32.0), (wh - 48.0).min(560.0)),
         };
         let (x, y) = ((ww - w) / 2.0, (wh - h) / 2.0);
         let r = {
@@ -1192,144 +1281,137 @@ impl App {
         self.scene_files = files.into_iter().map(|(_, n)| n).collect();
     }
 
+    /// Przewijana środkowa część strony menu: od bieżącego `ui.y` do
+    /// `bottom - footer` (stopka z przyciskami zostaje na miejscu).
+    fn menu_body(&mut self, ui: &mut ImUi, bottom: f32, footer: f32, body: impl FnOnce(&mut Self, &mut ImUi)) {
+        let top = ui.y;
+        ui.begin_scroll(top, bottom - footer, self.menu_scroll);
+        body(self, ui);
+        self.menu_scroll_max = ui.end_scroll();
+        self.menu_scroll = self.menu_scroll.min(self.menu_scroll_max);
+        ui.y = bottom - footer + 6.0;
+    }
+
     fn menu_page(&mut self, ui: &mut ImUi, page: Menu, bottom: f32) {
+        let footer_rows = |n: usize| n as f32 * (ROW_H + 4.0) + 10.0;
         match page {
             Menu::Main => {
-                ui.title("ENGINE SANDBOX");
-                ui.text("BUILD MACHINES FROM REAL PHYSICS: GAS, FIRE, LIQUIDS, RIGID BODIES, JOINTS AND AUTOMATION.", COL_DIM);
-                ui.space(6.0);
-                if ui.button("CONTINUE (ESC)", true) {
-                    self.menu = None;
-                }
-                if ui.button("BUILD GUIDE: YOUR FIRST ENGINE", false) {
-                    self.menu = Some(Menu::Guide(0));
-                }
-                if ui.button("CONTROLS", false) {
-                    self.menu = Some(Menu::Controls);
-                }
-                ui.space(6.0);
-                if ui.button("NEW SANDBOX", false) {
-                    self.set_world(scenes::sandbox_world(), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
-                    self.menu = None;
-                }
-                if ui.button("NEW EMPTY WORLD", false) {
-                    self.set_world(scenes::empty_world(scenes::SANDBOX_W, scenes::SANDBOX_H), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
-                    self.menu = None;
-                }
-                if ui.button("DEMO: OTTO ENGINE", false) {
-                    self.load_engine(false);
-                    self.menu = None;
-                }
-                if ui.button("DEMO: DIESEL ENGINE", false) {
-                    self.load_engine(true);
-                    self.menu = None;
-                }
-                if ui.button("DEMO: INLINE-4 ENGINE", false) {
-                    self.load_demo("inline4");
-                    self.menu = None;
-                }
-                if ui.button("DEMO: ENGINE DRIVING A MACHINE", false) {
-                    self.load_demo("clutch");
-                    self.menu = None;
-                }
-                for (key, label) in [
-                    ("v2", "DEMO: V2 ENGINE"),
-                    ("boxer", "DEMO: BOXER ENGINE"),
-                    ("compressor", "DEMO: ENGINE + AIR COMPRESSOR"),
-                    ("windmill", "DEMO: WINDMILL"),
-                    ("pump", "DEMO: WATER PUMP"),
-                    ("wheel", "DEMO: WATER WHEEL"),
-                    ("pneumatic", "DEMO: PNEUMATIC ACTUATOR"),
-                ] {
-                    if ui.button(label, false) {
-                        self.load_demo(key);
-                        self.menu = None;
+                ui.title("Engine Sandbox");
+                self.menu_body(ui, bottom, footer_rows(1), |app, ui| {
+                    ui.text("Build machines from real physics: gas, fire, liquids, rigid bodies, joints and automation.", COL_DIM);
+                    ui.space(4.0);
+                    if ui.button("Continue  (Esc)", true) {
+                        app.menu = None;
                     }
-                }
-                if ui.button("DEMO: GEARS AND MECHANISMS", false) {
-                    let (g, cam) = scenes::mechanisms_demo();
-                    self.set_world(g, cam);
-                    self.show_joints = true;
-                    self.say("GEARS DEMO: MOTOR -> GEARS -> BELT (CLUTCH AT 4 S), RACK JACK, SPRING");
-                    self.menu = None;
-                }
-                ui.space(6.0);
-                if ui.button("SAVE SCENE AS...", false) {
-                    self.menu = Some(Menu::Save);
-                }
-                if ui.button("LOAD SCENE...", false) {
-                    self.refresh_scene_files();
-                    self.menu = Some(Menu::Load);
-                }
-                ui.space(6.0);
-                if ui.button("QUIT", false) {
+                    match ui.choice(&["Build guide", "Controls"], None, 2) {
+                        Some(0) => app.menu = Some(Menu::Guide(0)),
+                        Some(1) => app.menu = Some(Menu::Controls),
+                        _ => {}
+                    }
+                    ui.heading("New world");
+                    match ui.choice(&["Sandbox", "Empty world"], None, 2) {
+                        Some(0) => {
+                            app.new_world(false);
+                            app.menu = None;
+                        }
+                        Some(1) => {
+                            app.new_world(true);
+                            app.menu = None;
+                        }
+                        _ => {}
+                    }
+                    ui.heading("Demos");
+                    let labels: Vec<&str> = DEMOS.iter().map(|d| d.1).collect();
+                    if let Some(i) = ui.choice(&labels, None, 2) {
+                        app.load_demo(DEMOS[i].0);
+                        app.menu = None;
+                    }
+                    ui.heading("Files");
+                    match ui.choice(&["Save scene as…", "Load scene…"], None, 2) {
+                        Some(0) => app.menu = Some(Menu::Save),
+                        Some(1) => {
+                            app.refresh_scene_files();
+                            app.menu = Some(Menu::Load);
+                        }
+                        _ => {}
+                    }
+                });
+                if ui.button("Quit", false) {
                     self.quit = true;
                 }
             }
             Menu::Save => {
-                ui.title("SAVE SCENE");
-                ui.text("CLICK THE NAME, TYPE, PRESS ENTER.", COL_DIM);
+                ui.title("Save scene");
+                ui.text("Click the name, type, press Enter.", COL_DIM);
                 let name = self.save_name.clone();
-                if let Some(n) = ui.text_field("NAME", &name) {
+                if let Some(n) = ui.text_field("Name", &name) {
                     let n: String = n.trim().chars().map(|c| if c == ' ' { '_' } else { c }).collect();
                     if !n.is_empty() {
                         self.save_name = n;
                     }
                 }
-                if ui.button(&format!("SAVE AS {}", self.save_name.to_uppercase()), true) {
+                if ui.button(&format!("Save as {}", self.save_name), true) {
                     let n = self.save_name.clone();
                     self.save_to(&n);
                     self.menu = None;
                 }
-                if ui.button("BACK", false) {
+                if ui.button("Back", false) {
                     self.menu = Some(Menu::Main);
                 }
                 let status = self.status.clone();
                 ui.text(&status, if self.status_warn { COL_WARN } else { COL_OK });
             }
             Menu::Load => {
-                ui.title("LOAD SCENE");
-                if self.scene_files.is_empty() {
-                    ui.text("NO SAVED SCENES YET (SCENES FOLDER). SAVE ONE WITH F5 OR SAVE AS.", COL_DIM);
-                }
-                let max_rows = ((bottom - ui.y - 60.0) / 19.0).max(1.0) as usize;
-                let files = self.scene_files.clone();
-                for f in files.iter().take(max_rows) {
-                    if ui.button(&f.to_uppercase(), false) {
-                        self.load_from(f);
-                        self.save_name = f.clone();
-                        self.menu = None;
+                ui.title("Load scene");
+                self.menu_body(ui, bottom, footer_rows(1), |app, ui| {
+                    if app.scene_files.is_empty() {
+                        ui.text("No saved scenes yet (scenes folder). Save one with F5 or Save as.", COL_DIM);
                     }
-                }
-                if ui.button("BACK", false) {
+                    let files = app.scene_files.clone();
+                    for f in files.iter() {
+                        if ui.button(f, false) {
+                            app.load_from(f);
+                            app.save_name = f.clone();
+                            app.menu = None;
+                        }
+                    }
+                });
+                if ui.button("Back", false) {
                     self.menu = Some(Menu::Main);
                 }
             }
             Menu::Controls => {
-                ui.title("CONTROLS");
-                for line in CONTROLS_TEXT {
-                    ui.text(line, if line.ends_with(':') { COL_HEAD } else { COL_TEXT });
-                }
-                ui.space(6.0);
-                if ui.button("BACK", false) {
+                ui.title("Controls");
+                self.menu_body(ui, bottom, footer_rows(1), |_, ui| {
+                    for line in CONTROLS_TEXT {
+                        if line.ends_with(':') {
+                            ui.heading(line.trim_end_matches(':'));
+                        } else {
+                            ui.text(line, COL_TEXT);
+                        }
+                    }
+                });
+                if ui.button("Back", false) {
                     self.menu = Some(Menu::Main);
                 }
             }
             Menu::Guide(k) => {
                 let k = k.min(GUIDE.len() - 1);
                 let (title, lines) = GUIDE[k];
-                ui.title(&format!("{}/{}  {title}", k + 1, GUIDE.len()));
-                for line in lines.iter() {
-                    ui.text(line, if line.starts_with('-') { COL_TEXT } else { COL_DIM });
-                    ui.space(2.0);
-                }
-                ui.y = ui.y.max(bottom - 3.0 * 19.0 - 8.0);
-                match ui.choice(&["< PREV", "NEXT >"], None, 2) {
+                ui.title(title);
+                ui.text(&format!("Step {} of {}", k + 1, GUIDE.len()), COL_DIM);
+                self.menu_body(ui, bottom, footer_rows(2), |_, ui| {
+                    for line in lines.iter() {
+                        ui.text(line, if line.starts_with('-') { COL_TEXT } else { COL_DIM });
+                        ui.space(2.0);
+                    }
+                });
+                match ui.choice(&["◀ Previous", "Next ▶"], None, 2) {
                     Some(0) => self.menu = Some(Menu::Guide(k.saturating_sub(1))),
                     Some(1) => self.menu = Some(Menu::Guide((k + 1).min(GUIDE.len() - 1))),
                     _ => {}
                 }
-                match ui.choice(&["CLOSE AND BUILD", "MAIN MENU"], None, 2) {
+                match ui.choice(&["Close and build", "Main menu"], None, 2) {
                     Some(0) => self.menu = None,
                     Some(1) => self.menu = Some(Menu::Main),
                     _ => {}
@@ -1338,10 +1420,17 @@ impl App {
         }
     }
 
+    fn new_world(&mut self, empty: bool) {
+        let g = if empty { scenes::empty_world(scenes::SANDBOX_W, scenes::SANDBOX_H) } else { scenes::sandbox_world() };
+        self.set_world(g, (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
+        self.say(if empty { "New empty world" } else { "New sandbox" });
+    }
+
     // ── Panel ────────────────────────────────────────────────────────────
 
     pub(crate) fn panel(&mut self, ui: &mut ImUi) {
-        let label = if self.inspect { "INSPECT ON (I)" } else { "INSPECT (I)" };
+        // Nagłówek (stały): narzędzie Inspect i zakładki.
+        let label = if self.inspect { "Inspect: on  (I)" } else { "Inspect  (I)" };
         if ui.button(label, self.inspect) {
             self.inspect = !self.inspect;
         }
@@ -1350,7 +1439,11 @@ impl App {
         if let Some(i) = ui.choice(&labels, sel, 3) {
             self.tab = TABS[i].0;
         }
-        ui.space(4.0);
+        // Treść zakładki: przewijana kółkiem myszy.
+        let top = ui.y;
+        let i = self.tab_index();
+        self.panel_scroll[i] = self.panel_scroll[i].min(self.panel_scroll_max.max(0.0));
+        ui.begin_scroll(top, ui.wh, self.panel_scroll[i]);
         match self.tab {
             Tab::Mat => self.panel_mat(ui),
             Tab::Body => self.panel_body(ui),
@@ -1359,15 +1452,15 @@ impl App {
             Tab::Scene => self.panel_scene(ui),
             Tab::View => self.panel_view(ui),
         }
-        // Pasek stanu na dole panelu.
-        let col = if self.status_warn { COL_WARN } else { COL_OK };
-        ui.y = ui.y.max(ui.wh - 34.0);
-        let status = self.status.clone();
-        ui.text(&status, col);
+        self.panel_scroll_max = ui.end_scroll();
+        // Cień pod nagłówkiem, gdy treść jest przewinięta.
+        if self.panel_scroll[i] > 0.5 {
+            push_rect(ui.v, 0.0, top, PANEL_WIDTH_PX - 1.0, 3.0, [0.0, 0.0, 0.0, 0.35], ui.ww, ui.wh);
+        }
     }
 
     fn panel_mat(&mut self, ui: &mut ImUi) {
-        ui.heading("MATERIALS");
+        ui.heading("Materials");
         let items: Vec<([u8; 4], &str)> = PAINT_OPTIONS[..PAINT_OPTION_COUNT].iter().map(|p| (p.swatch_color(), p.label())).collect();
         let sel = PAINT_OPTIONS[..PAINT_OPTION_COUNT].iter().position(|p| *p == self.brush.paint);
         if let Some(i) = ui.swatches(&items, sel) {
@@ -1375,19 +1468,20 @@ impl App {
         }
         self.shape_choice(ui);
         let mut r = self.brush.radius as f32;
-        if ui.slider("BRUSH RADIUS", &mut r, 0.0, 30.0, false, &format!("{}", self.brush.radius)) {
+        if ui.slider("Brush radius", &mut r, 0.0, 30.0, false, &format!("{}", self.brush.radius)) {
             self.brush.radius = r.round() as isize;
         }
         if self.brush.paint == PaintKind::PumpPlace {
-            let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
-            ui.text(&format!("FAN BLOWS {d} (R ROTATES)"), COL_TEXT);
+            let d = ["Right", "Left", "Down", "Up"][self.brush.pump_dir as usize];
+            ui.text(&format!("Fan blows {d} (R rotates)"), COL_TEXT);
         }
         if self.brush.paint == PaintKind::Material(Material::CheckValve) {
-            let d = ["RIGHT", "LEFT", "DOWN", "UP"][self.brush.pump_dir as usize];
-            ui.text(&format!("CHECK VALVE LETS GAS FLOW {d} ONLY (R ROTATES). OPENS BY ITSELF AT 0.01 BAR, CLOSES ON BACKFLOW. LIGHT EDGE = OUTLET.", ), COL_TEXT);
+            let d = ["Right", "Left", "Down", "Up"][self.brush.pump_dir as usize];
+            ui.text(&format!("Check valve lets gas flow {d} only (R rotates). Opens by itself at 0.01 bar, closes on backflow. Light edge = outlet.", ), COL_TEXT);
         }
-        ui.text("LMB PAINT  RMB HEAT  MMB BLAST", COL_DIM);
-        ui.text("VALVE: OPENED/CLOSED BY RULES. SPARK/INJECT: FIRED BY RULES (AUTO TAB)", COL_DIM);
+        ui.heading("Mouse");
+        ui.text("Left: paint · Right: heat · Middle: blast", COL_DIM);
+        ui.text("Valves open and close, spark plugs and injectors fire only by rules (Auto tab).", COL_DIM);
     }
 
     fn shape_choice(&mut self, ui: &mut ImUi) {
@@ -1396,58 +1490,57 @@ impl App {
             self.shape = SHAPES[i].0;
         }
         if self.shape != BrushShape::Circle {
-            ui.text("DRAG FROM START TO END. LINE/BOX THICKNESS = BRUSH SIZE.", COL_DIM);
+            ui.text("Drag from start to end. Line/box thickness = brush size.", COL_DIM);
         }
     }
 
     fn panel_body(&mut self, ui: &mut ImUi) {
-        ui.heading("RIGID BODIES");
-        let tools = [(BodyTool::Draw, "DRAW"), (BodyTool::Select, "SELECT"), (BodyTool::Fix, "FIX"), (BodyTool::Delete, "DELETE")];
+        ui.heading("Rigid bodies");
+        let tools = [(BodyTool::Draw, "Draw"), (BodyTool::Select, "Select"), (BodyTool::Fix, "Fix"), (BodyTool::Delete, "Delete")];
         let sel = tools.iter().position(|(t, _)| *t == self.body_tool);
         if let Some(i) = ui.choice(&tools.iter().map(|t| t.1).collect::<Vec<_>>(), sel, 4) {
             self.body_tool = tools[i].0;
         }
         match self.body_tool {
             BodyTool::Draw => {
-                ui.text(&format!("MATERIAL: {} (MAT TAB)", self.brush.paint.label()), COL_TEXT);
+                ui.text(&format!("Material: {} (Paint tab)", self.brush.paint.label()), COL_TEXT);
                 self.shape_choice(ui);
-                ui.text("PAINT THE SHAPE, THEN CREATE. ERASE REMOVES FROM SHAPE.", COL_DIM);
-                ui.checkbox("ROTATING", &mut self.body_spin);
-                ui.checkbox("FIXED IN PLACE", &mut self.body_fixed);
+                ui.text("Paint the shape, then Create (or press Enter). Erase removes cells from the shape.", COL_DIM);
+                ui.checkbox("Rotating", &mut self.body_spin);
+                ui.checkbox("Fixed in place", &mut self.body_fixed);
                 let n = self.body_buffer.len();
-                if ui.button(&format!("CREATE ({n} CELLS) ENTER"), n > 0) {
+                if ui.button(&format!("Create body ({n} cells)"), n > 0) {
                     let msg = commit_body_buffer(&mut self.grid, &mut self.body_buffer, self.body_spin, self.body_fixed);
                     self.say(msg);
                 }
-                if ui.button("CLEAR SHAPE", false) {
+                if ui.button("Clear shape", false) {
                     self.body_buffer.clear();
                 }
             }
             BodyTool::Select => {
-                ui.text("CLICK A BODY", COL_DIM);
+                ui.text("Click a body", COL_DIM);
             }
-            BodyTool::Fix => ui.text("CLICK A BODY TO PIN IT TO THE WORLD / FREE IT", COL_DIM),
-            BodyTool::Delete => ui.text("CLICK A BODY TO DELETE IT", COL_DIM),
+            BodyTool::Fix => ui.text("Click a body to pin it to the world / free it", COL_DIM),
+            BodyTool::Delete => ui.text("Click a body to delete it", COL_DIM),
         }
         if let Some(b) = self.selected_body.filter(|&b| b < self.grid.rotating_body_count()) {
             self.target_rpm_ui(ui);
-            ui.heading(&format!("BODY {b}"));
+            ui.heading(&format!("Body {b}"));
             if let Some((x, y, ang, w)) = self.grid.body_kinematics(b) {
-                ui.text(&format!("MASS {:.1} KG", self.grid.body_mass_kg(b)), COL_TEXT);
-                ui.text(&format!("POS {x:.1},{y:.1}  ANG {:.0}", ang.to_degrees().rem_euclid(360.0)), COL_TEXT);
-                ui.text(&format!("RPM {:.1}", w * 60.0 / std::f32::consts::TAU), COL_TEXT);
+                ui.text(&format!("{:.1} RPM · mass {:.1} kg", w * 60.0 / std::f32::consts::TAU, self.grid.body_mass_kg(b)), COL_TEXT);
+                ui.text(&format!("At {x:.1},{y:.1} · angle {:.0}°", ang.to_degrees().rem_euclid(360.0)), COL_DIM);
             }
             let fixed = self.grid.body_is_fixed(b);
-            if ui.button(if fixed { "UNFIX" } else { "FIX" }, fixed) {
+            if ui.button(if fixed { "Unfix" } else { "Fix" }, fixed) {
                 self.grid.set_body_fixed(b, !fixed);
             }
-            if ui.button("DELETE BODY", false) {
+            if ui.button("Delete body", false) {
                 self.grid.remove_rotating_body(b);
                 self.selected_body = None;
                 self.probe = Probe::None;
             }
         }
-        ui.text(&format!("{} BODIES", self.grid.rotating_body_count()), COL_DIM);
+        ui.text(&format!("{} bodies", self.grid.rotating_body_count()), COL_DIM);
     }
 
     fn panel_joint(&mut self, ui: &mut ImUi) {
@@ -1457,90 +1550,90 @@ impl App {
         } else {
             self.selected_joint = None;
         }
-        ui.heading("JOINTS");
+        ui.heading("Joints");
         let tools = [
-            (JointTool::Pin, "PIN"),
-            (JointTool::Slide, "SLIDE"),
-            (JointTool::Rod, "ROD"),
-            (JointTool::Weld, "WELD"),
-            (JointTool::Delete, "DEL"),
-            (JointTool::Gear, "GEAR"),
-            (JointTool::Belt, "BELT"),
-            (JointTool::Rack, "RACK"),
-            (JointTool::Spring, "SPRING"),
+            (JointTool::Pin, "Pin"),
+            (JointTool::Slide, "Slide"),
+            (JointTool::Rod, "Rod"),
+            (JointTool::Weld, "Weld"),
+            (JointTool::Delete, "Delete"),
+            (JointTool::Gear, "Gear"),
+            (JointTool::Belt, "Belt"),
+            (JointTool::Rack, "Rack"),
+            (JointTool::Spring, "Spring"),
         ];
         let sel = tools.iter().position(|(t, _)| *t == self.joint.tool);
-        if let Some(i) = ui.choice(&tools.iter().map(|t| t.1).collect::<Vec<_>>(), sel, 5) {
+        if let Some(i) = ui.choice(&tools.iter().map(|t| t.1).collect::<Vec<_>>(), sel, 3) {
             self.joint.tool = tools[i].0;
             self.joint.pending = None;
         }
         let help = match self.joint.tool {
-            JointTool::Pin => "CLICK A POINT: PINS THE BODY TO THE WORLD, OR TWO OVERLAPPING BODIES TOGETHER (AXLE, CRANK PIN).",
-            JointTool::Slide => "CLICK THE BODY, THEN A POINT ALONG THE AXIS (PISTON IN A CYLINDER). NO ROTATION.",
-            JointTool::Rod => "CLICK A POINT ON BODY 1, THEN ON BODY 2 OR WORLD: RIGID ROD (CONNECTING ROD).",
-            JointTool::Weld => "CLICK BODY 1, THEN BODY 2 (EMPTY = WORLD): GLUES THEM.",
-            JointTool::Delete => "CLICK NEAR A JOINT MARKER.",
-            JointTool::Gear => "MESHING GEARS: CLICK WHEEL 1, THEN WHEEL 2 (EACH ON ITS OWN PIN). THEY TURN OPPOSITE WAYS, SPEED RATIO = RADIUS RATIO.",
-            JointTool::Belt => "BELT / CHAIN: CLICK PULLEY 1, THEN PULLEY 2. SAME DIRECTION, RATIO = RADIUS RATIO. CAN BE FAR APART.",
-            JointTool::Rack => "RACK AND PINION: CLICK THE WHEEL, THEN THE RACK WHERE THEY TOUCH (RACK USUALLY ON A SLIDE). ROTATION <-> LINE.",
-            JointTool::Spring => "SPRING: CLICK A POINT ON A BODY, THEN THE OTHER END (BODY OR WORLD). REST LENGTH = DISTANCE NOW.",
+            JointTool::Pin => "Click a point: pins the body to the world, or two overlapping bodies together (axle, crank pin).",
+            JointTool::Slide => "Click the body, then a point along the axis (piston in a cylinder). No rotation.",
+            JointTool::Rod => "Click a point on body 1, then on body 2 or world: rigid rod (connecting rod).",
+            JointTool::Weld => "Click body 1, then body 2 (empty = world): glues them.",
+            JointTool::Delete => "Click near a joint marker.",
+            JointTool::Gear => "Meshing gears: click wheel 1, then wheel 2 (each on its own pin). They turn opposite ways, speed ratio = radius ratio.",
+            JointTool::Belt => "Belt / chain: click pulley 1, then pulley 2. Same direction, ratio = radius ratio. Can be far apart.",
+            JointTool::Rack => "Rack and pinion: click the wheel, then the rack where they touch (rack usually on a slide). Rotation <-> line.",
+            JointTool::Spring => "Spring: click a point on a body, then the other end (body or world). Rest length = distance now.",
         };
         ui.text(help, COL_DIM);
         match self.joint.tool {
             JointTool::Pin => {
                 let f = self.joint.friction;
-                ui.slider("BEARING FRICTION", &mut self.joint.friction, 0.1, 5000.0, true, &format!("{f:.0} NM"));
-                ui.checkbox("MOTOR", &mut self.joint.motor);
+                ui.slider("Bearing friction", &mut self.joint.friction, 0.1, 5000.0, true, &format!("{f:.0} Nm"));
+                ui.checkbox("Motor", &mut self.joint.motor);
                 if self.joint.motor {
                     let r = self.joint.motor_rpm;
-                    ui.slider("MOTOR SPEED", &mut self.joint.motor_rpm, -600.0, 600.0, false, &format!("{r:.0} RPM"));
+                    ui.slider("Motor speed", &mut self.joint.motor_rpm, -600.0, 600.0, false, &format!("{r:.0} RPM"));
                     let t = self.joint.motor_torque;
-                    ui.slider("MOTOR MAX TORQUE", &mut self.joint.motor_torque, 1.0, 100000.0, true, &format!("{t:.0} NM"));
+                    ui.slider("Motor max torque", &mut self.joint.motor_torque, 1.0, 100000.0, true, &format!("{t:.0} Nm"));
                 }
             }
             JointTool::Slide => {
                 let f = self.joint.friction;
-                ui.slider("SLIDE FRICTION", &mut self.joint.friction, 0.1, 5000.0, true, &format!("{f:.0} N"));
+                ui.slider("Slide friction", &mut self.joint.friction, 0.1, 5000.0, true, &format!("{f:.0} N"));
             }
             JointTool::Gear | JointTool::Belt => {
-                ui.checkbox("RATIO FROM WHEEL SIZES", &mut self.joint.auto_ratio);
+                ui.checkbox("Ratio from wheel sizes", &mut self.joint.auto_ratio);
                 if !self.joint.auto_ratio {
                     let r = self.joint.ratio;
                     let txt = format!("{r:.2}X");
-                    ui.slider("SPEED RATIO (WHEEL 2 / WHEEL 1)", &mut self.joint.ratio, 0.05, 20.0, true, &txt);
+                    ui.slider("Speed ratio (wheel 2 / wheel 1)", &mut self.joint.ratio, 0.05, 20.0, true, &txt);
                 }
             }
             JointTool::Spring => {
                 let k = self.joint.stiffness;
                 let txt = format!("{k:.0} N/M");
-                ui.slider("STIFFNESS", &mut self.joint.stiffness, 10.0, 1.0e6, true, &txt);
+                ui.slider("Stiffness", &mut self.joint.stiffness, 10.0, 1.0e6, true, &txt);
                 let c = self.joint.damping;
-                let txt = format!("{c:.0} NS/M");
-                ui.slider("DAMPING", &mut self.joint.damping, 0.0, 20000.0, false, &txt);
+                let txt = format!("{c:.0} N·s/m");
+                ui.slider("Damping", &mut self.joint.damping, 0.0, 20000.0, false, &txt);
             }
             _ => {}
         }
-        if self.joint.pending.is_some() && ui.button("CANCEL (ESC)", false) {
+        if self.joint.pending.is_some() && ui.button("Cancel (Esc)", false) {
             self.joint.pending = None;
         }
-        ui.heading(&format!("{} JOINTS (CLICK TO EDIT)", self.grid.joints().len()));
+        ui.heading(&format!("{} joints (click to edit)", self.grid.joints().len()));
         let mut del = None;
         let mut sel = None;
         for (k, j) in self.grid.joints().iter().enumerate().take(12) {
             let a = j.body_a.map_or("W".to_string(), |a| a.to_string());
             let kind = match j.kind {
                 JointKind::Revolute { motor: Some(_), .. } => "PIN+M",
-                JointKind::Revolute { .. } => "PIN",
-                JointKind::Prismatic { .. } => "SLIDE",
-                JointKind::Distance { .. } => "ROD",
-                JointKind::Weld { .. } => "WELD",
+                JointKind::Revolute { .. } => "Pin",
+                JointKind::Prismatic { .. } => "Slide",
+                JointKind::Distance { .. } => "Rod",
+                JointKind::Weld { .. } => "Weld",
                 JointKind::Gear { ratio, engaged, .. } => match (ratio < 0.0, engaged) {
-                    (true, true) => "GEAR",
-                    (false, true) => "BELT",
-                    _ => "OFF",
+                    (true, true) => "Gear",
+                    (false, true) => "Belt",
+                    _ => "Off",
                 },
-                JointKind::RackPinion { .. } => "RACK",
-                JointKind::Spring { .. } => "SPRING",
+                JointKind::RackPinion { .. } => "Rack",
+                JointKind::Spring { .. } => "Spring",
             };
             match ui.list_row(&format!("J{k} {kind} {a}-{}", j.body_b), None, COL_TEXT, self.selected_joint == Some(k)) {
                 Some(RowHit::Delete) => del = Some(k),
@@ -1554,85 +1647,85 @@ impl App {
         if let Some(k) = del {
             self.grid.remove_joint(k);
             self.selected_joint = None;
-            self.say(format!("JOINT J{k} DELETED"));
+            self.say(format!("Joint J{k} deleted"));
         }
     }
 
     /// Edycja wybranego więzu: tarcie i silnik, na żywo.
     fn panel_joint_edit(&mut self, ui: &mut ImUi, k: usize) {
         let j = self.grid.joints()[k];
-        ui.heading(&format!("EDIT JOINT J{k}"));
+        ui.heading(&format!("Edit joint J{k}"));
         match j.kind {
             JointKind::Revolute { motor, friction_torque } => {
-                ui.text(&format!("PIN: BODY {} TO {}", j.body_b, j.body_a.map_or("WORLD".into(), |a| format!("BODY {a}"))), COL_TEXT);
+                ui.text(&format!("Pin: body {} to {}", j.body_b, j.body_a.map_or("World".into(), |a| format!("Body {a}"))), COL_TEXT);
                 let mut f = friction_torque;
-                let txt = format!("{f:.0} NM");
-                if ui.slider("BEARING FRICTION", &mut f, 0.1, 5000.0, true, &txt) {
+                let txt = format!("{f:.0} Nm");
+                if ui.slider("Bearing friction", &mut f, 0.1, 5000.0, true, &txt) {
                     self.grid.set_joint_friction(k, f);
                 }
                 let mut on = motor.is_some();
                 let m = motor.unwrap_or(Motor { speed_rad_s: self.joint.motor_rpm * std::f32::consts::TAU / 60.0, max_torque: self.joint.motor_torque });
                 let mut rpm = m.speed_rad_s * 60.0 / std::f32::consts::TAU;
                 let mut tq = m.max_torque;
-                let mut changed = ui.checkbox("MOTOR ON", &mut on);
+                let mut changed = ui.checkbox("Motor on", &mut on);
                 if on {
-                    changed |= { let txt = format!("{rpm:.0} RPM"); ui.slider("MOTOR SPEED", &mut rpm, -600.0, 600.0, false, &txt) };
-                    changed |= { let txt = format!("{tq:.0} NM"); ui.slider("MOTOR MAX TORQUE", &mut tq, 1.0, 100000.0, true, &txt) };
+                    changed |= { let txt = format!("{rpm:.0} RPM"); ui.slider("Motor speed", &mut rpm, -600.0, 600.0, false, &txt) };
+                    changed |= { let txt = format!("{tq:.0} Nm"); ui.slider("Motor max torque", &mut tq, 1.0, 100000.0, true, &txt) };
                 }
                 if changed {
                     let motor = on.then_some(Motor { speed_rad_s: rpm * std::f32::consts::TAU / 60.0, max_torque: tq });
                     self.grid.set_joint_motor(k, motor);
                 }
-                ui.text("A RULE WITH ACTUATOR MOTOR CAN SWITCH THIS MOTOR (STARTER).", COL_DIM);
+                ui.text("A rule with actuator motor can switch this motor (starter).", COL_DIM);
             }
             JointKind::Prismatic { friction_force, .. } => {
-                ui.text(&format!("SLIDE: BODY {}", j.body_b), COL_TEXT);
+                ui.text(&format!("Slide: body {}", j.body_b), COL_TEXT);
                 let mut f = friction_force;
                 let txt = format!("{f:.0} N");
-                if ui.slider("SLIDE FRICTION", &mut f, 0.1, 5000.0, true, &txt) {
+                if ui.slider("Slide friction", &mut f, 0.1, 5000.0, true, &txt) {
                     self.grid.set_joint_friction(k, f);
                 }
             }
-            JointKind::Distance { length_m } => ui.text(&format!("ROD, LENGTH {:.2} M", length_m), COL_TEXT),
-            JointKind::Weld { .. } => ui.text("WELD (NO PARAMETERS)", COL_TEXT),
+            JointKind::Distance { length_m } => ui.text(&format!("Rod, length {:.2} m", length_m), COL_TEXT),
+            JointKind::Weld { .. } => ui.text("Weld (no parameters)", COL_TEXT),
             JointKind::Gear { ratio, engaged, .. } => {
-                ui.text(&format!("{}: BODY {} TURNS {:.2}X BODY {}", if ratio < 0.0 { "GEAR" } else { "BELT" }, j.body_b, ratio, j.body_a.unwrap_or(0)), COL_TEXT);
+                ui.text(&format!("{}: body {} turns {:.2}× body {}", if ratio < 0.0 { "Gear" } else { "Belt" }, j.body_b, ratio, j.body_a.unwrap_or(0)), COL_TEXT);
                 let mut mag = ratio.abs();
                 let txt = format!("{mag:.2}X");
-                if ui.slider("SPEED RATIO", &mut mag, 0.05, 20.0, true, &txt) {
+                if ui.slider("Speed ratio", &mut mag, 0.05, 20.0, true, &txt) {
                     self.grid.set_joint_params(k, mag.copysign(ratio), 0.0);
                 }
                 let mut on = engaged;
-                if ui.checkbox("ENGAGED (CLUTCH)", &mut on) {
+                if ui.checkbox("Engaged (clutch)", &mut on) {
                     self.grid.set_joint_engaged(k, on);
                 }
-                ui.text("AUTO: ACTUATOR CLUTCH ENGAGES IT BY A RULE.", COL_DIM);
+                ui.text("Auto: actuator clutch engages it by a rule.", COL_DIM);
             }
             JointKind::RackPinion { radius_m, engaged, .. } => {
-                ui.text(&format!("RACK: WHEEL {} MOVES BODY {}, {:.2} M PER RADIAN", j.body_a.unwrap_or(0), j.body_b, radius_m.abs()), COL_TEXT);
+                ui.text(&format!("Rack: wheel {} moves body {}, {:.2} m per radian", j.body_a.unwrap_or(0), j.body_b, radius_m.abs()), COL_TEXT);
                 let mut on = engaged;
-                if ui.checkbox("ENGAGED (CLUTCH)", &mut on) {
+                if ui.checkbox("Engaged (clutch)", &mut on) {
                     self.grid.set_joint_engaged(k, on);
                 }
             }
             JointKind::Spring { rest_m, stiffness, damping } => {
-                ui.text(&format!("SPRING, REST LENGTH {rest_m:.2} M"), COL_TEXT);
+                ui.text(&format!("Spring, rest length {rest_m:.2} m"), COL_TEXT);
                 let (mut kk, mut cc) = (stiffness, damping);
                 let t1 = format!("{kk:.0} N/M");
-                let t2 = format!("{cc:.0} NS/M");
-                let ch1 = ui.slider("STIFFNESS", &mut kk, 10.0, 1.0e6, true, &t1);
-                let ch2 = ui.slider("DAMPING", &mut cc, 0.0, 20000.0, false, &t2);
+                let t2 = format!("{cc:.0} N·s/m");
+                let ch1 = ui.slider("Stiffness", &mut kk, 10.0, 1.0e6, true, &t1);
+                let ch2 = ui.slider("Damping", &mut cc, 0.0, 20000.0, false, &t2);
                 if ch1 || ch2 {
                     self.grid.set_joint_params(k, kk, cc);
                 }
             }
         }
-        match ui.choice(&["DONE", "DELETE"], None, 2) {
+        match ui.choice(&["Done", "Delete"], None, 2) {
             Some(0) => self.selected_joint = None,
             Some(1) => {
                 self.grid.remove_joint(k);
                 self.selected_joint = None;
-                self.say(format!("JOINT J{k} DELETED"));
+                self.say(format!("Joint J{k} deleted"));
             }
             _ => {}
         }
@@ -1642,14 +1735,14 @@ impl App {
         let period = if self.auto.period720 { 720.0 } else { 360.0 };
         match kind {
             SensorKind::Temp => (0.0, 3000.0, false, "K"),
-            SensorKind::Pres => (0.01, 200.0, true, "BAR"),
+            SensorKind::Pres => (0.01, 200.0, true, "bar"),
             SensorKind::Level => (0.0, 1.0, false, ""),
-            SensorKind::Angle => (0.0, period, false, "DEG"),
+            SensorKind::Angle => (0.0, period, false, "°"),
             SensorKind::Rpm => (0.0, 3000.0, false, "RPM"),
             SensorKind::PosX => (0.0, self.grid.width as f32, false, ""),
             SensorKind::PosY => (0.0, self.grid.height as f32, false, ""),
             SensorKind::Time => (0.0, 600.0, false, "S"),
-            SensorKind::JointLen => (0.0, 100.0, false, "CELLS"),
+            SensorKind::JointLen => (0.0, 100.0, false, "cells"),
         }
     }
 
@@ -1660,19 +1753,19 @@ impl App {
         let Some(b) = self.selected_body.filter(|&b| b < self.grid.rotating_body_count()) else { return };
         match self.grid.rpm_limit(b) {
             Some(mut rpm) => {
-                ui.heading("ENGINE SPEED");
+                ui.heading("Engine speed");
                 let label = format!("{rpm:.0} RPM");
-                if ui.slider("TARGET RPM", &mut rpm, 100.0, 600.0, false, &label) {
+                if ui.slider("Target RPM", &mut rpm, 100.0, 600.0, false, &label) {
                     self.grid.set_rpm_limit(b, rpm.max(1.0));
                 }
-                ui.text("INJECTION SKIPS CYCLES ABOVE THE TARGET. TOO LOW + HEAVY LOAD = STALL (USE A HEAVIER FLYWHEEL)", COL_DIM);
+                ui.text("Injection skips cycles above the target. Too low + heavy load = stall (use a heavier flywheel)", COL_DIM);
                 ui.space(4.0);
             }
             None if self.grid.add_rpm_limit(b, 300.0, false) > 0 => {
-                ui.heading("ENGINE SPEED");
-                if ui.button("ADD SPEED LIMIT (300 RPM)", false) {
+                ui.heading("Engine speed");
+                if ui.button("Add speed limit (300 RPM)", false) {
                     let n = self.grid.add_rpm_limit(b, 300.0, true);
-                    self.say(format!("SPEED LIMIT ADDED TO {n} INJECTOR RULE(S) - MOVE TARGET RPM"));
+                    self.say(format!("Speed limit added to {n} injector rule(s) - move Target RPM"));
                 }
                 ui.space(4.0);
             }
@@ -1681,7 +1774,7 @@ impl App {
     }
 
     fn panel_auto(&mut self, ui: &mut ImUi) {
-        if ui.button(if self.program.open { "PROGRAM (TEXT) - OPEN" } else { "PROGRAM (TEXT)" }, self.program.open) {
+        if ui.button(if self.program.open { "Program (text) - open" } else { "Program (text)" }, self.program.open) {
             if self.program.open {
                 self.program.open = false;
             } else {
@@ -1692,15 +1785,15 @@ impl App {
         if let Some(k) = self.selected_rule.filter(|&k| k < self.grid.automation_rules().len()) {
             self.panel_rule_edit(ui, k);
             ui.space(4.0);
-            if ui.button("+ NEW RULE", false) {
+            if ui.button("+ New rule", false) {
                 self.selected_rule = None;
             }
             self.rule_list(ui);
             return;
         }
         self.selected_rule = None;
-        ui.heading("NEW AUTOMATION RULE");
-        ui.text("SENSOR", COL_DIM);
+        ui.heading("New automation rule");
+        ui.text("Sensor", COL_DIM);
         let sel = SENSOR_KINDS.iter().position(|(k, _)| *k == self.auto.sensor);
         if let Some(i) = ui.choice(&SENSOR_KINDS.iter().map(|k| k.1).collect::<Vec<_>>(), sel, 4) {
             self.auto.sensor = SENSOR_KINDS[i].0;
@@ -1711,11 +1804,11 @@ impl App {
         }
         if self.auto.sensor == SensorKind::Angle {
             let mut p = self.auto.period720;
-            if ui.checkbox("720 DEG CYCLE (4-STROKE CAM)", &mut p) {
+            if ui.checkbox("720° cycle (4-stroke cam)", &mut p) {
                 self.auto.period720 = p;
             }
         }
-        let modes = [(ModeKind::Above, "ABOVE"), (ModeKind::Below, "BELOW"), (ModeKind::Window, "WINDOW")];
+        let modes = [(ModeKind::Above, "Above"), (ModeKind::Below, "Below"), (ModeKind::Window, "Window")];
         let sel = modes.iter().position(|(m, _)| *m == self.auto.mode);
         if let Some(i) = ui.choice(&modes.iter().map(|m| m.1).collect::<Vec<_>>(), sel, 3) {
             self.auto.mode = modes[i].0;
@@ -1723,13 +1816,13 @@ impl App {
         let (lo, hi, log, unit) = self.threshold_range(self.auto.sensor);
         if self.auto.mode == ModeKind::Window {
             let (f, t) = (self.auto.from, self.auto.to);
-            ui.slider("FROM", &mut self.auto.from, lo, hi, log, &format!("{f:.1} {unit}"));
-            ui.slider("TO (FROM>TO WRAPS)", &mut self.auto.to, lo, hi, log, &format!("{t:.1} {unit}"));
+            ui.slider("From", &mut self.auto.from, lo, hi, log, &format!("{f:.1} {unit}"));
+            ui.slider("To (from>to wraps)", &mut self.auto.to, lo, hi, log, &format!("{t:.1} {unit}"));
         } else {
             let t = self.auto.threshold;
-            ui.slider("THRESHOLD", &mut self.auto.threshold, lo, hi, log, &format!("{t:.1} {unit}"));
+            ui.slider("Threshold", &mut self.auto.threshold, lo, hi, log, &format!("{t:.1} {unit}"));
         }
-        ui.text("ACTUATOR (ON WHILE CONDITION HOLDS)", COL_DIM);
+        ui.text("Actuator (on while condition holds)", COL_DIM);
         let sel = ACT_KINDS.iter().position(|(k, _)| *k == self.auto.act);
         if let Some(i) = ui.choice(&ACT_KINDS.iter().map(|k| k.1).collect::<Vec<_>>(), sel, 3) {
             self.auto.act = ACT_KINDS[i].0;
@@ -1737,31 +1830,31 @@ impl App {
         match self.auto.act {
             ActKind::Injector => {
                 let n = self.auto.nozzle_mm2;
-                ui.slider("NOZZLE AREA", &mut self.auto.nozzle_mm2, 0.01, 20.0, true, &format!("{n:.2} MM2"));
+                ui.slider("Nozzle area", &mut self.auto.nozzle_mm2, 0.01, 20.0, true, &format!("{n:.2} mm2"));
                 let r = self.auto.rail_bar;
-                ui.slider("FUEL PRESSURE", &mut self.auto.rail_bar, 0.2, 2000.0, true, &format!("{r:.1} BAR"));
+                ui.slider("Fuel pressure", &mut self.auto.rail_bar, 0.2, 2000.0, true, &format!("{r:.1} bar"));
                 let d = self.auto.dose_g;
-                ui.slider("DOSE PER CYCLE", &mut self.auto.dose_g, 0.0, 20.0, false, &dose_label(d));
+                ui.slider("Dose per cycle", &mut self.auto.dose_g, 0.0, 20.0, false, &dose_label(d));
             }
             ActKind::Heater => {
                 let k = self.auto.heater_kw;
-                ui.slider("POWER (RADIUS = BRUSH)", &mut self.auto.heater_kw, 0.01, 100.0, true, &format!("{k:.2} KW"));
+                ui.slider("Power (radius = brush)", &mut self.auto.heater_kw, 0.01, 100.0, true, &format!("{k:.2} kW"));
             }
             ActKind::Fan => {
                 let s = self.auto.fan_speed;
-                ui.slider("AIR SPEED (DIR: R KEY)", &mut self.auto.fan_speed, 0.1, 50.0, true, &format!("{s:.1} M/S"));
+                ui.slider("Air speed (dir: R key)", &mut self.auto.fan_speed, 0.1, 50.0, true, &format!("{s:.1} m/s"));
             }
             ActKind::Motor => {
                 let r = self.auto.motor_rpm;
-                ui.slider("MOTOR SPEED", &mut self.auto.motor_rpm, -600.0, 600.0, false, &format!("{r:.0} RPM"));
+                ui.slider("Motor speed", &mut self.auto.motor_rpm, -600.0, 600.0, false, &format!("{r:.0} RPM"));
                 let t = self.auto.motor_torque;
-                ui.slider("MAX TORQUE", &mut self.auto.motor_torque, 1.0, 100000.0, true, &format!("{t:.0} NM"));
+                ui.slider("Max torque", &mut self.auto.motor_torque, 1.0, 100000.0, true, &format!("{t:.0} Nm"));
             }
-            ActKind::Spark => ui.text("FIRES ONCE WHEN THE CONDITION BECOMES TRUE", COL_DIM),
-            ActKind::Clutch => ui.text("ENGAGES A GEAR/BELT/RACK WHILE ACTIVE (CLICK ITS WHEEL)", COL_DIM),
-            ActKind::Valve => ui.text("OPEN WHILE ACTIVE (WHOLE CONNECTED VALVE)", COL_DIM),
+            ActKind::Spark => ui.text("Fires once when the condition becomes true", COL_DIM),
+            ActKind::Clutch => ui.text("Engages a gear/belt/rack while active (click its wheel)", COL_DIM),
+            ActKind::Valve => ui.text("Open while active (whole connected valve)", COL_DIM),
         }
-        ui.checkbox("AND GATE (2ND CONDITION)", &mut self.auto.gate);
+        ui.checkbox("AND gate (2nd condition)", &mut self.auto.gate);
         if self.auto.gate {
             let sel = SENSOR_KINDS.iter().position(|(k, _)| *k == self.auto.gate_sensor);
             if let Some(i) = ui.choice(&SENSOR_KINDS.iter().map(|k| k.1).collect::<Vec<_>>(), sel, 4) {
@@ -1769,35 +1862,35 @@ impl App {
                 let period = if self.auto.period720 { 720.0 } else { 360.0 };
                 self.auto.gate_threshold = default_threshold(self.auto.gate_sensor, period, &self.grid).0;
             }
-            if let Some(i) = ui.choice(&["ABOVE", "BELOW"], Some(self.auto.gate_below as usize), 2) {
+            if let Some(i) = ui.choice(&["Above", "Below"], Some(self.auto.gate_below as usize), 2) {
                 self.auto.gate_below = i == 1;
             }
             let (lo, hi, log, unit) = self.threshold_range(self.auto.gate_sensor);
             let t = self.auto.gate_threshold;
-            ui.slider("GATE THRESHOLD", &mut self.auto.gate_threshold, lo, hi, log, &format!("{t:.1} {unit}"));
+            ui.slider("Gate threshold", &mut self.auto.gate_threshold, lo, hi, log, &format!("{t:.1} {unit}"));
         }
         let step = match self.auto.stage {
             AutoStage::Sensor => {
                 if self.auto.sensor.on_body() {
-                    ">> CLICK THE SENSOR BODY"
+                    ">> Click the sensor body"
                 } else if self.auto.sensor == SensorKind::Time {
-                    ">> CLICK ANYWHERE IN THE WORLD"
+                    ">> Click anywhere in the world"
                 } else {
-                    ">> CLICK THE SENSOR CELL"
+                    ">> Click the sensor cell"
                 }
             }
-            AutoStage::Actuator(_) => ">> CLICK THE ACTUATOR",
-            AutoStage::Gate(..) => ">> CLICK THE GATE SENSOR",
+            AutoStage::Actuator(_) => ">> Click the actuator",
+            AutoStage::Gate(..) => ">> Click the gate sensor",
         };
         ui.text(step, COL_HEAD);
-        if !matches!(self.auto.stage, AutoStage::Sensor) && ui.button("CANCEL (ESC)", false) {
+        if !matches!(self.auto.stage, AutoStage::Sensor) && ui.button("Cancel (Esc)", false) {
             self.auto.stage = AutoStage::Sensor;
         }
         self.rule_list(ui);
     }
 
     fn rule_list(&mut self, ui: &mut ImUi) {
-        ui.heading(&format!("{} RULES (CLICK TO EDIT)", self.grid.automation_rules().len()));
+        ui.heading(&format!("{} rules (click to edit)", self.grid.automation_rules().len()));
         let mut del = None;
         let mut sel = None;
         let n = self.grid.automation_rules().len();
@@ -1807,7 +1900,7 @@ impl App {
             let r = self.grid.automation_rules()[k];
             let active = self.grid.automation_rule_active(k);
             let dot = if !r.enabled { [0.6, 0.15, 0.15, 1.0] } else if active { [0.3, 1.0, 0.4, 1.0] } else { [0.3, 0.3, 0.32, 1.0] };
-            let txt = if r.enabled { format!("{k} {}", rule_desc(&r)) } else { format!("{k} OFF {}", rule_desc(&r)) };
+            let txt = if r.enabled { format!("{k} {}", rule_desc(&r)) } else { format!("{k} off {}", rule_desc(&r)) };
             match ui.list_row(&txt, Some(dot), if r.enabled { COL_TEXT } else { COL_DIM }, self.selected_rule == Some(k)) {
                 Some(RowHit::Delete) => del = Some(k),
                 Some(RowHit::Select) => sel = Some(k),
@@ -1820,7 +1913,7 @@ impl App {
         if let Some(k) = del {
             self.grid.remove_automation_rule(k);
             self.selected_rule = None;
-            self.say(format!("RULE {k} DELETED"));
+            self.say(format!("Rule {k} deleted"));
         }
     }
 
@@ -1832,18 +1925,18 @@ impl App {
         let (lo, hi, log, unit) = self.threshold_range_for(kind, &r.sensor);
         let to_ui = |v: f32| if kind == SensorKind::Pres { v / 1e5 } else { v };
         let from_ui = |v: f32| if kind == SensorKind::Pres { v * 1e5 } else { v };
-        ui.heading(&format!("EDIT RULE {k}"));
-        ui.checkbox("RULE ON (UNTICK = SWITCH OFF)", &mut r.enabled);
+        ui.heading(&format!("Edit rule {k}"));
+        ui.checkbox("Rule on (untick = switch off)", &mut r.enabled);
         let live = self.grid.sensor_value(&r.sensor);
-        ui.text(&format!("SENSOR {}  NOW {} {unit}", sensor_desc(&r.sensor), value_desc(&r.sensor, live)), COL_TEXT);
+        ui.text(&format!("Sensor {}  now {} {unit}", sensor_desc(&r.sensor), value_desc(&r.sensor, live)), COL_TEXT);
         let active = self.grid.automation_rule_active(k);
-        ui.text(&format!("{} -> {}", if active { "ACTIVE" } else { "IDLE" }, rule_desc(&r).split(':').next_back().unwrap_or("")), if active { COL_OK } else { COL_DIM });
+        ui.text(&format!("{} -> {}", if active { "Active" } else { "Idle" }, rule_desc(&r).split(':').next_back().unwrap_or("")), if active { COL_OK } else { COL_DIM });
         let mode_idx = match r.mode {
             ThresholdMode::ActivateAbove => 0,
             ThresholdMode::ActivateBelow => 1,
             ThresholdMode::Window { .. } => 2,
         };
-        if let Some(i) = ui.choice(&["ABOVE", "BELOW", "WINDOW"], Some(mode_idx), 3) {
+        if let Some(i) = ui.choice(&["Above", "Below", "Window"], Some(mode_idx), 3) {
             r.mode = match i {
                 0 => ThresholdMode::ActivateAbove,
                 1 => ThresholdMode::ActivateBelow,
@@ -1856,39 +1949,39 @@ impl App {
         match r.mode {
             ThresholdMode::Window { from, to } => {
                 let (mut f, mut t) = (to_ui(from), to_ui(to));
-                { let txt = format!("{f:.1} {unit}"); ui.slider("FROM", &mut f, lo, hi, log, &txt) };
-                { let txt = format!("{t:.1} {unit}"); ui.slider("TO (FROM>TO WRAPS)", &mut t, lo, hi, log, &txt) };
+                { let txt = format!("{f:.1} {unit}"); ui.slider("From", &mut f, lo, hi, log, &txt) };
+                { let txt = format!("{t:.1} {unit}"); ui.slider("To (from>to wraps)", &mut t, lo, hi, log, &txt) };
                 r.mode = ThresholdMode::Window { from: from_ui(f), to: from_ui(t) };
             }
             _ => {
                 let mut t = to_ui(r.threshold);
-                { let txt = format!("{t:.1} {unit}"); ui.slider("THRESHOLD", &mut t, lo, hi, log, &txt) };
+                { let txt = format!("{t:.1} {unit}"); ui.slider("Threshold", &mut t, lo, hi, log, &txt) };
                 r.threshold = from_ui(t);
             }
         }
         match &mut r.actuator {
             Actuator::Injector { nozzle_area_mm2, rail_pressure_bar, dose_g, .. } => {
                 let (n, rb, d) = (*nozzle_area_mm2, *rail_pressure_bar, *dose_g);
-                ui.slider("NOZZLE AREA", nozzle_area_mm2, 0.01, 20.0, true, &format!("{n:.2} MM2"));
-                ui.slider("FUEL PRESSURE", rail_pressure_bar, 0.2, 2000.0, true, &format!("{rb:.1} BAR"));
-                ui.slider("DOSE PER CYCLE", dose_g, 0.0, 20.0, false, &dose_label(d));
+                ui.slider("Nozzle area", nozzle_area_mm2, 0.01, 20.0, true, &format!("{n:.2} mm2"));
+                ui.slider("Fuel pressure", rail_pressure_bar, 0.2, 2000.0, true, &format!("{rb:.1} bar"));
+                ui.slider("Dose per cycle", dose_g, 0.0, 20.0, false, &dose_label(d));
             }
             Actuator::Heater { power_watts, .. } => {
                 let mut kw = *power_watts / 1000.0;
-                { let txt = format!("{kw:.2} KW"); ui.slider("POWER", &mut kw, 0.01, 100.0, true, &txt) };
+                { let txt = format!("{kw:.2} kW"); ui.slider("Power", &mut kw, 0.01, 100.0, true, &txt) };
                 *power_watts = kw * 1000.0;
             }
             Actuator::JointMotor { speed_rad_s, max_torque, .. } => {
                 let mut rpm = *speed_rad_s * 60.0 / std::f32::consts::TAU;
                 let t = *max_torque;
-                { let txt = format!("{rpm:.0} RPM"); ui.slider("MOTOR SPEED", &mut rpm, -600.0, 600.0, false, &txt) };
-                ui.slider("MAX TORQUE", max_torque, 1.0, 100000.0, true, &format!("{t:.0} NM"));
+                { let txt = format!("{rpm:.0} RPM"); ui.slider("Motor speed", &mut rpm, -600.0, 600.0, false, &txt) };
+                ui.slider("Max torque", max_torque, 1.0, 100000.0, true, &format!("{t:.0} Nm"));
                 *speed_rad_s = rpm * std::f32::consts::TAU / 60.0;
             }
             Actuator::Pump { vx, vy, .. } => {
                 let mut sp = (vx.powi(2) + vy.powi(2)).sqrt();
                 let (dx, dy) = if sp > 0.0 { (*vx / sp, *vy / sp) } else { (1.0, 0.0) };
-                { let txt = format!("{sp:.1} M/S"); ui.slider("AIR SPEED", &mut sp, 0.1, 50.0, true, &txt) };
+                { let txt = format!("{sp:.1} m/s"); ui.slider("Air speed", &mut sp, 0.1, 50.0, true, &txt) };
                 (*vx, *vy) = (dx * sp, dy * sp);
             }
             _ => {}
@@ -1899,19 +1992,19 @@ impl App {
             let scale = if gk == SensorKind::Pres { 1e5 } else { 1.0 };
             let mut t = g.threshold / scale;
             let below = matches!(g.mode, ThresholdMode::ActivateBelow);
-            ui.text(&format!("AND {} {}", sensor_desc(&g.sensor), if below { "BELOW" } else { "ABOVE" }), COL_TEXT);
-            { let txt = format!("{t:.1} {gunit}"); ui.slider("GATE THRESHOLD", &mut t, glo, ghi, glog, &txt) };
+            ui.text(&format!("AND {} {}", sensor_desc(&g.sensor), if below { "Below" } else { "Above" }), COL_TEXT);
+            { let txt = format!("{t:.1} {gunit}"); ui.slider("Gate threshold", &mut t, glo, ghi, glog, &txt) };
             g.threshold = t * scale;
         }
         if let Some(slot) = self.grid.automation_rule_mut(k) {
             *slot = r;
         }
-        match ui.choice(&["DONE", "DELETE"], None, 2) {
+        match ui.choice(&["Done", "Delete"], None, 2) {
             Some(0) => self.selected_rule = None,
             Some(1) => {
                 self.grid.remove_automation_rule(k);
                 self.selected_rule = None;
-                self.say(format!("RULE {k} DELETED"));
+                self.say(format!("Rule {k} deleted"));
             }
             _ => {}
         }
@@ -1919,21 +2012,21 @@ impl App {
 
     fn threshold_range_for(&self, kind: SensorKind, sensor: &Sensor) -> (f32, f32, bool, &'static str) {
         if let Sensor::BodyAngle { period_deg, .. } = *sensor {
-            return (0.0, period_deg, false, "DEG");
+            return (0.0, period_deg, false, "°");
         }
         self.threshold_range(kind)
     }
 
     fn panel_scene(&mut self, ui: &mut ImUi) {
-        ui.heading("SCENE");
+        ui.heading("Scene");
         let name = self.save_name.clone();
-        if let Some(n) = ui.text_field("NAME (CLICK, TYPE, ENTER)", &name) {
+        if let Some(n) = ui.text_field("Name (click, type, Enter)", &name) {
             let n: String = n.trim().chars().map(|c| if c == ' ' { '_' } else { c }).collect();
             if !n.is_empty() {
                 self.save_name = n;
             }
         }
-        match ui.choice(&["SAVE", "LOAD..."], None, 2) {
+        match ui.choice(&["Save", "Load…"], None, 2) {
             Some(0) => {
                 let n = self.save_name.clone();
                 self.save_to(&n);
@@ -1944,80 +2037,51 @@ impl App {
             }
             _ => {}
         }
-        if ui.button("QUICK SAVE (F5)", false) {
-            self.save_to("quick");
+        match ui.choice(&["Quick save F5", "Quick load F9"], None, 2) {
+            Some(0) => self.save_to("quick"),
+            Some(1) => self.load_from("quick"),
+            _ => {}
         }
-        if ui.button("QUICK LOAD (F9)", false) {
-            self.load_from("quick");
+        ui.heading("New world");
+        match ui.choice(&["Sandbox", "Empty"], None, 2) {
+            Some(0) => self.new_world(false),
+            Some(1) => self.new_world(true),
+            _ => {}
         }
-        ui.heading("NEW");
-        if ui.button("SANDBOX", false) {
-            self.set_world(scenes::sandbox_world(), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
-            self.say("NEW SANDBOX");
+        ui.heading("Demos");
+        let labels: Vec<&str> = DEMOS.iter().map(|d| d.2).collect();
+        if let Some(i) = ui.choice(&labels, None, 2) {
+            self.load_demo(DEMOS[i].0);
         }
-        if ui.button("EMPTY WORLD", false) {
-            self.set_world(scenes::empty_world(scenes::SANDBOX_W, scenes::SANDBOX_H), (0, (scenes::SANDBOX_H - VIEWPORT_H) as isize));
-            self.say("NEW EMPTY WORLD");
-        }
-        ui.heading("DEMO ENGINES");
-        if ui.button("OTTO (PETROL + SPARK)", false) {
-            self.load_engine(false);
-        }
-        if ui.button("DIESEL (COMPRESSION)", false) {
-            self.load_engine(true);
-        }
-        if ui.button("INLINE-4 ENGINE", false) {
-            self.load_demo("inline4");
-        }
-        if ui.button("ENGINE DRIVING A MACHINE", false) {
-            self.load_demo("clutch");
-        }
-        for (key, label) in [("v2", "V2 ENGINE"), ("boxer", "BOXER ENGINE"), ("compressor", "ENGINE + AIR COMPRESSOR"), ("windmill", "WINDMILL"), ("pump", "WATER PUMP"), ("wheel", "WATER WHEEL"), ("pneumatic", "PNEUMATIC ACTUATOR")] {
-            if ui.button(label, false) {
-                self.load_demo(key);
-            }
-        }
-        if ui.button("GEARS AND MECHANISMS", false) {
-            let (g, cam) = scenes::mechanisms_demo();
-            self.set_world(g, cam);
-            self.show_joints = true;
-            self.say("GEARS DEMO: MOTOR -> GEARS -> BELT (CLUTCH AT 4 S), RACK JACK, SPRING");
-        }
-        ui.text("DEMOS ARE BUILT ONLY FROM PLAYER PARTS - INSPECT THEIR JOINTS AND RULES, CHANGE THEM, OR BUILD YOUR OWN.", COL_DIM);
-        ui.space(4.0);
+        ui.text("Demos are built only from player parts: inspect their joints and rules, change them, or build your own.", COL_DIM);
+        ui.heading("This world");
+        ui.text(&format!("Size {} × {} cells", self.grid.width, self.grid.height), COL_TEXT);
         ui.text(
-            &format!(
-                "WORLD {}X{}  BODIES {}  JOINTS {}  RULES {}",
-                self.grid.width,
-                self.grid.height,
-                self.grid.rotating_body_count(),
-                self.grid.joints().len(),
-                self.grid.automation_rules().len()
-            ),
+            &format!("{} bodies · {} joints · {} rules", self.grid.rotating_body_count(), self.grid.joints().len(), self.grid.automation_rules().len()),
             COL_TEXT,
         );
     }
 
     fn panel_view(&mut self, ui: &mut ImUi) {
-        ui.heading("VIEW");
+        ui.heading("View");
         let modes = [
-            (ViewMode::Normal, "NORMAL"),
-            (ViewMode::Pressure, "PRESS"),
-            (ViewMode::Temperature, "TEMP"),
-            (ViewMode::Fuel, "FUEL"),
+            (ViewMode::Normal, "Normal"),
+            (ViewMode::Pressure, "Pressure"),
+            (ViewMode::Temperature, "Heat"),
+            (ViewMode::Fuel, "Fuel"),
             (ViewMode::Oxygen, "O2"),
-            (ViewMode::Products, "EXHST"),
-            (ViewMode::Velocity, "SPEED"),
+            (ViewMode::Products, "Exhaust"),
+            (ViewMode::Velocity, "Speed"),
         ];
         let sel = modes.iter().position(|(m, _)| *m == self.view);
-        if let Some(i) = ui.choice(&modes.iter().map(|m| m.1).collect::<Vec<_>>(), sel, 4) {
+        if let Some(i) = ui.choice(&modes.iter().map(|m| m.1).collect::<Vec<_>>(), sel, 3) {
             self.view = modes[i].0;
         }
-        ui.checkbox("SHOW JOINTS", &mut self.show_joints);
+        ui.checkbox("Show joints", &mut self.show_joints);
         let mut gpu_on = self.grid.gpu_solver_name().is_some();
         let label = match (self.grid.gpu_solver_name(), &self.parked_gpu) {
-            (Some(_), _) | (None, Some(_)) => "GPU PRESSURE SOLVER",
-            (None, None) => "GPU SOLVER (UNAVAILABLE)",
+            (Some(_), _) | (None, Some(_)) => "GPU pressure solver",
+            (None, None) => "GPU solver (unavailable)",
         };
         if ui.checkbox(label, &mut gpu_on) {
             if gpu_on {
@@ -2026,24 +2090,35 @@ impl App {
                 self.parked_gpu = self.grid.take_gpu_solver();
             }
         }
-        ui.text("CLICK THE WORLD TO PROBE A CELL (PRESSURE) OR A BODY (RPM).", COL_DIM);
-        ui.heading("SIMULATION");
+        ui.text("Click the world to probe a cell (pressure) or a body (RPM).", COL_DIM);
+        ui.heading("Simulation");
         let mut paused = self.paused;
-        if ui.checkbox("PAUSE (SPACE, . = STEP)", &mut paused) {
+        if ui.checkbox("Pause (Space)", &mut paused) {
             self.paused = paused;
         }
+        if self.paused {
+            ui.text("Press . to advance one step.", COL_DIM);
+        }
         let s = self.sim_speed;
-        ui.slider("SPEED", &mut self.sim_speed, 0.0, 3.0, false, &format!("{s:.2}X"));
+        ui.slider("Speed", &mut self.sim_speed, 0.0, 3.0, false, &format!("{s:.2}×"));
         let mut g = self.grid.gravity_m_s2;
-        let gt = format!("{g:.2}");
-        if ui.slider("GRAVITY", &mut g, 0.0, 20.0, false, &gt) {
+        let gt = format!("{g:.2} m/s2");
+        if ui.slider("Gravity", &mut g, 0.0, 20.0, false, &gt) {
             self.grid.set_gravity(g);
         }
         let mut p = self.grid.ambient_pressure_pa / 1e5;
-        let pt = format!("{p:.2} BAR");
-        if ui.slider("AMBIENT PRESSURE", &mut p, 0.05, 3.0, true, &pt) {
+        let pt = format!("{p:.2} bar");
+        if ui.slider("Ambient pressure", &mut p, 0.05, 3.0, true, &pt) {
             self.grid.set_ambient_pressure(p * 1e5);
         }
+        ui.heading(&format!("Interface size {:.0}%", self.ui_zoom * 100.0));
+        match ui.choice(&["Smaller", "Default", "Larger"], None, 3) {
+            Some(0) => self.zoom_ui(-1),
+            Some(1) => self.zoom_ui(0),
+            Some(2) => self.zoom_ui(1),
+            _ => {}
+        }
+        ui.text("Shortcuts: Ctrl+=  Ctrl+-  Ctrl+0", COL_DIM);
     }
 
     // ── Rysowanie świata i nakładek ──────────────────────────────────────
@@ -2219,80 +2294,121 @@ impl App {
     }
 
     fn hud(&self, v: &mut Vec<UiVertex>, ww: f32, wh: f32) {
-        let x0 = PANEL_WIDTH_PX + 6.0;
-        let mut y = 6.0;
-        let mut lines: Vec<(String, [f32; 4])> = Vec::new();
-        let speed_col = if self.rt_factor < 0.5 * self.sim_speed { COL_WARN } else { COL_TEXT };
-        lines.push((
-            format!(
-                "{}{} SIM {:.2}X REALTIME  TICK {:.0} MS  CHUNKS {}/{}",
-                if self.paused { "PAUSED  " } else { "" },
-                if self.grid.gpu_solver_name().is_some() { "GPU" } else { "CPU" },
-                self.rt_factor,
-                self.tick_ms,
-                self.grid.active_chunk_stats().0,
-                self.grid.active_chunk_stats().1
-            ),
-            speed_col,
-        ));
-        if let Some((fx, fy)) = self.cursor_world {
-            let (x, y) = (fx.round().max(0.0) as usize, fy.round().max(0.0) as usize);
-            if x < self.grid.width && y < self.grid.height {
-                let m = self.grid.material_at(x, y);
-                let body = self.grid.body_at_world(fx, fy).map(|b| format!(" BODY {b}")).unwrap_or_default();
-                lines.push((
-                    format!(
-                        "{x},{y} {:?}{body}  {:.3} BAR  {:.0} K",
-                        m,
-                        self.grid.absolute_pressure_at(x, y) / 1e5,
-                        self.grid.temperature_at(x, y)
-                    ),
-                    COL_TEXT,
-                ));
+        let x0 = PANEL_WIDTH_PX + 8.0;
+        let lh = line_height(TXT);
+        // Pasek stanu symulacji (lewy górny róg świata).
+        let stopped = self.paused || self.menu.is_some();
+        let slow = !stopped && self.rt_factor < 0.5 * self.sim_speed;
+        let (chunks_on, chunks) = self.grid.active_chunk_stats();
+        let parts: Vec<(String, [f32; 4])> = vec![
+            (if stopped { "‖ Paused".to_string() } else { "▶ Running".to_string() }, if stopped { COL_HEAD } else { COL_OK }),
+            (if stopped { format!("speed {:.2}×", self.sim_speed) } else { format!("{:.2}× realtime", self.rt_factor) }, if slow { COL_WARN } else { COL_TEXT }),
+            (format!("tick {:.0} ms", self.tick_ms), COL_DIM),
+            (if self.grid.gpu_solver_name().is_some() { "GPU".to_string() } else { "CPU".to_string() }, COL_DIM),
+            (format!("chunks {chunks_on}/{chunks}"), COL_DIM),
+        ];
+        let sep = "  ·  ";
+        let total: f32 = parts.iter().map(|(t, _)| text_width(t, TXT)).sum::<f32>() + text_width(sep, TXT) * (parts.len() - 1) as f32 + char_width(TXT) * 0.0;
+        let bar_h = lh + 6.0;
+        push_rect(v, x0 - 4.0, 6.0, total + 12.0, bar_h, theme::HUD_BG, ww, wh);
+        let mut x = x0 + 2.0;
+        let ty = 6.0 + (bar_h - cap_height(TXT)) / 2.0;
+        for (k, (t, c)) in parts.iter().enumerate() {
+            if k > 0 {
+                draw_text(v, sep, x, ty, TXT, COL_DIM, ww, wh);
+                x += text_width(sep, TXT);
             }
+            draw_text(v, t, x, ty, TXT, *c, ww, wh);
+            x += text_width(t, TXT);
         }
+        // Sonda: wartość i wykres pod paskiem.
         let probe_label = match self.probe {
             Probe::None => None,
-            Probe::Cell(x, y) => Some(format!("PROBE {x},{y}: {:.3} BAR", self.probe_value().unwrap_or(0.0))),
+            Probe::Cell(x, y) => Some(format!("Probe {x},{y}: {:.3} bar", self.probe_value().unwrap_or(0.0))),
             Probe::Body(b) => self.grid.body_kinematics(b).map(|(_, _, ang, w)| {
-                format!("BODY {b}: {:.0} RPM  ANGLE {:.0}", w * 60.0 / std::f32::consts::TAU, ang.to_degrees().rem_euclid(720.0))
+                format!("Body {b}: {:.0} RPM · angle {:.0}°", w * 60.0 / std::f32::consts::TAU, ang.to_degrees().rem_euclid(720.0))
             }),
         };
         if let Some(l) = &probe_label {
-            lines.push((l.clone(), COL_HEAD));
+            let (gx, gy, gw) = (x0 - 4.0, 6.0 + bar_h + 4.0, text_width(l, TXT).max(240.0) + 12.0);
+            let gh = 64.0;
+            push_rect(v, gx, gy, gw, lh + 8.0 + gh, theme::HUD_BG, ww, wh);
+            draw_text(v, l, gx + 6.0, gy + 5.0, TXT, COL_HEAD, ww, wh);
+            let hist: Vec<f32> = self.probe_hist.iter().copied().collect();
+            draw_graph(v, gx + 6.0, gy + lh + 4.0, gw - 12.0, gh - 2.0, &hist, Some(0.0), ww, wh);
         }
-        let wmax = lines.iter().map(|(l, _)| text_width(l, 1.4)).fold(0.0, f32::max).max(220.0);
-        let graph_h = if probe_label.is_some() { 60.0 } else { 0.0 };
-        push_rect(v, x0 - 4.0, y - 4.0, wmax + 8.0, lines.len() as f32 * 11.0 + graph_h + 6.0, [0.0, 0.0, 0.0, 0.55], ww, wh);
-        for (l, c) in &lines {
-            draw_text(v, l, x0, y, 1.4, *c, ww, wh);
-            y += 11.0;
-        }
-        if probe_label.is_some() && self.probe_hist.len() > 1 {
-            let (gx, gy, gw, gh) = (x0, y + 2.0, wmax, graph_h - 8.0);
-            push_rect(v, gx, gy, gw, gh, [0.1, 0.1, 0.12, 0.8], ww, wh);
-            let lo = self.probe_hist.iter().copied().fold(f32::INFINITY, f32::min).min(0.0);
-            let hi = self.probe_hist.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(lo + 1e-3);
-            let n = PROBE_HISTORY as f32;
-            let mut prev: Option<(f32, f32)> = None;
-            for (k, &val) in self.probe_hist.iter().enumerate() {
-                let px = gx + k as f32 / n * gw;
-                let py = gy + gh - (val - lo) / (hi - lo) * gh;
-                if let Some((qx, qy)) = prev {
-                    push_line(v, qx, qy, px, py, 1.5, [1.0, 0.8, 0.3, 1.0], ww, wh);
+        // Komórka pod kursorem: dymek obok kursora.
+        if let (Some((fx, fy)), None) = (self.cursor_world, self.menu) {
+            let (x, y) = (fx.round().max(0.0) as usize, fy.round().max(0.0) as usize);
+            if x < self.grid.width && y < self.grid.height {
+                let m = self.grid.material_at(x, y);
+                let mut lines = vec![(format!("{} · {x},{y}", material_name(m)), COL_TEXT)];
+                lines.push((format!("{:.3} bar · {:.0} K", self.grid.absolute_pressure_at(x, y) / 1e5, self.grid.temperature_at(x, y)), COL_DIM));
+                if let Some(b) = self.grid.body_at_world(fx, fy) {
+                    lines.push((format!("Body {b}"), COL_HEAD));
                 }
-                prev = Some((px, py));
+                let w = lines.iter().map(|(l, _)| text_width(l, TXT)).fold(0.0, f32::max) + 12.0;
+                let h = lines.len() as f32 * lh + 8.0;
+                let (sx, sy) = self.world_to_screen((fx, fy), ww, wh);
+                let mut bx = sx + 18.0;
+                let mut by = sy + 18.0;
+                if bx + w > ww - 4.0 {
+                    bx = sx - 18.0 - w;
+                }
+                if by + h > wh - 4.0 {
+                    by = sy - 18.0 - h;
+                }
+                push_rect(v, bx, by, w, h, theme::HUD_BG, ww, wh);
+                for (k, (l, c)) in lines.iter().enumerate() {
+                    draw_text(v, l, bx + 6.0, by + 5.0 + k as f32 * lh, TXT, *c, ww, wh);
+                }
             }
-            draw_text(v, &format!("{hi:.2}"), gx + gw - 40.0, gy + 2.0, 1.1, COL_DIM, ww, wh);
-            draw_text(v, &format!("{lo:.2}"), gx + gw - 40.0, gy + gh - 8.0, 1.1, COL_DIM, ww, wh);
         }
-        let _ = wh;
+        // Komunikat stanu (toast) nad dolną krawędzią świata, wygasa.
+        let age = self.status_time.elapsed().as_secs_f32();
+        let life = if self.status_warn { STATUS_SECS * 1.6 } else { STATUS_SECS };
+        if !self.status.is_empty() && age < life {
+            let alpha = ((life - age) / 0.6).clamp(0.0, 1.0);
+            let world_w = ww - PANEL_WIDTH_PX;
+            let max_w = (world_w - 80.0).clamp(160.0, 720.0);
+            let lines = wrap(&self.status, chars_fitting(max_w - 30.0, TXT).max(8));
+            let w = lines.iter().map(|l| text_width(l, TXT)).fold(0.0, f32::max) + 34.0;
+            let h = lines.len() as f32 * lh + 12.0;
+            let (tx, ty) = (PANEL_WIDTH_PX + (world_w - w) / 2.0, wh - h - 18.0);
+            let mut bg = theme::HUD_BG;
+            bg[3] *= alpha * 1.1;
+            push_rect(v, tx, ty, w, h, bg, ww, wh);
+            let mut dot = if self.status_warn { COL_WARN } else { COL_OK };
+            dot[3] = alpha;
+            push_rect(v, tx, ty, 3.0, h, dot, ww, wh);
+            push_rect(v, tx + 12.0, ty + h / 2.0 - 3.0, 6.0, 6.0, dot, ww, wh);
+            let mut col = COL_TEXT;
+            col[3] = alpha;
+            for (k, l) in lines.iter().enumerate() {
+                draw_text(v, l, tx + 24.0, ty + 7.0 + k as f32 * lh, TXT, col, ww, wh);
+            }
+        }
     }
+}
+
+/// Czytelna nazwa materiału: "SteelPipe" → "Steel pipe".
+pub(crate) fn material_name(m: Material) -> String {
+    let raw = format!("{m:?}");
+    let mut out = String::new();
+    for (i, c) in raw.chars().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() {
+            out.push(' ');
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Opis dawki wtrysku: 0 = wtrysk ciągły przez okno (dawka maleje z obrotami).
 fn dose_label(d: f32) -> String {
-    if d <= 0.0 { "OFF - FLOW WHILE OPEN".to_string() } else { format!("{d:.2} G") }
+    if d <= 0.0 { "Off - flow while open".to_string() } else { format!("{d:.2} g") }
 }
 
 fn sensor_desc(s: &Sensor) -> String {
@@ -2330,11 +2446,11 @@ fn rule_desc(r: &AutomationRule) -> String {
     let act = match r.actuator {
         Actuator::Clutch { joint } => format!("CLUTCH J{joint}"),
         Actuator::Valve { .. } => "VALVE".to_string(),
-        Actuator::Heater { power_watts, .. } => format!("HEAT{:.1}K", power_watts / 1000.0),
+        Actuator::Heater { power_watts, .. } => format!("HEAT{:.1}KW", power_watts / 1000.0),
         Actuator::Pump { .. } => "FAN".to_string(),
         Actuator::Spark { .. } => "SPARK".to_string(),
         Actuator::Injector { .. } => "INJECT".to_string(),
-        Actuator::JointMotor { joint, .. } => format!("MOT J{joint}"),
+        Actuator::JointMotor { joint, .. } => format!("MOTOR J{joint}"),
     };
     let gate = r.gate.map(|g| format!("&{}{}", sensor_desc(&g.sensor), cond_desc(&g.sensor, g.mode, g.threshold))).unwrap_or_default();
     format!("{}{}{}:{act}", sensor_desc(&r.sensor), cond_desc(&r.sensor, r.mode, r.threshold), gate)
@@ -2356,7 +2472,7 @@ mod tests {
         app.body_spin = true;
         app.body_fixed = false;
         let msg = commit_body_buffer(&mut app.grid, &mut app.body_buffer, true, false);
-        assert!(msg.starts_with("BODY"), "{msg}");
+        assert!(msg.starts_with("Body"), "{msg}");
     }
 
     #[test]
@@ -2758,143 +2874,143 @@ mod tests {
 }
 
 const CONTROLS_TEXT: &[&str] = &[
-    "MOUSE:",
-    "LEFT - PAINT / USE THE TOOL OF THE CURRENT TAB",
-    "RIGHT - HEAT (IGNITE)    MIDDLE - EXPLOSION",
-    "CLICK A NUMBER NEXT TO A SLIDER TO TYPE AN EXACT VALUE",
-    "KEYBOARD:",
-    "WASD / ARROWS - MOVE CAMERA    TAB - NEXT PANEL",
-    "1-9, 0 - MATERIALS    [ ] - BRUSH SIZE    R - FAN DIRECTION",
-    "B - BRUSH SHAPE: BRUSH / LINE / RECT / BOX (DRAG TO DRAW)",
-    "ENTER - CREATE DRAWN BODY    SPACE - PAUSE    . - ONE STEP",
-    "F5 / F9 - QUICK SAVE / LOAD    PGUP/PGDN - AIR PRESSURE",
-    "I - INSPECT: CLICK ANY PART (SPARK, INJECTOR, VALVE, SENSOR, GAS, BODY, JOINT) FOR A LIVE WINDOW. DRAG BY TITLE, X CLOSES",
-    "ESC - CANCEL TOOL / MENU",
+    "Mouse:",
+    "Left - paint / use the tool of the current tab",
+    "Right - heat (ignite)    middle - explosion",
+    "Click a number next to a slider to type an exact value",
+    "Keyboard:",
+    "WASD / arrows - move camera    Tab - next panel",
+    "1-9, 0 - materials    [ ] - brush size    R - fan direction",
+    "B - brush shape: brush / line / fill / box (drag to draw)",
+    "Enter - create drawn body    Space - pause    . - one step",
+    "F5 / F9 - quick save / load    PgUp/PgDn - air pressure",
+    "I - inspect: click any part (spark, injector, valve, sensor, gas, body, joint) for a live window. Drag by title, × closes",
+    "Esc - cancel tool / menu",
 ];
 
 /// Przewodnik budowy silnika (tytuł, wiersze; "-" = krok do wykonania).
 const GUIDE: &[(&str, &[&str])] = &[
     (
-        "A 4-STROKE ENGINE",
+        "A 4-stroke engine",
         &[
-            "AN ENGINE TURNS EXPLOSIONS INTO ROTATION. YOU WILL BUILD: A CYLINDER WITH TWO VALVES, A PISTON, A CRANK (FLYWHEEL + ROD), A FUEL SYSTEM AND A TIMING CONTROLLER.",
-            "EVERYTHING IS REAL PHYSICS: IF THE CYLINDER LEAKS, THE TIMING IS WRONG OR THE MIXTURE IS POOR, IT WILL NOT RUN.",
-            "TIP: OPEN DEMO OTTO ENGINE AT ANY TIME TO SEE A WORKING EXAMPLE BUILT FROM THE SAME PARTS. ONE CELL = 5 CM.",
-            "- START WITH MAIN MENU > NEW EMPTY WORLD.",
+            "An engine turns explosions into rotation. You will build: a cylinder with two valves, a piston, a crank (flywheel + rod), a fuel system and a timing controller.",
+            "Everything is real physics: if the cylinder leaks, the timing is wrong or the mixture is poor, it will not run.",
+            "Tip: open the Otto engine demo at any time to see a working example built from the same parts. One cell = 5 cm.",
+            "- Start with Main menu > Empty world.",
         ],
     ),
     (
-        "CYLINDER AND HEAD",
+        "Cylinder and head",
         &[
-            "- MAT TAB: PICK STEEL, SHAPE LINE, BRUSH SIZE 0. DRAG TWO VERTICAL WALLS ABOUT 20 CELLS APART AND 40 TALL - THE BORE.",
-            "- CLOSE THE TOP WITH A STEEL HEAD, BUT LEAVE TWO GAPS 3-4 CELLS WIDE: INTAKE AND EXHAUST PORTS.",
-            "- PICK VALVE AND FILL BOTH GAPS. VALVES ARE CLOSED UNTIL A RULE OPENS THEM.",
-            "- ABOVE EACH VALVE BUILD A STEEL DUCT (TWO WALLS) LEADING UP TO OPEN AIR.",
-            "LEAVE THE BOTTOM OF THE BORE OPEN - THE PISTON AND ROD COME FROM BELOW. USE BRUSH SIZE 0-1 ([ ]) FOR PRECISE WALLS.",
+            "- Paint tab: pick Steel pipe, shape Line, brush size 0. Drag two vertical walls about 20 cells apart and 40 tall - the bore.",
+            "- Close the top with a steel head, but leave two gaps 3-4 cells wide: intake and exhaust ports.",
+            "- Pick Valve and fill both gaps. Valves are closed until a rule opens them.",
+            "- Above each valve build a steel duct (two walls) leading up to open air.",
+            "Leave the bottom of the bore open - the piston and rod come from below. Use brush size 0-1 ([ ]) for precise walls.",
         ],
     ),
     (
-        "PISTON",
+        "Piston",
         &[
-            "- MAT TAB: PICK IRON. BODY TAB: DRAW TOOL, SHAPE RECT, ROTATING ON. DRAG A RECTANGLE THAT FILLS THE BORE WIDTH EXACTLY, 4 CELLS TALL, A FEW CELLS BELOW THE HEAD.",
-            "- PRESS CREATE (ENTER). IT FALLS - THAT IS FINE FOR NOW.",
-            "- JOINT TAB: SLIDE. CLICK THE PISTON, THEN CLICK A POINT STRAIGHT BELOW IT. IT NOW MOVES ONLY UP AND DOWN.",
-            "THE SPACE BETWEEN PISTON TOP AND HEAD AT TOP DEAD CENTRE IS THE COMBUSTION CHAMBER. SMALLER = HIGHER COMPRESSION (PETROL ~5-8:1, DIESEL ~15-20:1).",
+            "- Paint tab: pick Iron. Bodies tab: Draw tool, shape Fill, Rotating on. Drag a rectangle that fills the bore width exactly, 4 cells tall, a few cells below the head.",
+            "- Press Create (Enter). It falls - that is fine for now.",
+            "- Joints tab: Slide. Click the piston, then click a point straight below it. It now moves only up and down.",
+            "The Space between piston top and head at top dead centre is the combustion chamber. Smaller = higher compression (petrol ~5-8:1, diesel ~15-20:1).",
         ],
     ),
     (
-        "CRANK AND FLYWHEEL",
+        "Crank and flywheel",
         &[
-            "- BODY TAB: DRAW A DISC (RADIUS ~14) BELOW THE CYLINDER, CENTRED UNDER THE BORE. CREATE IT. A HEAVY FLYWHEEL KEEPS THE ENGINE TURNING BETWEEN POWER STROKES.",
-            "- JOINT TAB: PIN. CLICK THE DISC CENTRE - IT NOW SPINS ON AN AXLE. BEARING FRICTION IS THE LOAD THE ENGINE DRIVES (DEMO: 600 NM).",
-            "- JOINT TAB: ROD. CLICK THE PISTON BOTTOM CENTRE, THEN A POINT ON THE DISC ~12 CELLS FROM ITS CENTRE (THE CRANK PIN). STROKE = 2 X THAT RADIUS.",
-            "TURN THE DISC: THE PISTON MUST GO UP AND DOWN WITHOUT HITTING THE HEAD. IF IT HITS, MOVE THE CRANK PIN CLOSER TO THE CENTRE.",
+            "- Bodies tab: draw a disc (radius ~14) below the cylinder, centred under the bore. Create it. A heavy flywheel keeps the engine turning between power strokes.",
+            "- Joints tab: Pin. Click the disc centre - it now spins on an axle. Bearing friction is the load the engine drives (demo: 600 Nm).",
+            "- Joints tab: Rod. Click the piston bottom centre, then a point on the disc ~12 cells from its centre (the crank pin). Stroke = 2 × that radius.",
+            "Turn the disc: the piston must go up and down without hitting the head. If it hits, move the crank pin closer to the centre.",
         ],
     ),
     (
-        "FUEL SYSTEM",
+        "Fuel system",
         &[
-            "- BUILD A SMALL STEEL TANK HIGH ABOVE THE ENGINE WITH A VENT HOLE ON TOP, FILL IT WITH PETROL (OR DIESEL).",
-            "- RUN A 1-CELL STEEL PIPE FROM THE TANK BOTTOM DOWN TO THE INTAKE DUCT.",
-            "- PLACE ONE INJECT CELL IN THE INTAKE DUCT WALL WHERE THE PIPE ENDS: FUEL ENTERS FROM THE PIPE SIDE AND SPRAYS INTO THE AIR SIDE.",
-            "DIESEL: PUT THE INJECTOR IN THE HEAD INSTEAD (DIRECT INJECTION) AND FEED IT FROM ABOVE.",
+            "- Build a small steel tank high above the engine with a vent hole on top, fill it with petrol (or diesel).",
+            "- Run a 1-cell steel pipe from the tank bottom down to the intake duct.",
+            "- Place one Injector cell in the intake duct wall where the pipe ends: fuel enters from the pipe side and sprays into the air side.",
+            "Diesel: put the injector in the head instead (direct injection) and feed it from above.",
         ],
     ),
     (
-        "IGNITION",
+        "Ignition",
         &[
-            "- PETROL: PLACE ONE SPARK CELL IN THE HEAD BETWEEN THE VALVES, TOUCHING THE CHAMBER.",
-            "- DIESEL: NO SPARK. HIGH COMPRESSION HEATS THE AIR ENOUGH TO IGNITE THE SPRAY. A HEATER RULE (GLOW PLUG) HELPS A COLD START.",
-            "PETROL WITH TOO MUCH COMPRESSION WILL KNOCK - IT IGNITES BY ITSELF BEFORE THE SPARK.",
+            "- Petrol: place one Spark plug cell in the head between the valves, touching the chamber.",
+            "- Diesel: no spark. High compression heats the air enough to ignite the spray. A heater rule (glow plug) helps a cold start.",
+            "Petrol with too much compression will knock - it ignites by itself before the spark.",
         ],
     ),
     (
-        "TIMING (AUTO TAB)",
+        "Timing (Auto tab)",
         &[
-            "EACH RULE: SENSOR + CONDITION -> ACTUATOR. USE SENSOR ANGLE ON THE FLYWHEEL WITH THE 720 DEG CYCLE (ONE 4-STROKE CYCLE = 2 TURNS). 0 DEG = WHERE THE FLYWHEEL WAS WHEN CREATED.",
-            "- INTAKE VALVE: ANGLE WINDOW 700 -> 200 (WRAPS), ACTUATOR VALVE, CLICK FLYWHEEL THEN INTAKE VALVE.",
-            "- EXHAUST VALVE: WINDOW 500 -> 20.",
-            "- INJECTOR (PETROL): WINDOW 10 -> 160, NOZZLE 4 MM2, PRESSURE 3 BAR, AND GATE RPM BELOW 300.  SPARK: WINDOW 330 -> 355.",
-            "- STARTER: SENSOR RPM, BELOW 40, ACTUATOR MOTOR 60 RPM / 20000 NM, AND GATE TIME BELOW 8 S. CLICK FLYWHEEL, ITS PIN, THEN ANYWHERE. (OR SWITCH THE RULE ON/OFF BY HAND.)",
-            "CLICK ANY NUMBER NEXT TO A SLIDER TO TYPE IT EXACTLY. IF YOUR 0 DEG IS ELSEWHERE, WATCH THE PISTON AND SHIFT ALL WINDOWS. AN AND GATE ON RPM LIMITS THE SPEED.",
+            "Each rule: sensor + condition -> actuator. Use sensor Angle on the flywheel with the 720° cycle (one 4-stroke cycle = 2 turns). 0° = where the flywheel was when created.",
+            "- Intake valve: angle window 700 -> 200 (wraps), actuator Valve, click flywheel then intake valve.",
+            "- Exhaust valve: window 500 -> 20.",
+            "- Injector (petrol): window 10 -> 160, nozzle 4 mm2, pressure 3 bar, and gate RPM below 300.  Spark: window 330 -> 355.",
+            "- Starter: sensor RPM, below 40, actuator motor 60 RPM / 20000 Nm, and gate time below 8 s. Click flywheel, its pin, then anywhere. (Or switch the rule on/off by hand.)",
+            "Click any number next to a slider to type it exactly. If your 0° is elsewhere, watch the piston and shift all windows. An and gate on RPM limits the speed.",
         ],
     ),
     (
-        "MORE MACHINES: GEARS, BELTS, RACKS, SPRINGS",
+        "More machines: gears, belts, racks, springs",
         &[
-            "JOINT TAB HAS TRANSMISSIONS. EACH WHEEL NEEDS ITS OWN PIN (AXLE) FIRST.",
-            "- GEAR: CLICK WHEEL 1, THEN WHEEL 2. MESHING GEARS TURN OPPOSITE WAYS; SMALL DRIVES BIG = SLOWER BUT STRONGER.",
-            "- BELT: SAME BUT SAME DIRECTION, WHEELS CAN BE FAR APART (PULLEYS, CHAINS).",
-            "- RACK: CLICK THE WHEEL, THEN THE RACK WHERE THEY TOUCH. PUT THE RACK ON A SLIDE: ROTATION BECOMES A LINE (JACK, STEERING, LIFT).",
-            "- SPRING: CLICK TWO POINTS. STIFFNESS AND DAMPING ARE SET IN THE PANEL.",
-            "- CLUTCH (AUTO TAB ACTUATOR): ENGAGE A GEAR/BELT/RACK BY A RULE, E.G. WHEN ENGINE RPM IS ABOVE 200.",
-            "TRY MENU > DEMO: GEARS AND MECHANISMS, DEMO: ENGINE DRIVING A MACHINE (BELT + CLUTCH ABOVE 220 RPM) AND DEMO: INLINE-4.",
-            "INLINE-4 RECIPE: 4 CYLINDERS, EACH WITH ITS OWN CRANK WHEEL, WHEELS CHAINED 1:1 (BELT). CRANK PINS 0/180/180/0 DEG, TIMING WINDOWS SHIFTED BY 0/540/180/360 DEG (FIRING ORDER 1-3-4-2).",
+            "Joints tab has transmissions. Each wheel needs its own pin (axle) first.",
+            "- Gear: click wheel 1, then wheel 2. Meshing gears turn opposite ways; small drives big = slower but stronger.",
+            "- Belt: same but same direction, wheels can be far apart (pulleys, chains).",
+            "- Rack: click the wheel, then the rack where they touch. Put the rack on a slide: rotation becomes a line (jack, steering, lift).",
+            "- Spring: click two points. Stiffness and damping are set in the panel.",
+            "- Clutch (Auto tab actuator): engage a gear/belt/rack by a rule, e.g. when engine RPM is above 200.",
+            "Try the demos in the menu: Gears and mechanisms, Engine driving a machine (belt + clutch above 220 RPM) and Inline-4.",
+            "Inline-4 recipe: 4 cylinders, each with its own crank wheel, wheels chained 1:1 (belt). Crank pins 0/180/180/0°, timing windows shifted by 0/540/180/360° (firing order 1-3-4-2).",
         ],
     ),
     (
-        "MORE DEMOS: V2, BOXER, COMPRESSOR, WINDMILL, PUMP, WATER WHEEL",
+        "More demos: V2, boxer, compressor, windmill, pump, water wheel",
         &[
-            "V2: TWO CYLINDERS AT 90 DEG ON ONE CRANK PIN (VERTICAL + HORIZONTAL). THE SECOND CYLINDER'S TIMING WINDOWS ARE SHIFTED BY 270 DEG.",
-            "BOXER: TWO HORIZONTAL CYLINDERS FACING EACH OTHER ACROSS THE SHAFT. THE RODS GO TO TWO PINS ON OPPOSITE SIDES OF THE FLYWHEEL (180 DEG APART), SO THE PISTONS MOVE IN MIRROR AND SHAKE LESS. TIMING OF THE SECOND CYLINDER SHIFTED BY 360 DEG: ONE FIRES EVERY REVOLUTION.",
-            "AIR COMPRESSOR: A SECOND CYLINDER WITHOUT FUEL, DRIVEN BY THE ENGINE THROUGH A 2:1 BELT AND A CLUTCH RULE. NO TIMING RULES: TWO CHECK VALVES (INTAKE LETS AIR DOWN INTO THE CYLINDER, OUTLET LETS IT UP INTO THE TANK) OPEN BY THEMSELVES.",
-            "CHECK VALVE (MAT TAB, CHECK): GAS FLOWS ONE WAY ONLY. R ROTATES THE DIRECTION BEFORE PAINTING; THE LIGHT EDGE IS THE OUTLET. OPENS AT +0.01 BAR, CLOSES ON BACKFLOW.",
-            "WINDMILL: A FAN ACTUATOR BLOWS THROUGH A DUCT ONTO A BLADED ROTOR; A 1:4 BELT SPEEDS UP THE WORK PULLEY.",
-            "WATER PUMP: A MOTOR-DRIVEN PISTON SITS DIRECTLY ON THE WATER. GOING UP IT SUCKS WATER THROUGH THE INLET CHECK VALVE, GOING DOWN IT PUSHES WATER OUT THROUGH THE OUTLET CHECK VALVE UP TO THE TOP TANK.",
-            "WATER WHEEL: A FLUME POURS WATER FROM THE TOP TANK INTO THE BUCKETS ON THE RIGHT SIDE OF A WOODEN WHEEL. THE WEIGHT OF THE WATER TURNS IT; THE BUCKETS EMPTY AT THE BOTTOM INTO THE BASIN.",
-            "LIQUIDS FOLLOW PRESSURE: AIR PRESSURE PUSHES WATER, SUCTION LIFTS IT, CONNECTED TANKS LEVEL OUT. CHECK VALVES WORK FOR WATER TOO. BODIES DISPLACE WATER: A PISTON PUSHES IT, WOOD FLOATS, WATER FLOWS IN BEHIND A BODY THAT MOVES OUT.",
+            "V2: two cylinders at 90° on one crank pin (vertical + horizontal). The second cylinder's timing windows are shifted by 270°.",
+            "Boxer: two horizontal cylinders facing each other across the shaft. The rods go to two pins on opposite sides of the flywheel (180° apart), so the pistons move in mirror and shake less. Timing of the second cylinder shifted by 360°: one fires every revolution.",
+            "Air compressor: a second cylinder without fuel, driven by the engine through a 2:1 belt and a clutch rule. No timing rules: two check valves (intake lets air down into the cylinder, outlet lets it up into the tank) open by themselves.",
+            "Check valve (Paint tab, Check valve): gas flows one way only. R rotates the direction before painting; the light edge is the outlet. Opens at +0.01 bar, closes on backflow.",
+            "Windmill: a fan actuator blows through a duct onto a bladed rotor; a 1:4 belt speeds up the work pulley.",
+            "Water pump: a motor-driven piston sits directly on the water. Going up it sucks water through the inlet check valve, going down it pushes water out through the outlet check valve up to the top tank.",
+            "Water wheel: a flume pours water from the top tank into the buckets on the right side of a wooden wheel. The weight of the water turns it; the buckets empty at the bottom into the basin.",
+            "Liquids follow pressure: air pressure pushes water, suction lifts it, connected tanks level out. Check valves work for water too. Bodies displace water: a piston pushes it, wood floats, water flows in behind a body that moves out.",
         ],
     ),
     (
-        "PROGRAM YOUR ENGINE AS TEXT",
+        "Program your engine as text",
         &[
-            "AUTO TAB > PROGRAM (TEXT) OPENS A WINDOW WITH ALL RULES AS LINES. CLICK A LINE TO EDIT IT, ENTER APPLIES, AN EMPTY LINE DELETES IT.",
-            "ONE LINE = ONE RULE:  ANG720#0 700-200 : VALVE 61,192   (ANGLE OF BODY 0 IN A 720 DEG CYCLE, WINDOW 700-200, OPENS THE VALVE AT 61,192).",
-            "AND ADDS A SECOND CONDITION:  ANG720#0 10-160 AND RPM#0<300 : INJECT 45,191 NOZ 16 DOSE 6G",
-            "A WHOLE CYLINDER IN ONE LINE:  CYL OTTO SHAFT 0 PHASE 0 IN X,Y EX X,Y INJ X,Y DOSE 6G PLUG X,Y MAXRPM 300  (DIESEL: GLOW X,Y INSTEAD OF PLUG).",
-            "STARTER IN ONE LINE:  STARTER J0 SHAFT 0 60RPM 20000NM.  MORE CYLINDERS: THE SAME CYL LINE WITH THE OTHER PARTS AND PHASE +180 / +360 / +540.",
-            "WHILE TYPING, CLICK THE WORLD: THE CELL X,Y (OR THE BODY NUMBER) IS INSERTED. SHOW SYNTAX IN THE WINDOW LISTS ALL SENSORS AND ACTUATORS.",
-            "INJECTOR DOSE: WITH DOSE (G PER CYCLE) THE INJECTOR GIVES THE SAME FUEL AT ANY RPM (LIKE AN INJECTION PUMP). WITHOUT IT, IT SPRAYS WHILE THE WINDOW IS OPEN - LESS FUEL PER CYCLE AT HIGH RPM. THE NOZZLE MUST BE BIG ENOUGH TO DELIVER THE DOSE IN THE WINDOW.",
+            "Auto tab > Program (text) opens a window with all rules as lines. Click a line to edit it, Enter applies, an empty line deletes it.",
+            "One line = one rule:  ANG720#0 700-200 : VALVE 61,192   (angle of body 0 in a 720° cycle, window 700-200, opens the valve at 61,192).",
+            "AND adds a second condition:  ANG720#0 10-160 AND RPM#0<300 : INJECT 45,191 NOZ 16 DOSE 6G",
+            "A whole cylinder in one line:  CYL OTTO SHAFT 0 PHASE 0 IN X,Y EX X,Y INJ X,Y DOSE 6G PLUG X,Y MAXRPM 300  (diesel: GLOW X,Y instead of PLUG).",
+            "Starter in one line:  STARTER J0 SHAFT 0 60RPM 20000NM.  More cylinders: the same CYL line with the other parts and PHASE +180 / +360 / +540.",
+            "While typing, click the world: the cell X,Y (or the body number) is inserted. Show syntax in the window lists all sensors and actuators.",
+            "Injector dose: with dose (g per cycle) the injector gives the same fuel at any RPM (like an injection pump). Without it, it sprays while the window is open - less fuel per cycle at high RPM. The nozzle must be big enough to deliver the dose in the window.",
         ],
     ),
     (
-        "MORE MACHINES: PNEUMATICS, GOVERNOR, SPEED CONTROL",
+        "More machines: pneumatics, governor, speed control",
         &[
-            "TARGET RPM: SELECT THE FLYWHEEL (BODY TAB, SELECT) AND MOVE THE TARGET RPM SLIDER. IT SETS EVERY 'RPM BELOW' GATE OF THAT SHAFT (AND OF SHAFTS CHAINED TO IT). NO GATE YET? PRESS ADD SPEED LIMIT: IT GATES THE INJECTOR RULES OF THAT SHAFT.",
-            "PNEUMATIC ACTUATOR: AIR TANK -> VALVE -> CYLINDER WITH A PISTON ON A SLIDE JOINT. RULE: VALVE OPEN WHILE THE PISTON IS BELOW THE TOP (SENSOR POS Y), GATED BY TIME. A SECOND VALVE TO THE OPEN AIR LETS THE LOAD DOWN.",
-            "CENTRIFUGAL GOVERNOR: A DISK DRIVEN BY A BELT FROM THE SHAFT, TWO WEIGHTS ON SLIDE JOINTS POINTING OUT FROM THE DISK (BODY-TO-BODY), EACH PULLED IN BY A SPRING. FASTER = WEIGHTS FURTHER OUT.",
-            "SENSOR JOINT LEN (AUTO TAB): CLICK NEAR A SLIDE OR SPRING JOINT; THE VALUE IS THE DISTANCE BETWEEN ITS TWO ENDS IN CELLS. GOVERNOR: GATE THE INJECTOR RULE WITH JOINT LEN BELOW ~3 CELLS.",
+            "Target RPM: select the flywheel (Bodies tab, select) and move the target RPM slider. It sets every 'RPM below' gate of that shaft (and of shafts chained to it). No gate yet? Press Add speed limit: it gates the injector rules of that shaft.",
+            "Pneumatic actuator: air tank -> valve -> cylinder with a piston on a slide joint. Rule: valve open while the piston is below the top (sensor Pos Y), gated by time. A second valve to the open air lets the load down.",
+            "Centrifugal governor: a disk driven by a belt from the shaft, two weights on slide joints pointing out from the disk (body-to-body), each pulled in by a spring. Faster = weights further out.",
+            "Sensor Length (Auto tab): click near a slide or spring joint; the value is the distance between its two ends in cells. Governor: gate the injector rule with Length below ~3 cells.",
         ],
     ),
     (
-        "RUN AND DEBUG",
+        "Run and debug",
         &[
-            "- PRESS F5 TO SAVE, THEN WATCH. THE STARTER TURNS THE CRANK; ONCE IT FIRES, RPM RISES ABOVE 40 AND THE STARTER STOPS.",
-            "- PRESS I (INSPECT) AND CLICK THE SPARK PLUG, INJECTOR, VALVES AND THE CHAMBER GAS: EACH OPENS A LIVE WINDOW (SPARK COUNT, SPRAY, OPEN/CLOSED, MIXTURE PHI, GRAPH).",
-            "- VIEW TAB: PRESSURE MAP SHOWS COMPRESSION AND THE BANG; FUEL MAP SHOWS THE MIXTURE.",
-            "STOP IT LIKE A REAL ENGINE: PLUG THE INTAKE OR EXHAUST WITH STEEL (BOX/LINE SHAPE), CUT THE FUEL (SWITCH THE INJECTOR RULE OFF) OR THE SPARK.",
-            "NO FIRE? CHECK: VALVES CLOSED DURING COMPRESSION (LEAK), FUEL REACHING THE CHAMBER (VIEW > FUEL: TOO LEAN WILL NOT LIGHT, TOO RICH FLOODS), SPARK AT THE RIGHT ANGLE.",
-            "THE SIMULATION IS HEAVY: THE HUD SHOWS HOW FAST IT RUNS COMPARED TO REAL TIME.",
+            "- Press F5 to save, then watch. The starter turns the crank; once it fires, RPM rises above 40 and the starter stops.",
+            "- Press I (Inspect) and click the spark plug, injector, valves and the chamber gas: each opens a live window (spark count, spray, open/closed, mixture phi, graph).",
+            "- View tab: pressure map shows compression and the bang; fuel map shows the mixture.",
+            "Stop it like a real engine: plug the intake or exhaust with steel (box/line shape), cut the fuel (switch the injector rule off) or the spark.",
+            "No fire? Check: valves closed during compression (leak), fuel reaching the chamber (View > Fuel: too lean will not light, too rich floods), spark at the right angle.",
+            "The simulation is heavy: the HUD shows how fast it runs compared to real time.",
         ],
     ),
 ];
