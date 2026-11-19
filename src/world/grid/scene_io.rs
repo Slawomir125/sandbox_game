@@ -7,7 +7,16 @@ use crate::simulation::falling_body::FallingBody;
 
 const MAGIC: &[u8; 8] = b"SBXSCENE";
 /// v4: wtryskiwacz z dawką na cykl (`dose_g`).
-const VERSION: u32 = 4;
+/// v6: za `SceneData` dopisane `SceneExt` (bryły bez kolizji). Numer 5
+/// zajęła gałąź liquid-solve (stan cieczy) — tu nieobsługiwany.
+const VERSION: u32 = 6;
+
+/// Dane dopisane w v6 za payloadem `SceneData` (stare wersje ich nie mają).
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct SceneExt {
+    /// Na bryłę: true = bez kolizji (`RotatingBody::no_collide`).
+    body_no_collide: Vec<bool>,
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SceneData<R> {
@@ -214,6 +223,8 @@ impl Grid {
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend(bincode::serialize(&data).expect("serializacja sceny"));
+        let ext = SceneExt { body_no_collide: self.rotating_bodies.iter().map(|b| b.no_collide).collect() };
+        out.extend(bincode::serialize(&ext).expect("serializacja sceny"));
         out
     }
 
@@ -223,8 +234,15 @@ impl Grid {
             return Err("to nie jest plik sceny (brak nagłówka SBXSCENE)".into());
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        let mut ext = SceneExt::default();
         let d: SceneData<AutomationRule> = match version {
-            VERSION => bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?,
+            VERSION => {
+                let d: SceneData<AutomationRule> = bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
+                let used = bincode::serialized_size(&d).map_err(|e| format!("uszkodzona scena: {e}"))? as usize;
+                ext = bincode::deserialize(bytes.get(12 + used..).unwrap_or(&[])).map_err(|e| format!("uszkodzona scena: {e}"))?;
+                d
+            }
+            4 => bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?,
             3 => {
                 // v3: wtryskiwacz bez dawki.
                 let old: SceneData<crate::simulation::automation::AutomationRuleV3> =
@@ -268,6 +286,9 @@ impl Grid {
         }
         g.falling_bodies = d.falling_bodies;
         g.rotating_bodies = d.rotating_bodies;
+        for (b, &nc) in g.rotating_bodies.iter_mut().zip(&ext.body_no_collide) {
+            b.no_collide = nc;
+        }
         g.joints = d.joints;
         g.rebuild_ambient_profile();
         // Odcisk brył w siatce jest funkcją ich położenia — odtwarzamy go

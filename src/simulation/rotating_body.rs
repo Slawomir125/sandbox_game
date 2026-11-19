@@ -77,6 +77,13 @@ pub struct RotatingBody {
     pub(crate) added_inertia: f32,
     /// Bryła nieruchoma (nieskończona masa) — np. przykręcona do podłoża.
     pub(crate) fixed: bool,
+    /// Bez kolizji: bryła przenika teren i inne bryły (nie ma z nimi
+    /// kontaktów), ale dalej wypiera gaz i ciecz. Dla części prowadzonych
+    /// więzami ciasno w obudowie (wirnik Wankla, uszczelnienia) — luz
+    /// potrzebny, żeby kontakt nie walczył z więzami, przeciekałby. Zapisywane
+    /// w scenie osobno (`SceneExt`), więc format bryły bez zmian.
+    #[serde(skip)]
+    pub(crate) no_collide: bool,
 
     pub(crate) sleep_ticks: u32,
     pub(crate) sleeping: bool,

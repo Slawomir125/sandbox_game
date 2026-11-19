@@ -60,6 +60,7 @@ const DEMOS: &[(&str, &str, &str)] = &[
     ("inline4", "Inline-4 engine", "Inline-4"),
     ("v2", "V2 engine", "V2"),
     ("boxer", "Boxer engine", "Boxer"),
+    ("wankel", "Wankel rotary engine", "Wankel"),
     ("clutch", "Engine driving a machine", "Clutch drive"),
     ("compressor", "Engine + air compressor", "Compressor"),
     ("windmill", "Windmill", "Windmill"),
@@ -553,6 +554,7 @@ impl App {
             "v2" => (scenes::engine_v2(), "V2 (90° L-twin): vertical + horizontal cylinder on one crank pin"),
             "compressor" => (scenes::engine_compressor(), "Engine + air compressor: belt 2:1, check valves, clutch when RPM > 200 and tank < 4 bar"),
             "boxer" => (scenes::engine_boxer(), "Boxer: two opposed cylinders, crank pins 180° apart, firing every 360°"),
+            "wankel" => (scenes::engine_wankel(), "Wankel: triangular rotor on an eccentric shaft, rotor ports, one firing per shaft turn"),
             _ => (scenes::engine_with_clutch(), "Engine + clutch: belt to a loaded wheel engages above 220 RPM"),
         };
         let fly = sc.flywheel;
@@ -1533,6 +1535,13 @@ impl App {
             let fixed = self.grid.body_is_fixed(b);
             if ui.button(if fixed { "Unfix" } else { "Fix" }, fixed) {
                 self.grid.set_body_fixed(b, !fixed);
+            }
+            let collides = self.grid.body_collides(b);
+            if ui.button(if collides { "Collisions: on" } else { "Collisions: off" }, !collides) {
+                self.grid.set_body_collides(b, !collides);
+            }
+            if !collides {
+                ui.text("Passes through walls and bodies, still pushes gas (rotors, seals held by joints)", COL_DIM);
             }
             if ui.button("Delete body", false) {
                 self.grid.remove_rotating_body(b);
@@ -2869,12 +2878,18 @@ mod tests {
         }
         let i = app.tab_index();
         assert!(app.panel_scroll[i] > 0.0 && (app.panel_scroll[i] - app.panel_scroll_max).abs() < 1e-3);
-        // Prawa kolumna od dołu: pierwszy trafiony przycisk to ostatnie demo.
+        // Od dołu (obie kolumny siatki dem): pierwszy trafiony przycisk to
+        // ostatnie demo.
         let mut y = wh - 2.0;
         while y > 0.0 && !app.status.starts_with("Gears demo") {
-            let mut s = Vec::new();
-            app.run_panel(&mut s, UiInput::Press(PANEL_WIDTH_PX * 0.75, y), ww, wh);
-            app.tab = Tab::Scene;
+            for fx in [0.75, 0.25] {
+                if app.status.starts_with("Gears demo") {
+                    break;
+                }
+                let mut s = Vec::new();
+                app.run_panel(&mut s, UiInput::Press(PANEL_WIDTH_PX * fx, y), ww, wh);
+                app.tab = Tab::Scene;
+            }
             y -= 3.0;
         }
         assert!(app.status.starts_with("Gears demo"), "status: {}", app.status);
@@ -2893,6 +2908,58 @@ mod tests {
             assert!(app.grid.rotating_body_count() > 0, "{label} has no bodies");
             assert!(text_width(short, TXT) <= text_width(label, TXT));
         }
+    }
+
+    /// Wankel w pętli gry: suwak TARGET RPM ustawiony z panelu na 550,
+    /// klatki z fizyką, panelem i rysowaniem świata — gra się nie zawiesza,
+    /// nie ma NaN, silnik kręci się w okolicy celu (wolny, --ignored).
+    #[test]
+    #[ignore]
+    fn wankel_at_550_rpm_runs_in_the_game_loop() {
+        use winit::keyboard::KeyCode as K;
+        let target: f32 = std::env::var("DIAG_TARGET").ok().and_then(|s| s.parse().ok()).unwrap_or(550.0);
+        let mut app = App::new();
+        app.menu = None;
+        app.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+        app.load_arg("wankel");
+        let fly = app.selected_body.expect("demo selects the flywheel");
+        app.tab = Tab::Body;
+        // Klik w wartość suwaka "Target RPM" i wpisanie celu.
+        let mut y = 40.0;
+        while y < 700.0 && app.ui.edit.is_none() {
+            app.tab = Tab::Body;
+            let mut s = Vec::new();
+            app.run_panel(&mut s, UiInput::Press(PANEL_WIDTH_PX - 10.0, y), 1280.0, 720.0);
+            y += 2.0;
+        }
+        assert!(app.ui.edit.is_some(), "target RPM value is editable");
+        app.ui.edit.as_mut().unwrap().1.clear();
+        for ch in format!("{target:.0}").chars() {
+            let k = match ch { '0' => K::Digit0, '1' => K::Digit1, '2' => K::Digit2, '3' => K::Digit3, '4' => K::Digit4, '5' => K::Digit5, '6' => K::Digit6, _ => K::Digit9 };
+            app.key(k, Some(&ch.to_string()));
+        }
+        app.key(K::Enter, None);
+        let mut s = Vec::new();
+        app.run_panel(&mut s, UiInput::None, 1280.0, 720.0);
+        assert_eq!(app.grid.rpm_limit(fly).map(|r| r.round()), Some(target.round()), "slider set the target");
+        let mut rgba = vec![0u8; VIEWPORT_W * VIEWPORT_H * 4];
+        let mut tail = Vec::new();
+        let (mut worst_ms, ticks) = (0.0f32, 14 * 60);
+        while app.grid.sim_time_s < ticks as f64 / 60.0 {
+            let t0 = std::time::Instant::now();
+            app.step_frame(SIM_DT);
+            app.render_world(&mut rgba);
+            let mut s = Vec::new();
+            app.run_panel(&mut s, UiInput::None, 1280.0, 720.0);
+            worst_ms = worst_ms.max(t0.elapsed().as_secs_f32() * 1000.0);
+            let (x, y, a, w) = app.grid.body_kinematics(fly).unwrap();
+            assert!(x.is_finite() && y.is_finite() && a.is_finite() && w.is_finite(), "flywheel NaN at {:.2}s", app.grid.sim_time_s);
+            let rpm = w * 60.0 / std::f32::consts::TAU;
+            if app.grid.sim_time_s > 10.0 { tail.push(rpm); }
+        }
+        let mean = tail.iter().sum::<f32>() / tail.len().max(1) as f32;
+        println!("wankel target {target}: last 4 s {mean:.0} rpm, worst frame {worst_ms:.0} ms, NaN repairs {}", app.grid.nan_repairs);
+        assert!(mean > 0.75 * target && mean < 1.25 * target, "near the target: {mean}");
     }
 
     /// Okienko świecy liczy iskry podczas pracy silnika (wolny, --ignored).

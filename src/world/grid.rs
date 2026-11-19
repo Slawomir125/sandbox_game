@@ -30,6 +30,7 @@ pub mod check_valves;
 mod liquid_flow;
 mod automation_step;
 mod render;
+mod sanitize;
 pub use render::ViewMode;
 mod scene_io;
 #[cfg(test)]
@@ -174,6 +175,8 @@ pub struct Grid {
     /// Ciśnienie małych kieszeni gazu zamkniętych cieczą przy mokrych
     /// bryłach, używane w siłach na bryły (NaN — zwykły gaz). Przejściowe.
     bubble_p: Vec<f32>,
+    /// Ile razy strażnik naprawił wartości niefizyczne (NaN/∞) — diagnostyka.
+    pub(crate) nan_repairs: u64,
     /// Bryła o największym udziale w komórce (−1 = brak).
     body_owner: Vec<i16>,
     /// Komórki zajęte w ostatniej rasteryzacji (do szybkiego czyszczenia).
@@ -234,6 +237,7 @@ impl Grid {
             liquid_gas_p: vec![f32::NAN; width * height],
             body_liquid: Vec::new(),
             bubble_p: Vec::new(),
+            nan_repairs: 0,
             body_cells_touched: Vec::new(),
         };
         grid.rebuild_ambient_profile();
@@ -498,11 +502,13 @@ impl Grid {
             if wet_bodies {
                 self.fill_vacuum_cells();
             }
+            let before = self.body_snapshots();
             self.step_heat_and_combustion(h);
             self.step_pressure(h);
             self.step_rotating_bodies(h);
             self.step_automation(h);
             self.step_check_valves();
+            self.nan_repairs += self.sanitize_non_finite(&before) as u64;
         }
         self.step_radiation(dt);
         self.step_phase_transitions(dt);
@@ -529,6 +535,9 @@ impl Grid {
     /// (promień ~2 komórek), żeby schodki rastra nie udawały ruchomych ścianek.
     pub(crate) fn body_substeps_needed(&self, dt: f32) -> usize {
         const MAX_SUBSTEPS: usize = 8;
+        /// Limit dla brył bez kolizji: przy zbyt dużym kroku zamiatanie
+        /// komórek przy ścianie rozsadza gaz (NaN w całym świecie).
+        const MAX_SUBSTEPS_SLIDING: usize = 32;
         /// Maks. przesunięcie powierzchni (wzdłuż normalnej) na podkrok [komórki].
         const BODY_MAX_SHIFT_CELLS: f32 = 0.5;
         let cs = heat::CELL_SIZE_M;
@@ -564,6 +573,7 @@ impl Grid {
             }
         }
         let mut v_max = 0.0f32;
+        let mut v_slide = 0.0f32;
         for (bi, b) in self.rotating_bodies.iter().enumerate() {
             if b.sleeping || b.fixed {
                 continue;
@@ -576,9 +586,16 @@ impl Grid {
                 let (rx, ry) = b.rotate(lx, ly);
                 let (vx, vy) = (b.vel_x - w_eff * ry, b.vel_y + w_eff * rx);
                 v_max = v_max.max((vx * wnx + vy * wny).abs());
+                if b.no_collide {
+                    // Bryła bez kolizji ślizga się ciasno po ścianie (wirnik
+                    // Wankla): jej ostre krawędzie zamiatają komórki przy
+                    // ścianie także ruchem stycznym — liczy się pełna prędkość.
+                    v_slide = v_slide.max((vx * vx + vy * vy).sqrt());
+                }
             }
         }
-        ((v_max * dt / (BODY_MAX_SHIFT_CELLS * cs)).ceil() as usize).clamp(1, MAX_SUBSTEPS)
+        let n = |v: f32| (v * dt / (BODY_MAX_SHIFT_CELLS * cs)).ceil() as usize;
+        n(v_max).clamp(1, MAX_SUBSTEPS).max(n(v_slide).min(MAX_SUBSTEPS_SLIDING))
     }
 
     /// Diagnostyka dla pętli gry: (liczba aktywnych chunków, liczba

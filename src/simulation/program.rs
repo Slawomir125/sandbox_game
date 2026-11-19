@@ -407,7 +407,7 @@ mod tests {
     /// z powrotem jest identyczna (round trip).
     #[test]
     fn demo_engine_rules_round_trip_through_text() {
-        for sc in [crate::scenes::engine_otto(), crate::scenes::engine_diesel(), crate::scenes::engine_boxer(), crate::scenes::engine_compressor()] {
+        for sc in [crate::scenes::engine_otto(), crate::scenes::engine_diesel(), crate::scenes::engine_boxer(), crate::scenes::engine_compressor(), crate::scenes::engine_wankel()] {
             for r in sc.grid.automation_rules() {
                 let line = format_rule(r);
                 let back = parse_line(&line).unwrap_or_else(|e| panic!("{line}: {e}"));

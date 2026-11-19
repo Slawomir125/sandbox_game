@@ -448,7 +448,7 @@ impl App {
             PopupTarget::Body(b) => {
                 if let Some((px, py, ang, w)) = g.body_kinematics(b) {
                     lines.push((format!("{:.0} RPM   angle {:.0} / 720: {:.0}", w * 60.0 / std::f32::consts::TAU, ang.to_degrees().rem_euclid(360.0), ang.to_degrees().rem_euclid(720.0)), COL_HEAD));
-                    lines.push((format!("Mass {:.1} kg  at {px:.1},{py:.1}{}", g.body_mass_kg(b), if g.body_is_fixed(b) { "  Fixed" } else { "" }), COL_TEXT));
+                    lines.push((format!("Mass {:.1} kg  at {px:.1},{py:.1}{}", g.body_mass_kg(b), if g.body_is_fixed(b) { "  Fixed" } else if !g.body_collides(b) { "  No collision" } else { "" }), COL_TEXT));
                     let joints = g.joints().iter().filter(|j| j.body_b == b || j.body_a == Some(b)).count();
                     lines.push((format!("Joints {joints}"), COL_TEXT));
                 }

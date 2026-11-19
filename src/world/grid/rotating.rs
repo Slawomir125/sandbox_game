@@ -153,6 +153,7 @@ impl Grid {
             added_mass: 0.0,
             added_inertia: 0.0,
             fixed: false,
+            no_collide: false,
             sleep_ticks: 0,
             sleeping: false,
         });
@@ -162,6 +163,20 @@ impl Grid {
     }
 
     /// Unieruchamia (przytwierdza do świata) albo uwalnia bryłę.
+    /// Włącza/wyłącza kolizje bryły z terenem i innymi bryłami (gaz i
+    /// ciecz wypiera zawsze).
+    pub fn set_body_collides(&mut self, idx: usize, collides: bool) {
+        if let Some(b) = self.rotating_bodies.get_mut(idx) {
+            b.no_collide = !collides;
+            b.sleeping = false;
+            b.sleep_ticks = 0;
+        }
+    }
+
+    pub fn body_collides(&self, idx: usize) -> bool {
+        self.rotating_bodies.get(idx).is_some_and(|b| !b.no_collide)
+    }
+
     pub fn set_body_fixed(&mut self, idx: usize, fixed: bool) {
         if let Some(b) = self.rotating_bodies.get_mut(idx) {
             b.fixed = fixed;
@@ -481,7 +496,7 @@ impl Grid {
         out.clear();
         let cs = heat::CELL_SIZE_M;
         for (ia, a) in bodies.iter().enumerate() {
-            if a.fixed {
+            if a.fixed || a.no_collide {
                 continue;
             }
             for &(lx, ly, _, _) in &a.surface_points {
@@ -494,7 +509,7 @@ impl Grid {
                     });
                 }
                 for (ib, b) in bodies.iter().enumerate() {
-                    if ib == ia || no_collide.contains(&(ia.min(ib), ia.max(ib))) {
+                    if ib == ia || b.no_collide || no_collide.contains(&(ia.min(ib), ia.max(ib))) {
                         continue;
                     }
                     let (dx, dy) = (b.pos_x - a.pos_x, b.pos_y - a.pos_y);

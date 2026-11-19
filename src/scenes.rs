@@ -982,3 +982,292 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
     ));
     (g, (0, 0))
 }
+
+// ── Silnik Wankla ────────────────────────────────────────────────────────
+
+/// Środek wału mimośrodowego, promień tworzący (środek wirnika → wierzchołek)
+/// i mimośród [komórki]. K = R/e = 6, jak w silnikach Mazdy (≈ 6–7).
+const WK_O: (i32, i32) = (120, 148);
+const WK_R: f32 = 24.0;
+const WK_E: i32 = 4;
+/// Jak daleko wierzchołek wirnika sięga za krzywą obudowy [komórki].
+/// Wirnik jest bryłą bez kolizji, więc wchodzi w komórki ściany; dzięki
+/// temu zakrywa całe komórki gazu przy ściance i uszczelnia komory (z luzem
+/// potrzebnym przy kontakcie szczelina ~1 komórki przepuszczała prawie całe
+/// sprężanie).
+const WK_APEX_REACH: f32 = 0.8;
+/// Wnęka spalania w środku każdego boku wirnika: półszerokość [stopnie
+/// wokół środka wirnika] i głębokość [komórki] — ustala stopień sprężania.
+const WK_RECESS_DEG: f32 = 14.0;
+const WK_RECESS_DEPTH: f32 = 1.5;
+/// Ścięcie boków wirnika [komórki]: pełne poza ±(KEEP + BLEND) stopni od
+/// wierzchołka, narasta płynnie od ±KEEP (bez stopnia na brzegu — ostre
+/// "ramię" przesuwające się wzdłuż ściany szarpało gaz).
+const WK_FLANK_CUT: f32 = 2.0;
+const WK_APEX_KEEP_DEG: f32 = 3.0;
+const WK_APEX_BLEND_DEG: f32 = 15.0;
+/// Promień czopu mimośrodu (bryła wału) [komórki].
+const WK_JOURNAL_R: i32 = 6;
+/// Regulator: wtrysk tylko poniżej tych obrotów wału (suwak TARGET RPM
+/// zmienia go do 600). Wirnik jest bryłą bez kolizji, więc krok gazu dzieli
+/// się według pełnej prędkości jego brzegu (do 32 podkroków) — szybciej
+/// kręcący się Wankel kosztuje proporcjonalnie więcej czasu na tick.
+const WK_MAX_RPM: f32 = 300.0;
+/// Wtrysk dawkowany do kanału dolotowego (komora ≈ cylinder Otto, zapłon
+/// co obrót wału — jak dwa cylindry czterosuwowe).
+const WK_NOZZLE_MM2: f32 = 16.0;
+const WK_DOSE_G: f32 = 6.0;
+
+/// Obudowa: epitrochoida P(α) = (R cos α + e cos 3α, R sin α + e sin 3α) w
+/// układzie projektowym, obrócona o 90° (oś długa pionowo): świat =
+/// O + (−p.y, p.x).
+struct Epitrochoid {
+    pts: Vec<(f32, f32)>,
+    /// Normalne zewnętrzne w punktach.
+    nrm: Vec<(f32, f32)>,
+    /// Kąt biegunowy punktów (rosnący — krzywa gwiaździsta względem O).
+    polar: Vec<f32>,
+}
+
+impl Epitrochoid {
+    const N: usize = 2880;
+
+    fn new() -> Self {
+        let (r, e) = (WK_R, WK_E as f32);
+        let mut pts = Vec::with_capacity(Self::N);
+        let mut nrm = Vec::with_capacity(Self::N);
+        let mut polar = Vec::with_capacity(Self::N);
+        for i in 0..Self::N {
+            let a = i as f32 / Self::N as f32 * std::f32::consts::TAU;
+            let p = (r * a.cos() + e * (3.0 * a).cos(), r * a.sin() + e * (3.0 * a).sin());
+            let t = (-r * a.sin() - 3.0 * e * (3.0 * a).sin(), r * a.cos() + 3.0 * e * (3.0 * a).cos());
+            let l = (t.0 * t.0 + t.1 * t.1).sqrt();
+            pts.push(p);
+            nrm.push((t.1 / l, -t.0 / l));
+            polar.push(p.1.atan2(p.0).rem_euclid(std::f32::consts::TAU));
+        }
+        Self { pts, nrm, polar }
+    }
+
+    fn to_design(wx: f32, wy: f32) -> (f32, f32) {
+        (wy - WK_O.1 as f32, -(wx - WK_O.0 as f32))
+    }
+
+    fn to_world(p: (f32, f32)) -> (f32, f32) {
+        (WK_O.0 as f32 - p.1, WK_O.1 as f32 + p.0)
+    }
+
+    /// Indeks punktu krzywej o kącie biegunowym najbliższym `psi`.
+    fn index_at_polar(&self, psi: f32) -> usize {
+        let psi = psi.rem_euclid(std::f32::consts::TAU);
+        // polar zaczyna się od 0 i rośnie monotonicznie do 2π.
+        self.polar.partition_point(|&q| q < psi) % Self::N
+    }
+
+    /// Odległość ze znakiem [komórki] punktu świata od krzywej (ujemna w
+    /// środku). Daleko od krzywej — przybliżenie promieniowe (wystarcza do
+    /// progów rzędu komórki).
+    fn sd(&self, wx: f32, wy: f32) -> f32 {
+        let p = Self::to_design(wx, wy);
+        let k = self.index_at_polar(p.1.atan2(p.0));
+        let q = self.pts[k];
+        let radial = (p.0 * p.0 + p.1 * p.1).sqrt() - (q.0 * q.0 + q.1 * q.1).sqrt();
+        if radial.abs() > 4.0 {
+            return radial;
+        }
+        let mut best = (f32::MAX, 0usize);
+        for d in 0..241 {
+            let i = (k + Self::N + d - 120) % Self::N;
+            let (dx, dy) = (p.0 - self.pts[i].0, p.1 - self.pts[i].1);
+            let d2 = dx * dx + dy * dy;
+            if d2 < best.0 {
+                best = (d2, i);
+            }
+        }
+        let n = self.nrm[best.1];
+        let (dx, dy) = (p.0 - self.pts[best.1].0, p.1 - self.pts[best.1].1);
+        best.0.sqrt().copysign(dx * n.0 + dy * n.1)
+    }
+}
+
+/// Komórki obudowy: ściany o środku 0..5 komórek poza krzywą.
+fn wankel_housing(g: &mut Grid, ep: &Epitrochoid) {
+    let reach = WK_R as i32 + WK_E + 7;
+    for wy in WK_O.1 - reach..=WK_O.1 + reach {
+        for wx in WK_O.0 - reach..=WK_O.0 + reach {
+            let d = ep.sd(wx as f32, wy as f32);
+            if d > 0.0 && d <= 5.0 {
+                g.set_material(wx as usize, wy as usize, Material::SteelPipe);
+            }
+        }
+    }
+}
+
+/// Komórki wirnika (względem jego środka, kąt bryły 0): wszystkie, które
+/// przy każdym położeniu wału zostają ≤ WK_APEX_REACH za krzywą obudowy,
+/// z ściętymi bokami i wnęką spalania w środku każdego boku.
+fn wankel_rotor_cells(ep: &Epitrochoid) -> Vec<(i32, i32)> {
+    let e = WK_E as f32;
+    let n = WK_R as i32 + 1;
+    let steps = 720;
+    let poses: Vec<(f32, f32, f32, f32)> = (0..steps)
+        .map(|k| {
+            let phi = k as f32 / steps as f32 * std::f32::consts::TAU;
+            // Wał obraca się 3× szybciej niż wirnik; mimośród przy kącie 0
+            // skierowany w dół (+y).
+            let th = 3.0 * phi;
+            let c = (WK_O.0 as f32 - e * th.sin(), WK_O.1 as f32 + e * th.cos());
+            (c.0, c.1, phi.sin(), phi.cos())
+        })
+        .collect();
+    let mut allowed = std::collections::HashSet::new();
+    for dy in -n..=n {
+        for dx in -n..=n {
+            let r2 = dx * dx + dy * dy;
+            if r2 as f32 > WK_R * WK_R {
+                continue;
+            }
+            let (x, y) = (dx as f32, dy as f32);
+            if poses.iter().all(|&(cx, cy, s, c)| ep.sd(cx + x * c - y * s, cy + x * s + y * c) <= WK_APEX_REACH) {
+                allowed.insert((dx, dy));
+            }
+        }
+    }
+    // Boki wirnika ścięte o WK_FLANK_CUT poza wierzchołkami (wierzchołki
+    // zostają pełne — to one uszczelniają komory), w środku boku wnęka
+    // spalania. Przy kącie 0 wierzchołki w kierunkach 90°, 210°, 330°, środki
+    // boków 30°, 150°, 270° (y w dół).
+    let ang_dist = |a: f32, b: f32| ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs();
+    let near_boundary = |dx: i32, dy: i32, depth: f32| {
+        let reach = depth.ceil() as i32 + 1;
+        (-reach..=reach).any(|oy| (-reach..=reach).any(|ox| ((ox * ox + oy * oy) as f32) <= depth * depth && !allowed.contains(&(dx + ox, dy + oy))))
+    };
+    let mut cells: Vec<(i32, i32)> = allowed
+        .iter()
+        .copied()
+        .filter(|&(dx, dy)| {
+            let a = (dy as f32).atan2(dx as f32).to_degrees();
+            let apex = [90.0f32, 210.0, 330.0].iter().map(|&v| ang_dist(a, v)).fold(f32::MAX, f32::min);
+            let flank = [30.0f32, 150.0, 270.0].iter().map(|&v| ang_dist(a, v)).fold(f32::MAX, f32::min);
+            // Ścięcie narasta płynnie od wierzchołka (bez stopnia na brzegu).
+            let blend = ((apex - WK_APEX_KEEP_DEG) / WK_APEX_BLEND_DEG).clamp(0.0, 1.0);
+            let mut depth = WK_FLANK_CUT * blend * blend * (3.0 - 2.0 * blend);
+            if flank <= WK_RECESS_DEG {
+                depth += WK_RECESS_DEPTH;
+            }
+            depth <= 0.0 || !near_boundary(dx, dy, depth)
+        })
+        .collect();
+    cells.sort_unstable();
+    cells
+}
+
+/// Silnik Wankla (rotacyjny): trójkątny wirnik w obudowie
+/// epitrochoidalnej, czop mimośrodu (bryła wału na łożysku w O), wirnik na
+/// czopie (przegub) i przekładnia 1:3 (wirnik obraca się 3× wolniej niż
+/// wał — zamiast nieruchomego koła zębatego obudowy i uzębienia wirnika),
+/// łańcuch 1:1 do koła zamachowego pod obudową. Okna dolotowe i wylotowe w
+/// obwodzie obudowy (po lewej) otwiera i zamyka sam wirnik — bez zaworów;
+/// dwie świece (leading/trailing) po prawej. Każda z trzech komór przechodzi
+/// pełny cykl Otto na obrót wirnika, więc zapłon raz na obrót wału.
+pub fn engine_wankel() -> EngineScene {
+    let mut g = engine_world();
+    let steel = Material::SteelPipe;
+    let ep = Epitrochoid::new();
+    wankel_housing(&mut g, &ep);
+    let (ox, oy) = WK_O;
+    let c = (ox, oy + WK_E);
+
+    // Okna i kanały: dolot w górę-lewo (α = 135° w układzie projektowym),
+    // wylot w dół-lewo (α = 45°), 5 wierszy wysokości, w lewo do x = 8.
+    let port_y = |alpha_deg: f32| {
+        let a = alpha_deg.to_radians();
+        let p = (WK_R * a.cos() + WK_E as f32 * (3.0 * a).cos(), WK_R * a.sin() + WK_E as f32 * (3.0 * a).sin());
+        Epitrochoid::to_world(p).1.round() as usize
+    };
+    let intake_y = port_y(135.0);
+    let exhaust_y = port_y(45.0);
+    for py in [intake_y, exhaust_y] {
+        for x in 8..ox as usize {
+            for y in py - 2..=py + 2 {
+                if ep.sd(x as f32, y as f32) > 0.0 {
+                    g.set_material(x, y, Material::Empty);
+                }
+            }
+            for y in [py - 3, py + 3] {
+                if ep.sd(x as f32, y as f32) > 5.0 {
+                    g.set_material(x, y, steel);
+                }
+            }
+        }
+    }
+    // Świece (leading/trailing): pierwsza komórka ściany na prawo od komory
+    // w wierszach O.y ± 3, przy przewężce, gdzie jest komora w GMP sprężania.
+    let mut plugs = Vec::new();
+    for y in [oy - 3, oy + 3] {
+        let x = (ox..ox + WK_R as i32).find(|&x| g.material_at(x as usize, y as usize) == steel).expect("ściana obudowy");
+        g.set_material(x as usize, y as usize, Material::SparkPlug);
+        plugs.push((x as usize, y as usize));
+    }
+    // Wtryskiwacz w górnej ściance kanału dolotowego blisko okna (krótka
+    // droga paliwa — regulator szybciej odcina), zbiornik nad nim.
+    let injector = (84usize, intake_y - 3);
+    g.set_material(injector.0, injector.1, Material::Injector);
+    fuel_tank_and_line(&mut g, injector.0, injector.1 - 1, Material::Gasoline);
+
+    // Wirnik (żeliwny, jak w Mazdzie) i czop mimośrodu.
+    let rotor_cells: Vec<RotatingBodyCellSpec> = wankel_rotor_cells(&ep)
+        .into_iter()
+        .map(|(dx, dy)| RotatingBodyCellSpec { dx: c.0 + dx, dy: c.1 + dy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 })
+        .collect();
+    let rotor = g.spawn_rotating_body(0.0, 0.0, rotor_cells).expect("wirnik");
+    // Bez kolizji: wierzchołki wchodzą w ścianę (uszczelnienie), a czop
+    // mimośrodu leży na wirniku (bez otworu — pierścień gazu między dwiema
+    // bryłami obracającymi się z różną prędkością dawał skoki ciśnienia).
+    g.set_body_collides(rotor, false);
+    let mut shaft_cells = Vec::new();
+    for dy in -WK_JOURNAL_R..=WK_JOURNAL_R {
+        for dx in -WK_JOURNAL_R..=WK_JOURNAL_R {
+            if dx * dx + dy * dy <= WK_JOURNAL_R * WK_JOURNAL_R {
+                shaft_cells.push(RotatingBodyCellSpec { dx: c.0 + dx, dy: c.1 + dy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
+            }
+        }
+    }
+    let shaft = g.spawn_rotating_body(0.0, 0.0, shaft_cells).expect("wał mimośrodowy");
+    g.add_revolute_joint(None, shaft, (ox as f32, oy as f32), None, 20.0).expect("łożysko wału");
+    g.add_revolute_joint(Some(shaft), rotor, (c.0 as f32, c.1 as f32), None, 0.0).expect("łożysko wirnika");
+    g.add_gear_joint(shaft, rotor, 1.0 / 3.0).expect("przekładnia wirnika");
+
+    // Koło zamachowe pod obudową na łańcuchu 1:1.
+    let (fx, fy) = (ox as f32, 206.0f32);
+    let mut fly_cells = Vec::new();
+    for wy in (fy as i32 - 15)..=(fy as i32 + 15) {
+        for wx in (fx as i32 - 15)..=(fx as i32 + 15) {
+            let (ddx, ddy) = (wx as f32 - fx, wy as f32 - fy);
+            if ddx * ddx + ddy * ddy <= 14.0 * 14.0 {
+                fly_cells.push(RotatingBodyCellSpec { dx: wx, dy: wy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
+            }
+        }
+    }
+    let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("koło zamachowe");
+    let crank_joint = g.add_revolute_joint(None, flywheel, (fx, fy), None, CRANK_LOAD_NM).expect("łożysko koła");
+    g.add_gear_joint(shaft, flywheel, 1.0).expect("łańcuch");
+
+    let starter_rule = add_starter(&mut g, flywheel, crank_joint, 40_000.0);
+    // ECU: GMP sprężania przy kącie wału 270° (mimośród i środek boku
+    // wirnika skierowane w prawo, na świece) — co obrót wału inna komora.
+    // Wtrysk w połowie obrotu przed GMP, iskra 5..30° przed GMP.
+    let angle = Sensor::BodyAngle { body: flywheel, period_deg: 360.0 };
+    let governor = Some(Gate { sensor: Sensor::BodyRpm { body: flywheel }, threshold: WK_MAX_RPM, mode: ThresholdMode::ActivateBelow });
+    g.add_automation_rule(rule(
+        angle,
+        ThresholdMode::Window { from: 100.0, to: 280.0 },
+        0.0,
+        Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: WK_NOZZLE_MM2, rail_pressure_bar: 3.0, dose_g: WK_DOSE_G },
+        governor,
+    ));
+    for &(x, y) in &plugs {
+        g.add_automation_rule(rule(angle, ThresholdMode::Window { from: 240.0, to: 265.0 }, 0.0, Actuator::Spark { x, y }, None));
+    }
+    EngineScene { grid: g, flywheel, piston: rotor, crank_joint, starter_rule, camera: (0, 100) }
+}

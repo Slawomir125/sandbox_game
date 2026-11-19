@@ -3909,3 +3909,130 @@ fn diag_boxer_high_rpm() {
     let manifold: Vec<usize> = [50usize, 80, 110, 130, 160, 190].iter().map(|&x| (g.material_at(x, 82) == Material::Gasoline) as usize).collect();
     println!("fuel: left drop {} / 108, right drop {} / 108, tank {tank}, manifold samples {manifold:?}", col(45), col(195));
 }
+
+/// Wankel: wirnik bez kolizji, przekładnia 1:3 i łańcuch 1:1 do koła;
+/// zapis sceny zachowuje flagę kolizji.
+#[test]
+fn wankel_scene_builds_and_saves_no_collide() {
+    let sc = crate::scenes::engine_wankel();
+    let g = &sc.grid;
+    let rotor = sc.piston;
+    assert!(!g.body_collides(rotor), "rotor passes through the housing");
+    assert!(g.body_collides(sc.flywheel));
+    let gears: Vec<f32> = g.joints().iter().filter_map(|j| match j.kind { crate::simulation::joints::JointKind::Gear { ratio, .. } => Some(ratio), _ => None }).collect();
+    assert_eq!(gears.len(), 2, "rotor gear + chain");
+    assert!(gears.iter().any(|&r| (r - 1.0 / 3.0).abs() < 1e-6), "rotor turns at 1/3 shaft speed: {gears:?}");
+    let (g2, _) = Grid::load_scene_bytes(&g.save_scene_bytes((0, 0))).expect("roundtrip");
+    assert!(!g2.body_collides(rotor) && g2.body_collides(sc.flywheel));
+}
+
+/// Wankel: zapala, po rozruchu kręci się sam w okolicy regulatora (300).
+#[test]
+#[ignore]
+fn accept_wankel_runs() {
+    let mut sc = crate::scenes::engine_wankel();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let g = &mut sc.grid;
+    let (mut fires, mut hot) = (0usize, false);
+    let mut tail = Vec::new();
+    for t in 0..900 {
+        g.step(1.0 / 60.0);
+        // Komora pracy: prawa połowa obudowy pod świecami.
+        let h = max_t_in(g, 121, 146, 140, 176) > 1800.0;
+        if h && !hot { fires += 1; }
+        hot = h;
+        let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
+        if t >= 600 { tail.push(rpm); }
+        if t % 150 == 149 { println!("t={t} rpm={rpm:.0} fires={fires}"); }
+    }
+    let mean = tail.iter().sum::<f32>() / tail.len() as f32;
+    println!("wankel fires {fires} tail rpm {mean:.0}");
+    assert!(fires >= 10, "fires: {fires}");
+    assert!(mean > 200.0 && mean < 420.0, "runs near the governor without starter: {mean}");
+}
+
+/// Wankel: co obrót wału szczytowa temperatura, ciśnienie przy świecach i
+/// błąd przekładni wirnika. DIAG_MOTOR=rad/s — wał napędzany bez paliwa
+/// (sprężanie, szczelność), DIAG_LOAD — obciążenie [N·m], DIAG_SECS.
+#[test]
+#[ignore]
+fn diag_wankel() {
+    let secs: f32 = std::env::var("DIAG_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(10.0);
+    let motor: Option<f32> = std::env::var("DIAG_MOTOR").ok().and_then(|s| s.parse().ok());
+    let mut sc = crate::scenes::engine_wankel();
+    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    let (fly, rotor) = (sc.flywheel, sc.piston);
+    let g = &mut sc.grid;
+    if let Some(w) = motor {
+        while !g.automation_rules().is_empty() {
+            g.remove_automation_rule(0);
+        }
+        g.set_joint_motor(sc.crank_joint, Some(crate::simulation::joints::Motor { speed_rad_s: w, max_torque: 1e6 }));
+    }
+    if let Some(load) = std::env::var("DIAG_LOAD").ok().and_then(|s| s.parse::<f32>().ok()) {
+        g.set_joint_friction(sc.crank_joint, load);
+    }
+    if let Some(rpm) = std::env::var("DIAG_TARGET").ok().and_then(|s| s.parse::<f32>().ok()) {
+        g.set_rpm_limit(fly, rpm);
+    }
+    let plugs: Vec<(usize, usize)> = (0..g.height).flat_map(|y| (100..g.width).map(move |x| (x, y))).filter(|&(x, y)| g.material_at(x, y) == Material::SparkPlug).collect();
+    println!("rotor cells {} mass {:.0} kg, plugs {plugs:?}", g.rotating_bodies[rotor].cells.len(), g.body_mass_kg(rotor));
+    let angle = Sensor::BodyAngle { body: fly, period_deg: 360.0 };
+    let (mut tk, mut pplug, mut err, mut prev_a) = (0.0f32, 0.0f32, 0.0f32, -1.0f32);
+    for t in 0..(secs * 60.0) as usize {
+        g.step(1.0 / 60.0);
+        let a = g.sensor_value(&angle);
+        let (_, _, ra, _) = g.body_kinematics(rotor).unwrap();
+        let (_, _, fa, _) = g.body_kinematics(fly).unwrap();
+        err = err.max((ra - fa / 3.0).abs().to_degrees());
+        tk = tk.max(max_t_in(g, 92, 150, 112, 186));
+        for &(x, y) in &plugs {
+            pplug = pplug.max(g.absolute_pressure_at(x - 1, y));
+        }
+        if std::env::var_os("DIAG_NAN").is_some() {
+            let bad_body = (0..g.rotating_body_count()).find(|&b| { let k = g.body_kinematics(b).unwrap(); !(k.0.is_finite() && k.1.is_finite() && k.2.is_finite() && k.3.is_finite()) });
+            let bad_cell = (0..g.width * g.height).find(|&i| !g.temperature[i].is_finite() || !g.pressure_solved[i].is_finite() || g.gas[i].iter().any(|v| !v.is_finite()));
+            if bad_body.is_some() || bad_cell.is_some() {
+                println!("NaN tick {t}: body {bad_body:?} cell {:?}", bad_cell.map(|i| (i % g.width, i / g.width, g.material[i], g.cell_phi(i), g.temperature[i], g.pressure_solved[i])));
+                if let Some(b) = bad_body { let rb = &g.rotating_bodies[b]; println!("  F {:?} T {} v {} {} w {}", rb.force, rb.torque, rb.vel_x, rb.vel_y, rb.angular_vel); }
+                for k in 0..5 {
+                    let t0 = std::time::Instant::now();
+                    g.step(1.0 / 60.0);
+                    println!("  after-NaN step {k}: {:.0} ms", t0.elapsed().as_secs_f32() * 1000.0);
+                }
+                break;
+            }
+        }
+        if prev_a >= 0.0 && a < prev_a - 180.0 {
+            let rpm = g.body_kinematics(fly).unwrap().3 * 60.0 / std::f32::consts::TAU;
+            println!("t={:5.2}s rpm {rpm:4.0}  Tmax {tk:5.0} K  at plugs {:5.2} bar  gear err {err:.2}°", t as f32 / 60.0, pplug / 1e5);
+            tk = 0.0;
+            pplug = 0.0;
+            err = 0.0;
+        }
+        prev_a = a;
+    }
+}
+
+/// Strażnik NaN: NaN w komórce gazu i w bryle zostaje naprawiony po
+/// podkroku, zamiast rozlać się na cały świat (wtedy gra się zawieszała).
+#[test]
+fn nan_in_gas_or_body_is_repaired_instead_of_spreading() {
+    let mut sc = crate::scenes::engine_wankel();
+    let g = &mut sc.grid;
+    g.step(1.0 / 60.0);
+    let i = g.idx(60, 40);
+    g.gas[i][0] = f32::NAN;
+    g.temperature[i] = f32::INFINITY;
+    g.rotating_bodies[sc.flywheel].angular_vel = f32::NAN;
+    g.step(1.0 / 60.0);
+    assert!(g.nan_repairs > 0);
+    for _ in 0..5 {
+        g.step(1.0 / 60.0);
+    }
+    assert!((0..g.width * g.height).all(|i| g.gas[i].iter().all(|v| v.is_finite()) && g.temperature[i].is_finite() && g.pressure_solved[i].is_finite()));
+    for b in 0..g.rotating_body_count() {
+        let k = g.body_kinematics(b).unwrap();
+        assert!(k.0.is_finite() && k.1.is_finite() && k.2.is_finite() && k.3.is_finite(), "body {b}: {k:?}");
+    }
+}
