@@ -46,11 +46,15 @@ struct P {
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
 // Mianownik członu konwekcyjnego ścianek (≥ 1): [ściany u | ściany v],
 // jak `PressureScratch::f_u/f_v` na CPU.
-@group(0) @binding(19) var<storage, read> ffac: array<f32>;
+@group(0) @binding(19) var<storage, read_write> ffac: array<f32>;
 // PCG w f64 (ciągły, bez rund poprawiania): [s | a] po n (indeks globalny).
 @group(0) @binding(20) var<storage, read_write> cgv: array<f64>;
 // x poziomu 0 prekondycjonera (wynik V-cyklu w f32, indeks lokalny).
 @group(0) @binding(21) var<storage, read_write> zx: array<f32>;
+// Ścianki sprzed adwekcji [u | v] i ciśnienie rozwiązane w poprzednim kroku
+// (człon konwekcyjny).
+@group(0) @binding(22) var<storage, read> fprev: array<f32>;
+@group(0) @binding(23) var<storage, read> psol: array<f32>;
 
 const RELATIVE_RESIDUAL: f64 = 1e-9;
 const CELL_RELATIVE_RESIDUAL: f64 = 1e-6;
@@ -100,6 +104,25 @@ fn thermo(@builtin(global_invocation_id) gid: vec3<u32>) {
     rho[i] = f32(tot / f);
 }
 
+// γ mieszaniny (energy_coefficients, gamma).
+fn gamma_of(i: u32) -> f64 {
+    var a = f64(0.0);
+    var b2 = f64(0.0);
+    for (var k = 0u; k < NS; k++) {
+        let r = f64(gres[i * NQ + k]);
+        if (r == f64(0.0)) { continue; }
+        var r_spec = f64(0.0);
+        if (spec[4u * k + 3u] == f64(0.0)) { r_spec = spec[48] / spec[4u * k]; }
+        a = a + r * (spec[4u * k + 1u] - r_spec);
+        b2 = b2 + r * spec[4u * k + 2u] * f64(0.5);
+    }
+    let t = f64(gres[i * NQ + NS]);
+    let cv = a + f64(2.0) * b2 * t;
+    var gamma = f64(1.4);
+    if (cv > f64(0.0)) { gamma = (cv + molar(i) * spec[48]) / cv; }
+    return gamma;
+}
+
 fn face_rho2(oa: bool, ia: u32, ob: bool, ib: u32) -> f32 {
     if (oa && ob) { return 0.5 * (rho[ia] + rho[ib]); }
     if (oa) { return rho[ia]; }
@@ -128,21 +151,7 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
     let dx = f64(p.dx);
     let p_c = pstar[i];
     let phi = cell[i].y;
-    // γ mieszaniny (energy_coefficients, gamma).
-    var a = f64(0.0);
-    var b2 = f64(0.0);
-    for (var k = 0u; k < NS; k++) {
-        let r = f64(gres[i * NQ + k]);
-        if (r == f64(0.0)) { continue; }
-        var r_spec = f64(0.0);
-        if (spec[4u * k + 3u] == f64(0.0)) { r_spec = spec[48] / spec[4u * k]; }
-        a = a + r * (spec[4u * k + 1u] - r_spec);
-        b2 = b2 + r * spec[4u * k + 2u] * f64(0.5);
-    }
-    let t = f64(gres[i * NQ + NS]);
-    let cv = a + f64(2.0) * b2 * t;
-    var gamma = f64(1.4);
-    if (cv > f64(0.0)) { gamma = (cv + molar(i) * spec[48]) / cv; }
+    let gamma = gamma_of(i);
     var diag = f64(phi) / (gamma * max(p_c, f64(1.0)) * dtd);
     var ax = f64(0.0);
     var ay = f64(0.0);
@@ -610,4 +619,128 @@ fn cg_update_s(@builtin(global_invocation_id) gid: vec3<u32>) {
     var beta = f64(0.0);
     if (rz != f64(0.0)) { beta = scal[S_RZNEW] / rz; }
     cgv[i] = z_at(k, i) + beta * cgv[i];
+}
+
+
+// ── Człon konwekcyjny ścianek (1:1 z `convective_face` na CPU) ────────────
+// Wynik: u*' w fu/fv i mianowniki f w ffac (1 poza ściankami liczonymi).
+fn og_at(x: i32, y: i32) -> bool {
+    if (x < 0 || y < 0 || x >= i32(p.w) || y >= i32(p.h)) { return false; }
+    return cell[u32(y) * p.w + u32(x)].z > 0.5;
+}
+fn pm_at(x: i32, y: i32) -> bool {
+    if (x < 0 || y < 0 || x >= i32(p.w) || y >= i32(p.h)) { return false; }
+    return cell[u32(y) * p.w + u32(x)].w > 0.5;
+}
+fn u_open(x: i32, y: i32) -> bool {
+    let l = x > 0 && og_at(x - 1, y);
+    let r = x < i32(p.w) && og_at(x, y);
+    if (x == 0) { return r; }
+    if (x == i32(p.w)) { return l; }
+    return l && r;
+}
+fn v_open(x: i32, y: i32) -> bool {
+    let u = y > 0 && og_at(x, y - 1);
+    let d = y < i32(p.h) && og_at(x, y);
+    if (y == 0) { return d; }
+    if (y == i32(p.h)) { return u; }
+    return u && d;
+}
+// Ciśnienie strony ścianki: komórka (indeks ≥ 0) albo atmosfera wiersza.
+fn p_side(ci: i32, row: i32) -> f64 {
+    if (ci >= 0) { return f64(psol[u32(ci)]); }
+    return pamb[u32(row + 1)];
+}
+
+@compute @workgroup_size(256)
+fn convective(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let f = gid.x;
+    let w = i32(p.w);
+    let h = i32(p.h);
+    let nu = (p.w + 1u) * p.h;
+    let nv = p.w * (p.h + 1u);
+    if (f >= nu + nv) { return; }
+    var ustar = 0.0;
+    var prev = 0.0;
+    var has_m = false;
+    var has_p = false;
+    var vm = 0.0;
+    var vp = 0.0;
+    var ca = -1;
+    var cb = -1;
+    var ra = 0;
+    var rb = 0;
+    var rhof = 1.0;
+    if (f < nu) {
+        let x = i32(f % (p.w + 1u));
+        let y = i32(f / (p.w + 1u));
+        let act = (x > 0 && pm_at(x - 1, y)) || (x < w && pm_at(x, y));
+        if (u32(y) < p.y0 || u32(y) >= p.y1 || !act || !u_open(x, y)) { ffac[f] = 1.0; return; }
+        if (x > 0 && u_open(x - 1, y)) { has_m = true; vm = fprev[f - 1u]; }
+        if (x < w && u_open(x + 1, y)) { has_p = true; vp = fprev[f + 1u]; }
+        ra = y;
+        rb = y;
+        if (x > 0) { ca = y * w + x - 1; }
+        if (x < w) { cb = y * w + x; }
+        let lo = x > 0 && og_at(x - 1, y);
+        let ro = x < w && og_at(x, y);
+        rhof = face_rho2(lo, u32(max(ca, 0)), ro, u32(max(cb, 0)));
+        ustar = fu[f];
+        prev = fprev[f];
+    } else {
+        let k = f - nu;
+        let x = i32(k % p.w);
+        let y = i32(k / p.w);
+        let act = (y > 0 && pm_at(x, y - 1)) || (y < h && pm_at(x, y));
+        if (u32(y) < p.y0 || u32(y) >= min(p.y1 + 1u, p.h + 1u) || !act || !v_open(x, y)) { ffac[f] = 1.0; return; }
+        if (y > 0 && v_open(x, y - 1)) { has_m = true; vm = fprev[f - p.w]; }
+        if (y < h && v_open(x, y + 1)) { has_p = true; vp = fprev[f + p.w]; }
+        ra = -1;
+        rb = h;
+        if (y > 0) { ca = (y - 1) * w + x; }
+        if (y < h) { cb = y * w + x; }
+        let uo = y > 0 && og_at(x, y - 1);
+        let dn = y < h && og_at(x, y);
+        rhof = face_rho2(uo, u32(max(ca, 0)), dn, u32(max(cb, 0)));
+        ustar = fv[k];
+        prev = fprev[f];
+    }
+    let dx = p.dx;
+    let c = p.dt / (2.0 * dx);
+    let d = f32(f64(p.dt) * (p_side(ca, ra) - p_side(cb, rb)) / (f64(max(rhof, 1e-6)) * f64(dx)));
+    let ub = sqrt(abs(d) / c);
+    let bern = select(ub, -ub, d < 0.0);
+    let u0 = select(bern, prev, abs(prev) >= abs(bern));
+    var u_up = 0.0;
+    if (u0 > 0.0) { if (has_m) { u_up = vm; } } else { if (has_p) { u_up = vp; } }
+    var beta = max(c * abs(u0) - 1.0, 0.0);
+    let pred = (ustar + beta * u_up + d) / (1.0 + beta);
+    var u_up_used = u_up;
+    if (abs(pred) > 100.0) {
+        let sg = select(-1.0, 1.0, pred > 0.0);
+        var src_c = cb;
+        var up_vel = select(0.0, vp, has_p);
+        if (sg > 0.0) { src_c = ca; up_vel = select(0.0, vm, has_m); }
+        var g = 1.4;
+        var cs = 340.0;
+        if (src_c >= 0) {
+            let gi = gamma_of(u32(src_c));
+            let pp = max(pstar[u32(src_c)], f64(1.0));
+            g = f32(gi);
+            cs = f32(sqrt(gi * pp / f64(max(rho[u32(src_c)], 1e-6))));
+        }
+        let m2 = min((up_vel / cs) * (up_vel / cs), 1.0);
+        let t0 = 1.0 + 0.5 * (g - 1.0) * m2;
+        let kk = pow(2.0 / (g + 1.0), (g + 1.0) / (2.0 * (g - 1.0)));
+        let cap = kk * cs * sqrt(t0) * pow(t0, 1.0 / (g - 1.0));
+        if (abs(pred) > cap && cap < 1e30) {
+            u_up_used = clamp(u_up, -cap, cap);
+            let need = (sg * (ustar + d) - cap) / max(cap - sg * u_up_used, 0.05 * cap);
+            beta = max(beta, min(need, 1e4));
+        }
+    }
+    let fval = 1.0 + beta;
+    let u = (ustar + beta * u_up_used) / fval;
+    if (f < nu) { fu[f] = u; } else { fv[f - nu] = u; }
+    ffac[f] = fval;
 }

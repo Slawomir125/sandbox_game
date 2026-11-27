@@ -89,6 +89,10 @@ pub(crate) struct PressureScratch {
     gpu_cell: Vec<[f32; 4]>,
     /// Wynik transportu z karty (trwały bufor — bez alokacji co podkrok).
     gpu_out: Vec<f32>,
+    /// Etap prędkości i człon konwekcyjny zostały na karcie — face_u/face_v
+    /// i ν_t na CPU są nieaktualne do odczytu transportu (albo
+    /// `read_velocity`, gdy solve wraca na CPU).
+    faces_on_gpu: bool,
     /// Poprawka q na karcie pochodzi z poprzedniego rozwiązania (rozgrzewka
     /// na GPU dozwolona); jej zakres i Δt.
     gpu_q_fresh: bool,
@@ -154,6 +158,7 @@ impl PressureScratch {
         Self {
             gpu_cell: Vec::new(),
             gpu_out: Vec::new(),
+            faces_on_gpu: false,
             p_star: vec![0.0; n],
             rho_tot: vec![0.0; n],
             unknown: vec![false; n],
@@ -212,6 +217,12 @@ enum Side {
 #[inline]
 fn lin_point(prev: f32, bern: f32) -> f32 {
     if prev.abs() >= bern.abs() { prev } else { bern }
+}
+
+/// Człon konwekcyjny włączony (SBX_NO_CONV wyłącza — diagnostyka).
+fn conv_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SBX_NO_CONV").is_none())
 }
 
 #[inline]
@@ -518,12 +529,15 @@ impl Grid {
                 cell.par_iter_mut().enumerate().for_each(|(i, c)| *c = [phi_old[i], phi[i], og[i] as u8 as f32, pm[i] as u8 as f32]);
             }
             let g = self.gravity_m_s2;
-            gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
+            gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &self.face_u, &self.face_v);
             self.pressure_scratch.gpu_cell = cell;
+            // Człon konwekcyjny liczy karta przy składaniu układu (bez
+            // odczytu ścianek); CPU doczytuje je tylko, gdy solve wraca na CPU.
+            self.pressure_scratch.faces_on_gpu = true;
+            if std::env::var_os("SBX_CHECK_CONV").is_some() {
+                self.check_gpu_convective(dt, y0, y1, ya, yb);
+            }
             lap(1);
-            // Człon konwekcyjny na CPU (prędkości ścianek i tak wracają z
-            // karty); wynik idzie na kartę przy składaniu układu.
-            self.apply_convective_acceleration(dt, y0, y1);
         } else {
             self.advect_face_velocities(dt, y0, y1);
             lap(1);
@@ -937,7 +951,7 @@ impl Grid {
         f_u.resize(self.face_u.len(), 1.0);
         f_v.clear();
         f_v.resize(self.face_v.len(), 1.0);
-        if std::env::var_os("SBX_NO_CONV").is_some() || self.pressure_scratch.u_prev.len() != self.face_u.len() {
+        if !conv_enabled() || self.pressure_scratch.u_prev.len() != self.face_u.len() {
             self.pressure_scratch.f_u = f_u;
             self.pressure_scratch.f_v = f_v;
             return;
@@ -1171,6 +1185,15 @@ impl Grid {
         if self.solve_pressure_gpu(dt, y0, y1) {
             stage_add(8, &mut tt);
             return;
+        }
+        if std::mem::take(&mut self.pressure_scratch.faces_on_gpu) {
+            // Solve na CPU: ścianki po etapie prędkości z karty, człon
+            // konwekcyjny tutaj.
+            let (w, h) = (self.width, self.height);
+            if let Some(g) = self.gpu.as_mut() {
+                g.transport.read_velocity(w, h, y0, y1, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
+            }
+            self.apply_convective_acceleration(dt, y0, y1);
         }
         self.pressure_scratch.gpu_q_fresh = false;
 
@@ -1596,7 +1619,8 @@ impl Grid {
         let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
         let pr = pressure.as_mut().unwrap();
         let ps = &self.pressure_scratch;
-        let conv = (!ps.f_u.is_empty()).then_some((&self.face_u[..], &self.face_v[..], &ps.f_u[..], &ps.f_v[..]));
+        let _ = ps;
+        let conv = conv_enabled().then_some(&self.pressure_solved[..]);
         stage_add(7, &mut tt);
         pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
         stage_add(6, &mut tt);
@@ -1652,6 +1676,52 @@ impl Grid {
         true
     }
 
+    /// Kontrola: człon konwekcyjny na karcie wobec CPU na tym samym stanie
+    /// (SBX_CHECK_CONV; stan siatki bez zmian).
+    fn check_gpu_convective(&mut self, dt: f32, y0: usize, y1: usize, ya: usize, yb: usize) {
+        let (w, h) = (self.width, self.height);
+        let (fu0, fv0) = (self.face_u.clone(), self.face_v.clone());
+        let nut0 = self.pressure_scratch.nu_t.clone();
+        {
+            let g = self.gpu.as_mut().unwrap();
+            g.transport.read_velocity(w, h, y0, y1, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
+        }
+        // Prędkości po etapie prędkości (u*) — wejście dla obu wersji.
+        let (us, vs) = (self.face_u.clone(), self.face_v.clone());
+        self.apply_convective_acceleration(dt, y0, y1);
+        let (cu, cv) = (self.face_u.clone(), self.face_v.clone());
+        let (cfu, cfv) = (self.pressure_scratch.f_u.clone(), self.pressure_scratch.f_v.clone());
+        let pamb: Vec<f64> = (-1..=h as isize).map(|r| self.ambient_pressure_row(r)).collect();
+        let gf = self.gpu.as_mut().unwrap();
+        let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
+        let pr = pressure.as_mut().unwrap();
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, Some(&self.pressure_solved[..]));
+        let nf = (w + 1) * h + w * (h + 1);
+        let gff = pr.download_ffac(transport, nf);
+        let (mut gu, mut gv, mut gn) = (vec![0.0f32; (w + 1) * h], vec![0.0f32; w * (h + 1)], vec![0.0f32; w * h]);
+        transport.read_velocity(w, h, y0, y1, &mut gu, &mut gv, &mut gn);
+        // Karta ma teraz u*' — etap prędkości trzeba by powtórzyć; tu tylko
+        // porównanie (wynik kroku w trybie kontroli nie jest używany dalej).
+        let mut worst = (0.0f32, 0usize, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        let mut worst_f = (0.0f32, 0usize, 0.0f32, 0.0f32);
+        let (mut su, mut sd) = (0.0f64, 0.0f64);
+        for k in 0..nf {
+            let (c, g, u0) = if k < cu.len() { (cu[k], gu[k], us[k]) } else { (cv[k - cu.len()], gv[k - cu.len()], vs[k - cu.len()]) };
+            let (cf, gf_) = if k < cfu.len() { (cfu[k], gff[k]) } else { (cfv[k - cfu.len()], gff[k]) };
+            let d = (c - g).abs();
+            su += (c as f64).powi(2);
+            sd += (d as f64).powi(2);
+            if d > worst.0 {
+                worst = (d, k, c, g, u0, 0.0);
+            }
+            if (cf - gf_).abs() > worst_f.0 {
+                worst_f = ((cf - gf_).abs(), k, cf, gf_);
+            }
+        }
+        eprintln!("conv check: rms rel {:.2e}; worst u at face {} cpu {} gpu {} (u* {}); worst f at face {} cpu {} gpu {}", (sd / su.max(1e-30)).sqrt(), worst.1, worst.2, worst.3, worst.4, worst_f.1, worst_f.2, worst_f.3);
+        let _ = (fu0, fv0, nut0);
+    }
+
     /// Kontrola: równanie stanu i składanie układu na GPU wobec CPU (te same
     /// dane wejściowe), największe różnice na stderr.
     fn check_gpu_assembly(&mut self, dt: f32, y0: usize, y1: usize) {
@@ -1663,7 +1733,8 @@ impl Grid {
         let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
         let Some(pr) = pressure.as_mut() else { return };
         let ps = &self.pressure_scratch;
-        let conv = (!ps.f_u.is_empty()).then_some((&self.face_u[..], &self.face_v[..], &ps.f_u[..], &ps.f_v[..]));
+        let _ = ps;
+        let conv = conv_enabled().then_some(&self.pressure_solved[..]);
         pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
         let (pst, rho, a) = pr.download(transport);
         let n = w * h;
@@ -1977,12 +2048,17 @@ impl Grid {
             // (wprost do face_u/face_v — `inp` ich wtedy nie pożycza).
             let mut fu_new = std::mem::take(&mut self.face_u);
             let mut fv_new = std::mem::take(&mut self.face_v);
+            // ν_t z etapu prędkości wraca razem z wynikiem (gdy nie był
+            // doczytany wcześniej).
+            let mut nu_t = std::mem::take(&mut self.pressure_scratch.nu_t);
+            let nut_out = std::mem::take(&mut self.pressure_scratch.faces_on_gpu).then_some((&mut nu_t[..], y0, y1));
             if gpu_solved {
-                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, Some((&mut fu_new[..], &mut fv_new[..])));
+                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, Some((&mut fu_new[..], &mut fv_new[..])), nut_out);
             } else {
                 let inp = crate::simulation::gpu_transport::TransportInput { fu: &fu_new, fv: &fv_new, ..inp };
-                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, None);
+                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, None, nut_out);
             }
+            self.pressure_scratch.nu_t = nu_t;
             self.face_u = fu_new;
             self.face_v = fv_new;
             stage_add(9, &mut t);

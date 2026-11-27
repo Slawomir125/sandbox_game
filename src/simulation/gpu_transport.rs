@@ -57,10 +57,17 @@ struct Bufs {
     fu2: wgpu::Buffer,
     fv2: wgpu::Buffer,
     nut: wgpu::Buffer,
+    /// Ścianki u, v sprzed adwekcji (punkt linearyzacji członu konwekcyjnego).
+    fprev: wgpu::Buffer,
     bind_ab: Option<wgpu::BindGroup>,
     bind_ba: Option<wgpu::BindGroup>,
     #[allow(dead_code)] // bufory robocze żyjące przez grupy wiązań
     work: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),
+}
+
+/// Liczba ścianek u i v siatki w×h.
+fn nfaces_uv(w: usize, h: usize) -> usize {
+    (w + 1) * h + w * (h + 1)
 }
 
 pub struct GpuTransport {
@@ -211,7 +218,7 @@ impl GpuTransport {
         let flux = mk("t flux", nfaces * NQ * 4, st);
         let lim = mk("t lim", cells * NQ * 4, st);
         // Wynik + ścianki u, v (≈ 2 wartości na komórkę + brzegi).
-        let staging = mk("t staging", (cells * (NO + 2) + w + h + 2) * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let staging = mk("t staging", (cells * (NO + 3) + w + h + 2) * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let aux = mk("t aux", cells * 8, st);
         let outb = mk("t out", cells * NO * 4, st);
         let gtmp = mk("t gas tmp", cells * 12 * 4, st);
@@ -219,10 +226,11 @@ impl GpuTransport {
         let fu2 = mk("t fu2", (w + 1) * h * 4, st);
         let fv2 = mk("t fv2", w * (h + 1) * 4, st);
         let nut = mk("t nu_t", cells * 4, st);
+        let fprev = mk("t fprev", nfaces_uv(w, h) * 4, st);
         // Nowe bufory na karcie: kopia CPU nieaktualna — pełne wpisanie.
         self.mirror_gas.clear();
         self.mirror_cell.clear();
-        let old = Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, gres, fu2, fv2, nut, bind_ab: None, bind_ba: None, work: (flux, lim, gtmp) };
+        let old = Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, gres, fu2, fv2, nut, fprev, bind_ab: None, bind_ba: None, work: (flux, lim, gtmp) };
         self.rebind(old);
     }
 
@@ -262,6 +270,11 @@ impl GpuTransport {
     }
 
     /// Wejście transportu (p, ν_t) i ν_t etapu prędkości — dla modułu ciśnienia.
+    /// Ścianki sprzed adwekcji (dla członu konwekcyjnego na karcie).
+    pub(crate) fn fprev_buffer(&self) -> &wgpu::Buffer {
+        &self.bufs.as_ref().expect("transport buffers").fprev
+    }
+
     pub(crate) fn aux_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer) {
         let b = self.bufs.as_ref().expect("transport buffers");
         (&b.aux, &b.nut)
@@ -360,7 +373,10 @@ impl GpuTransport {
         self.synced = false;
     }
 
-    pub fn velocity(&mut self, w: usize, h: usize, gas: (&[[f32; 12]], &[f32], &[bool]), cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, fu: &mut [f32], fv: &mut [f32], nu_t: &mut [f32]) {
+    /// Etap prędkości na karcie (adwekcja, lepkość, ścianki) — bez odczytu:
+    /// wynik zostaje w buforach (człon konwekcyjny i składanie układu też na
+    /// karcie); `read_velocity`, gdy CPU go potrzebuje.
+    pub fn velocity(&mut self, w: usize, h: usize, gas: (&[[f32; 12]], &[f32], &[bool]), cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, fu: &[f32], fv: &[f32]) {
         self.ensure(w, h);
         if self.mirror_cell.len() != w * h {
             self.mirror_gas = vec![f32::NAN; w * h * NQ];
@@ -408,6 +424,9 @@ impl GpuTransport {
         let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
         let gc = ((w * h) as u32).div_ceil(WG);
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_velocity") });
+        let (nub, nvb) = (((w + 1) * h * 4) as u64, (w * (h + 1) * 4) as u64);
+        enc.copy_buffer_to_buffer(&b.fu, 0, &b.fprev, 0, nub);
+        enc.copy_buffer_to_buffer(&b.fv, 0, &b.fprev, nub, nvb);
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("velocity"), timestamp_writes: None });
             pass.set_bind_group(0, b.bind_ab.as_ref().unwrap(), &[]);
@@ -426,6 +445,14 @@ impl GpuTransport {
             pass.set_pipeline(&self.visc_walls);
             pass.dispatch_workgroups(gf, 1, 1);
         }
+        self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Odczyt wyniku etapu prędkości (ścianki u*, v* i ν_t w wierszach
+    /// [y0−1, y1+1)) — gdy dalszy krok liczy CPU.
+    pub fn read_velocity(&mut self, w: usize, h: usize, y0: usize, y1: usize, fu: &mut [f32], fv: &mut [f32], nu_t: &mut [f32]) {
+        let b = self.bufs.as_ref().unwrap();
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read velocity") });
         let (nub, nvb, ncb) = (((w + 1) * h * 4) as u64, (w * (h + 1) * 4) as u64, (w * h * 4) as u64);
         enc.copy_buffer_to_buffer(&b.fu, 0, &b.staging, 0, nub);
         enc.copy_buffer_to_buffer(&b.fv, 0, &b.staging, nub, nvb);
@@ -451,7 +478,7 @@ impl GpuTransport {
     /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków.
     /// Wynik AoS `out` (w·h·NO): gatunki, T, p — ważny dla komórek otwartych
     /// w wierszach [ys, ye).
-    pub fn run(&mut self, inp: &TransportInput, out: &mut [f32], faces_out: Option<(&mut [f32], &mut [f32])>) {
+    pub fn run(&mut self, inp: &TransportInput, out: &mut [f32], faces_out: Option<(&mut [f32], &mut [f32])>, nut_out: Option<(&mut [f32], usize, usize)>) {
         let (w, h) = (inp.w, inp.h);
         assert_eq!(out.len(), w * h * NO);
         self.ensure(w, h);
@@ -540,13 +567,19 @@ impl GpuTransport {
         let bytes = (w * h * NO * 4) as u64;
         enc.copy_buffer_to_buffer(&b.outb, 0, &b.staging, 0, bytes);
         let (nub, nvb) = (((w + 1) * h * 4) as u64, (w * (h + 1) * 4) as u64);
-        let total = if faces_out.is_some() {
+        let mut total = if faces_out.is_some() {
             enc.copy_buffer_to_buffer(&b.fu, 0, &b.staging, bytes, nub);
             enc.copy_buffer_to_buffer(&b.fv, 0, &b.staging, bytes + nub, nvb);
             bytes + nub + nvb
         } else {
             bytes
         };
+        let nut_at = total;
+        if nut_out.is_some() {
+            let ncb = (w * h * 4) as u64;
+            enc.copy_buffer_to_buffer(&b.nut, 0, &b.staging, total, ncb);
+            total += ncb;
+        }
         self.queue.submit(Some(enc.finish()));
         let slice = b.staging.slice(..total);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -562,6 +595,13 @@ impl GpuTransport {
                 let o = w * h * NO;
                 fu.copy_from_slice(&all[o..o + (w + 1) * h]);
                 fv.copy_from_slice(&all[o + (w + 1) * h..o + (w + 1) * h + w * (h + 1)]);
+            }
+            if let Some((nu_t, y0, y1)) = nut_out {
+                // ν_t z etapu prędkości (wiersze jak w `read_velocity`).
+                let o = nut_at as usize / 4;
+                let ys = y0.saturating_sub(1);
+                let ye = (y1 + 1).min(h);
+                nu_t[ys * w..ye * w].copy_from_slice(&all[o + ys * w..o + ye * w]);
             }
         }
         b.staging.unmap();

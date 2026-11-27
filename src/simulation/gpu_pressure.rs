@@ -55,6 +55,8 @@ struct Bufs {
     ffac: wgpu::Buffer,
     /// Wektory PCG w f64: [s | a].
     cgv: wgpu::Buffer,
+    /// Ciśnienie rozwiązane w poprzednim kroku (z CPU, człon konwekcyjny).
+    psol: wgpu::Buffer,
     /// `ffac` zawiera same jedynki (nie trzeba ponownie wysyłać).
     ffac_ones: bool,
 }
@@ -85,6 +87,7 @@ struct SolveKernels {
     cg_fin_denom: wgpu::ComputePipeline,
     cg_update: wgpu::ComputePipeline,
     cg_update_s: wgpu::ComputePipeline,
+    convective: wgpu::ComputePipeline,
 }
 
 pub struct GpuPressure {
@@ -132,9 +135,11 @@ impl GpuPressure {
                 entry(16, rw),
                 entry(17, rw),
                 entry(18, rw),
-                entry(19, ro),
+                entry(19, rw),
                 entry(20, rw),
                 entry(21, rw),
+                entry(22, ro),
+                entry(23, ro),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -176,6 +181,7 @@ impl GpuPressure {
             cg_fin_denom: mk("cg_fin_denom"),
             cg_update: mk("cg_update"),
             cg_update_s: mk("cg_update_s"),
+            convective: mk("convective"),
         };
         Self { layout, thermo: mk("thermo"), assemble: mk("assemble"), k, spec, bufs: None }
     }
@@ -201,6 +207,7 @@ impl GpuPressure {
             part: mk("p part", ((3 * n as u32).div_ceil(WG) as usize + 4) * 8, st),
             scal: mk("p scal", 128, st),
             cgv: mk("p cgv", 2 * n * 8, st),
+            psol: mk("p psol", n * 4, st),
             read: mk("p read", n * 44, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             ffac: mk("p ffac", (2 * n + n / h.max(1) + h) * 4, st),
             ffac_ones: false,
@@ -237,17 +244,19 @@ impl GpuPressure {
                 wgpu::BindGroupEntry { binding: 19, resource: b.ffac.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 20, resource: b.cgv.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 21, resource: pcg.x_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 22, resource: t.fprev_buffer().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 23, resource: b.psol.as_entire_binding() },
             ],
         })
     }
 
     /// Równanie stanu (wiersze [ya, yb)) i składanie układu (niewiadome w
     /// wierszach [y0, y1)) na stanie leżącym w buforach transportu.
-    /// `conv` — człon konwekcyjny policzony na CPU: prędkości ścianek u*'
-    /// (zastępują te na karcie) i mianowniki f (None — f = 1, ścianki bez
-    /// zmian).
+    /// `conv` — ciśnienie rozwiązane w poprzednim kroku: człon konwekcyjny
+    /// liczony na karcie (ścianki u*' i mianowniki f w buforach); None —
+    /// f = 1, ścianki bez zmian.
     #[allow(clippy::too_many_arguments)]
-    pub fn assemble(&mut self, t: &GpuTransport, pcg: &mut super::gpu_pcg::GpuPcg, w: usize, h: usize, y0: usize, y1: usize, ya: usize, yb: usize, dt: f32, dx: f32, pamb: &[f64], conv: Option<(&[f32], &[f32], &[f32], &[f32])>) {
+    pub fn assemble(&mut self, t: &GpuTransport, pcg: &mut super::gpu_pcg::GpuPcg, w: usize, h: usize, y0: usize, y1: usize, ya: usize, yb: usize, dt: f32, dx: f32, pamb: &[f64], conv: Option<&[f32]>) {
         let (device, queue) = t.device_queue();
         let n = w * h;
         self.ensure(device, n, h);
@@ -255,12 +264,8 @@ impl GpuPressure {
             let b = self.bufs.as_mut().unwrap();
             let nu_f = (w + 1) * h;
             match conv {
-                Some((fu, fv, f_u, f_v)) => {
-                    let (_, gfu, gfv, _) = t.shared_buffers();
-                    queue.write_buffer(gfu, 0, bytemuck::cast_slice(fu));
-                    queue.write_buffer(gfv, 0, bytemuck::cast_slice(fv));
-                    queue.write_buffer(&b.ffac, 0, bytemuck::cast_slice(f_u));
-                    queue.write_buffer(&b.ffac, (nu_f * 4) as u64, bytemuck::cast_slice(f_v));
+                Some(psol) => {
+                    queue.write_buffer(&b.psol, 0, bytemuck::cast_slice(psol));
                     b.ffac_ones = false;
                 }
                 None if !b.ffac_ones => {
@@ -282,6 +287,10 @@ impl GpuPressure {
             pass.set_bind_group(0, &bind, &[]);
             pass.set_pipeline(&self.thermo);
             pass.dispatch_workgroups(groups, 1, 1);
+            if conv.is_some() {
+                pass.set_pipeline(&self.k.convective);
+                pass.dispatch_workgroups((((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG), 1, 1);
+            }
             pass.set_pipeline(&self.assemble);
             pass.dispatch_workgroups(groups, 1, 1);
         }
@@ -540,6 +549,21 @@ impl GpuPressure {
             let a: Vec<f64> = bytemuck::cast_slice(&data[(n * 12) as usize..(n * 44) as usize]).to_vec();
             (ps, rho, a)
         };
+        b.read.unmap();
+        out
+    }
+
+    /// Diagnostyka: mianowniki członu konwekcyjnego [u | v] z karty.
+    pub fn download_ffac(&mut self, t: &GpuTransport, nfaces: usize) -> Vec<f32> {
+        let (device, queue) = t.device_queue();
+        let b = self.bufs.as_ref().unwrap();
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(&b.ffac, 0, &b.read, 0, (nfaces * 4) as u64);
+        queue.submit(Some(enc.finish()));
+        let slice = b.read.slice(..(nfaces * 4) as u64);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        super::gpu_fluid::wait_gpu(device);
+        let out: Vec<f32> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         b.read.unmap();
         out
     }
