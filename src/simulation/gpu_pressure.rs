@@ -8,6 +8,13 @@ use super::gpu_transport::GpuTransport;
 
 const WG: u32 = 256;
 
+/// Restart CG w każdej rundzie kontynuacji (SBX_CG_RESTART — porównania;
+/// elastyczny CG z β Polaka–Ribière'a nie potrzebuje restartów).
+fn restart_rounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SBX_CG_RESTART").is_some())
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -53,7 +60,7 @@ struct Bufs {
     read: wgpu::Buffer,
     /// Mianowniki członu konwekcyjnego ścianek [u | v].
     ffac: wgpu::Buffer,
-    /// Wektory PCG w f64: [s | a].
+    /// Wektory PCG w f64: [s | a | z poprzednie].
     cgv: wgpu::Buffer,
     /// Ciśnienie rozwiązane w poprzednim kroku (z CPU, człon konwekcyjny).
     psol: wgpu::Buffer,
@@ -206,7 +213,7 @@ impl GpuPressure {
             // Sumy częściowe redukcji po komórkach i po ściankach (≈2n).
             part: mk("p part", ((3 * n as u32).div_ceil(WG) as usize + 4) * 8, st),
             scal: mk("p scal", 128, st),
-            cgv: mk("p cgv", 2 * n * 8, st),
+            cgv: mk("p cgv", 3 * n * 8, st),
             psol: mk("p psol", n * 4, st),
             read: mk("p read", n * 44, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             ffac: mk("p ffac", (2 * n + n / h.max(1) + h) * 4, st),
@@ -407,6 +414,13 @@ impl GpuPressure {
             let mut started = false;
             let mut round = 0;
             while let Some(inner) = inner_for(round, wmax) {
+                // Zwykły CG (β Fletchera–Reevesa) z prekondycjonerem w f32 (nie
+                // całkiem symetrycznym) utykał na długie rundy bez postępu
+                // (demo kół zębatych) — stąd β Polaka–Ribière'a w shaderze;
+                // restart rund tylko do porównań.
+                if restart_rounds() {
+                    started = false;
+                }
                 let mut done = 0;
                 loop {
                     let cnt = (inner - done).min(BATCH);

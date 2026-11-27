@@ -486,6 +486,7 @@ fn fill_aux(@builtin(global_invocation_id) gid: vec3<u32>) {
 const S_DENOM: u32 = 8u;
 const S_RZ: u32 = 9u;
 const S_RZNEW: u32 = 10u;
+const S_RZCROSS: u32 = 11u;   // r_nowe·z_stare (β Polaka–Ribière'a)
 
 fn nl_cells() -> u32 { return p.wl * p.hl; }
 fn l_groups() -> u32 { return (nl_cells() + WG - 1u) / WG; }
@@ -527,25 +528,45 @@ fn cg_start(@builtin(global_invocation_id) gid: vec3<u32>) {
     zx[k] = 0.0;
 }
 
-// Suma częściowa r·z.
+// Sumy częściowe r·z i r·z_stare (elastyczny CG: prekondycjoner w f32 nie
+// jest dokładnie symetryczny, β Polaka–Ribière'a znosi utratę sprzężenia).
 @compute @workgroup_size(256)
 fn cg_zr_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let k = gid.x;
     var v = f64(0.0);
+    var c = f64(0.0);
     if (k < nl_cells()) {
         let i = global_of(k);
         v = r[i] * z_at(k, i);
+        c = r[i] * cgv[2u * n_cells() + i];
     }
     reduce_part_sum(lid.x, wid.x, v);
+    workgroupBarrier();
+    reduce_part_sum(lid.x, l_groups() + wid.x, c);
 }
 
-// rz poprzednie ← rz nowe, rz nowe ← Σ.
+fn reduce_final_sum_at(lid: u32, off: u32) -> f64 {
+    var m = f64(0.0);
+    for (var k = lid; k < l_groups(); k += WG) { m = m + part[off + k]; }
+    red[lid] = m;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid < st) { red[lid] = red[lid] + red[lid + st]; }
+        workgroupBarrier();
+    }
+    return red[0];
+}
+
+// rz poprzednie ← rz nowe, rz nowe ← Σ r·z, krzyżowe ← Σ r·z_stare.
 @compute @workgroup_size(256)
 fn cg_fin_rz(@builtin(local_invocation_id) lid: vec3<u32>) {
     let t = reduce_final_sum(lid.x);
+    workgroupBarrier();
+    let c = reduce_final_sum_at(lid.x, l_groups());
     if (lid.x == 0u) {
         scal[S_RZ] = scal[S_RZNEW];
         scal[S_RZNEW] = t;
+        scal[S_RZCROSS] = c;
     }
 }
 
@@ -556,6 +577,7 @@ fn cg_init_s(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (k >= nl_cells()) { return; }
     let i = global_of(k);
     cgv[i] = z_at(k, i);
+    cgv[2u * n_cells() + i] = z_at(k, i);
 }
 
 // a = A·s (sąsiedzi w prostokącie i wierszach niewiadomych), suma s·a.
@@ -617,8 +639,10 @@ fn cg_update_s(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = global_of(k);
     let rz = scal[S_RZ];
     var beta = f64(0.0);
-    if (rz != f64(0.0)) { beta = scal[S_RZNEW] / rz; }
-    cgv[i] = z_at(k, i) + beta * cgv[i];
+    if (rz != f64(0.0)) { beta = max((scal[S_RZNEW] - scal[S_RZCROSS]) / rz, f64(0.0)); }
+    let z = z_at(k, i);
+    cgv[i] = z + beta * cgv[i];
+    cgv[2u * n_cells() + i] = z;
 }
 
 
