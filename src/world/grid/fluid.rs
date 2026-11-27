@@ -65,6 +65,11 @@ const GPU_MIN_CELLS: usize = 4096;
 const GPU_MAX_OUTER: usize = 6;
 /// Typowa redukcja reszty na iterację MG-PCG na GPU.
 const GPU_RATE: f64 = 0.47;
+/// Zakładane tempo zbieżności MG-PCG w f32 na karcie (pomiar ~0,31/iterację;
+/// 0,36 — najmniej iteracji + rund w scenie Otto).
+const GPU_RESIDENT_RATE: f64 = 0.36;
+/// Najmniejsza względna redukcja reszty osiągalna w jednej rundzie f32.
+const F32_ROUND_FLOOR: f64 = 3e-7;
 const PRESSURE_MAX_ITERATIONS: usize = 600;
 
 /// Bufory robocze solvera ciśnienia (f64) — trzymane w `Grid`, żeby nie
@@ -1546,18 +1551,31 @@ impl Grid {
         stage_add(7, &mut tt);
         pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
         stage_add(6, &mut tt);
-        let mut rate = GPU_RATE;
+        // Tempo zbieżności MG-PCG na karcie ≈ 0,3/iterację; runda f32 nie
+        // zejdzie poniżej ~3e-7 względnie (precyzja) — dalsze iteracje w tej
+        // rundzie nic nie dają, resztę robi następna runda poprawiania f64.
+        static TUNE: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+        let (rate0, f32_floor) = *TUNE.get_or_init(|| {
+            let e = |n: &str, d: f64| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            (e("SBX_GPU_RATE", GPU_RESIDENT_RATE), e("SBX_F32_FLOOR", F32_ROUND_FLOOR))
+        });
+        let mut rate = rate0;
         let mut prev: Option<(f64, usize)> = None;
         let res = pr.solve(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, (bx0, by0, bx1 - bx0, by1 - by0), q_range, scale, tol_base, |round, max_r| {
             if round >= GPU_MAX_OUTER || max_r <= 1.0 {
                 return None;
             }
             if let Some((r_before, it)) = prev {
-                rate = (max_r / r_before).powf(1.0 / it as f64).clamp(0.3, 0.9);
+                rate = (max_r / r_before).powf(1.0 / it as f64).clamp(0.2, 0.9);
             }
-            let ratio = (0.5 / max_r).clamp(1e-12, 1.0);
+            let ratio = (0.5 / max_r).clamp(f32_floor, 1.0);
             let min_it = if round == 0 { 2.0 } else { 6.0 };
-            let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
+            static CAPS: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+            let (cap0, cap) = *CAPS.get_or_init(|| {
+                let e = |n: &str, d: f64| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+                (e("SBX_R0_MAX", 24.0), e("SBX_RN_MAX", 24.0))
+            });
+            let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, if round == 0 { cap0 } else { cap }) as usize;
             if std::env::var_os("SBX_TRACE_PCG").is_some() {
                 eprintln!("pcg round {round} wmax {max_r:.3e} rate {rate:.3} inner {inner}");
             }
