@@ -609,6 +609,14 @@ impl App {
         }
         let rt = if frame_dt > 0.0 { (ticks as f64 * SIM_DT / frame_dt) as f32 } else { 0.0 };
         self.rt_factor = self.rt_factor * 0.95 + rt * 0.05;
+        if std::env::var_os("SBX_LOG_RT").is_some() {
+            // Diagnostyka: co ~2 s realtime, tick i klatka.
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let f = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if f % 30 == 0 {
+                eprintln!("rt {:.3} tick {:.1} ms frame {:.1} ms sim t {:.1} s", self.rt_factor, self.tick_ms, frame_dt * 1000.0, self.grid.sim_time_s);
+            }
+        }
     }
 
     fn probe_value(&self) -> Option<f32> {

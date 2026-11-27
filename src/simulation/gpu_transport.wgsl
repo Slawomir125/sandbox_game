@@ -23,7 +23,7 @@ struct P {
     vy0: u32,      // etap prędkości: wiersze aktywne [vy0, vy1)
     vy1: u32,
     g: f32,        // grawitacja [m/s²] (dodatnia w dół)
-    pad3: u32,
+    n_dtemp: u32,  // komórki ze zmienioną tylko temperaturą (za pełnymi)
     pad4: u32,
     pad5: u32,
 };
@@ -356,10 +356,18 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
 @compute @workgroup_size(256)
 fn scatter_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
-    if (k >= p.n_dgas) { return; }
-    let base = k * (NQ + 1u);
+    if (k < p.n_dgas) {
+        let base = k * (NQ + 1u);
+        let i = bitcast<u32>(dgas[base]);
+        for (var j = 0u; j < NQ; j++) { gres[i * NQ + j] = dgas[base + 1u + j]; }
+        return;
+    }
+    // Rekordy (indeks, T) za pełnymi.
+    let t = k - p.n_dgas;
+    if (t >= p.n_dtemp) { return; }
+    let base = p.n_dgas * (NQ + 1u) + 2u * t;
     let i = bitcast<u32>(dgas[base]);
-    for (var j = 0u; j < NQ; j++) { gres[i * NQ + j] = dgas[base + 1u + j]; }
+    gres[i * NQ + NQ - 1u] = dgas[base + 1u];
 }
 
 @compute @workgroup_size(256)

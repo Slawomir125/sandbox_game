@@ -29,7 +29,7 @@ struct Params {
     vy0: u32,
     vy1: u32,
     g: f32,
-    pad3: u32,
+    n_dtemp: u32,
     pad4: u32,
     pad5: u32,
 }
@@ -293,15 +293,18 @@ impl GpuTransport {
 
     /// Różnice stanu gazu (gatunki + T, zero w komórkach zamkniętych)
     /// względem kopii na karcie (aktualizuje kopię).
-    fn gas_deltas(&mut self, gas: &[[f32; 12]], temp: &[f32], open: &[bool]) -> Vec<f32> {
-        // Bloki po BLK komórek: każdy zbiera swoje różnice lokalnie.
+    fn gas_deltas(&mut self, gas: &[[f32; 12]], temp: &[f32], open: &[bool]) -> (Vec<f32>, usize, usize) {
+        // Bloki po BLK komórek: każdy zbiera swoje różnice lokalnie. Komórka
+        // ze zmienioną tylko temperaturą (przewodzenie zmienia T prawie
+        // wszędzie, skład — tylko przy spalaniu) idzie krótkim rekordem
+        // (indeks, T); pozostałe pełnym (indeks, 12 gatunków, T).
         const BLK: usize = 1024;
-        self
+        let parts: Vec<(Vec<f32>, Vec<f32>)> = self
             .mirror_gas
             .par_chunks_mut(NQ * BLK)
             .enumerate()
             .map(|(blk, ms)| {
-                let mut v = Vec::new();
+                let (mut full, mut tonly) = (Vec::new(), Vec::new());
                 for (k, m) in ms.chunks_mut(NQ).enumerate() {
                     let i = blk * BLK + k;
                     let mut want = [0.0f32; NQ];
@@ -309,17 +312,32 @@ impl GpuTransport {
                         want[..12].copy_from_slice(&gas[i]);
                         want[12] = temp[i];
                     }
-                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                    let species_same = want[..12].iter().zip(m[..12].iter()).all(|(a, b)| a.to_bits() == b.to_bits());
+                    if species_same {
+                        if want[12].to_bits() != m[12].to_bits() {
+                            m[12] = want[12];
+                            tonly.push(f32::from_bits(i as u32));
+                            tonly.push(want[12]);
+                        }
                         continue;
                     }
                     m.copy_from_slice(&want);
-                    v.push(f32::from_bits(i as u32));
-                    v.extend_from_slice(&want);
+                    full.push(f32::from_bits(i as u32));
+                    full.extend_from_slice(&want);
                 }
-                v
+                (full, tonly)
             })
-            .collect::<Vec<Vec<f32>>>()
-            .concat()
+            .collect();
+        let n_full: usize = parts.iter().map(|p| p.0.len()).sum::<usize>() / (NQ + 1);
+        let n_temp: usize = parts.iter().map(|p| p.1.len()).sum::<usize>() / 2;
+        let mut out = Vec::with_capacity(n_full * (NQ + 1) + 2 * n_temp);
+        for p in &parts {
+            out.extend_from_slice(&p.0);
+        }
+        for p in &parts {
+            out.extend_from_slice(&p.1);
+        }
+        (out, n_full, n_temp)
     }
 
     /// Różnice geometrii względem kopii na karcie (aktualizuje kopię).
@@ -384,13 +402,12 @@ impl GpuTransport {
         }
         // Stan gazu na karcie aktualny już na początku kroku (spalanie i
         // ciepło zmieniły go na CPU) — potrzebny równaniu stanu na GPU.
-        let dg = self.gas_deltas(gas.0, gas.1, gas.2);
+        let (dg, n_dgas, n_dtemp) = self.gas_deltas(gas.0, gas.1, gas.2);
         let dc = self.cell_deltas(cell);
         self.synced = true;
         self.fit_delta_buffers(dg.len(), dc.len());
         let b = self.bufs.as_ref().unwrap();
         let n_dcell = dc.len() / 5;
-        let n_dgas = dg.len() / (NQ + 1);
         let p = Params {
             w: w as u32,
             h: h as u32,
@@ -408,7 +425,7 @@ impl GpuTransport {
             vy0: y0 as u32,
             vy1: y1 as u32,
             g,
-            pad3: 0,
+            n_dtemp: n_dtemp as u32,
             pad4: 0,
             pad5: 0,
         };
@@ -434,9 +451,9 @@ impl GpuTransport {
                 pass.set_pipeline(&self.scatter_cell);
                 pass.dispatch_workgroups((n_dcell as u32).div_ceil(WG), 1, 1);
             }
-            if n_dgas > 0 {
+            if n_dgas + n_dtemp > 0 {
                 pass.set_pipeline(&self.scatter_gas);
-                pass.dispatch_workgroups((n_dgas as u32).div_ceil(WG), 1, 1);
+                pass.dispatch_workgroups(((n_dgas + n_dtemp) as u32).div_ceil(WG), 1, 1);
             }
             pass.set_pipeline(&self.advect_faces);
             pass.dispatch_workgroups(gf, 1, 1);
@@ -491,8 +508,8 @@ impl GpuTransport {
             self.mirror_cell = vec![[f32::NAN; 4]; n];
         }
         let (gas, temp, open, cellv) = (inp.gas, inp.temperature, inp.open, inp.cell);
-        let (dg, dc) = if std::mem::take(&mut self.synced) && !full { (Vec::new(), Vec::new()) } else { (self.gas_deltas(gas, temp, open), self.cell_deltas(cellv)) };
-        let (n_dgas, n_dcell) = (dg.len() / (NQ + 1), dc.len() / 5);
+        let ((dg, n_dgas, n_dtemp), dc) = if std::mem::take(&mut self.synced) && !full { ((Vec::new(), 0, 0), Vec::new()) } else { (self.gas_deltas(gas, temp, open), self.cell_deltas(cellv)) };
+        let n_dcell = dc.len() / 5;
         self.fit_delta_buffers(dg.len(), dc.len());
         let b = self.bufs.as_ref().unwrap();
         let p = Params {
@@ -512,7 +529,7 @@ impl GpuTransport {
             vy0: 0,
             vy1: 0,
             g: 0.0,
-            pad3: 0,
+            n_dtemp: n_dtemp as u32,
             pad4: 0,
             pad5: 0,
         };
@@ -535,9 +552,9 @@ impl GpuTransport {
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("transport"), timestamp_writes: None });
             pass.set_bind_group(0, b.bind_ba.as_ref().unwrap(), &[]);
-            if n_dgas > 0 {
+            if n_dgas + n_dtemp > 0 {
                 pass.set_pipeline(&self.scatter_gas);
-                pass.dispatch_workgroups((n_dgas as u32).div_ceil(WG), 1, 1);
+                pass.dispatch_workgroups(((n_dgas + n_dtemp) as u32).div_ceil(WG), 1, 1);
             }
             if n_dcell > 0 {
                 pass.set_pipeline(&self.scatter_cell);
