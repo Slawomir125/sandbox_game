@@ -526,9 +526,21 @@ fn mg_smooth_block(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgr
         let gy = oy + ly;
         if (gx >= 0 && gy >= 0 && gx < w && gy < h) {
             let i = p.off + u32(gy) * p.w + u32(gx);
-            tx[k] = xs[i];
-            tkx[k] = coef[i].kx;
-            tky[k] = coef[i].ky;
+            let c = coef[i];
+            var xv = xs[i];
+            // Wygładzanie po korekcie z wbudowanym przedłużeniem (bez osobnej
+            // dyspozycji): p.n = 1 — pierwszy kolor kafelków, korekta własnych
+            // komórek i halo (halo jeszcze nie poprawione w pamięci); p.n = 2
+            // — drugi kolor, tylko własne (halo poprawił już pierwszy).
+            if (p.n != 0u && c.unk != 0.0) {
+                let own = lx >= 1 && lx <= 16 && ly >= 1 && ly <= 16;
+                if (own || p.n == 1u) {
+                    xv += p.scale * prolong_val(p.coff, p.cw, p.ch, u32(gx), u32(gy), i);
+                }
+            }
+            tx[k] = xv;
+            tkx[k] = c.kx;
+            tky[k] = c.ky;
         } else {
             tx[k] = 0.0;
             tkx[k] = 0.0;
@@ -652,4 +664,66 @@ fn update_s2(@builtin(global_invocation_id) gid: vec3<u32>) {
     var beta = 0.0;
     if (abs(sg) > 1e-30) { beta = sc[p.slot] / sg; }
     v[2u * p.n + i] = v[3u * p.n + i] + beta * v[2u * p.n + i];
+}
+
+// Restrykcja kafelkami: grupa 16×16 grubych komórek liczy residua swojego
+// obszaru drobnego (34×34, z marginesem 1) raz do pamięci współdzielonej
+// (restrict_cell liczyło każde residuum ~4×). Kolejność sumowania jak w
+// restrict_cell — wynik bit w bit.
+var<workgroup> rres: array<f32, 1156>;
+var<workgroup> rbits: array<u32, 1156>;   // bity połączeń + 1; 0 — nie niewiadoma
+
+@compute @workgroup_size(16, 16)
+fn mg_restrict_tile(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let t = lid.y * 16u + lid.x;
+    let fx0 = i32(wid.x * 32u) - 1;
+    let fy0 = i32(wid.y * 32u) - 1;
+    for (var k = t; k < 1156u; k += 256u) {
+        let fx = fx0 + i32(k % 34u);
+        let fy = fy0 + i32(k / 34u);
+        var rv = 0.0;
+        var bits = 0u;
+        if (fx >= 0 && fy >= 0 && fx < i32(p.w) && fy < i32(p.h)) {
+            let i = p.off + u32(fy) * p.w + u32(fx);
+            let c = coef[i];
+            if (c.unk != 0.0) {
+                rv = bs[i] - (c.diag * xs[i] - nb_sum(p.off, p.w, p.h, u32(fx), u32(fy)));
+                bits = u32(c.unk);
+            }
+        }
+        rres[k] = rv;
+        rbits[k] = bits;
+    }
+    workgroupBarrier();
+    let cx = wid.x * 16u + lid.x;
+    let cy = wid.y * 16u + lid.y;
+    if (cx >= p.cw || cy >= p.ch) { return; }
+    let kc = cy * p.cw + cx;
+    var sum = 0.0;
+    let fxa = max(i32(2u * cx) - 1, 0);
+    let fya = max(i32(2u * cy) - 1, 0);
+    let fxb = min(2u * cx + 3u, p.w);
+    let fyb = min(2u * cy + 3u, p.h);
+    for (var fy = u32(fya); fy < fyb; fy++) {
+        for (var fx = u32(fxa); fx < fxb; fx++) {
+            let sidx = u32(i32(fy) - fy0) * 34u + u32(i32(fx) - fx0);
+            let b1 = rbits[sidx];
+            if (b1 == 0u) { continue; }
+            let bits = b1 - 1u;
+            let pcx = fx / 2u;
+            let pcy = fy / 2u;
+            let nx = select(pcx - 1u, pcx + 1u, (fx & 1u) == 1u);
+            let ny = select(pcy - 1u, pcy + 1u, (fy & 1u) == 1u);
+            var wv = vec4<f32>(9.0, select(0.0, 3.0, (bits & 1u) != 0u), select(0.0, 3.0, (bits & 2u) != 0u), select(0.0, 1.0, (bits & 4u) != 0u));
+            wv = wv / (wv.x + wv.y + wv.z + wv.w);
+            var wk = 0.0;
+            if (pcy * p.cw + pcx == kc) { wk += wv.x; }
+            if (wv.y > 0.0 && pcy * p.cw + nx == kc) { wk += wv.y; }
+            if (wv.z > 0.0 && ny * p.cw + pcx == kc) { wk += wv.z; }
+            if (wv.w > 0.0 && ny * p.cw + nx == kc) { wk += wv.w; }
+            if (wk > 0.0) { sum += wk * rres[sidx]; }
+        }
+    }
+    bs[p.coff + kc] = sum;
+    xs[p.coff + kc] = 0.0;
 }

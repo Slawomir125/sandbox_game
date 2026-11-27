@@ -4083,6 +4083,7 @@ fn profile_demo(key: &str, warm: usize, n: usize, gpu: bool) -> (f64, f64, f64, 
     for s in super::fluid::SOLVE_STATS_T.iter() { s.store(0, Ordering::Relaxed); }
     for s in super::TICK_NS.iter() { s.store(0, Ordering::Relaxed); }
     for s in crate::simulation::gpu_fluid::GPU_WAIT_SITE_NS.iter() { s.store(0, Ordering::Relaxed); }
+    crate::simulation::gpu_pressure::ENCODE_NS.store(0, Ordering::Relaxed);
     GPU_WAIT_NS.store(0, Ordering::Relaxed);
     GPU_WAITS.store(0, Ordering::Relaxed);
     let t = std::time::Instant::now();
@@ -4120,6 +4121,7 @@ fn profile_scene() {
     if st[0] > 0 {
         println!("  gpu solves {} avg rounds {:.2} avg iters {:.1}", st[0], st[1] as f64 / st[0] as f64, st[2] as f64 / st[0] as f64);
     }
+    println!("  pcg encode (CPU): {:.2} ms/tick", crate::simulation::gpu_pressure::ENCODE_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
     let tt: Vec<u64> = super::fluid::SOLVE_STATS_T.iter().map(|v| v.load(Ordering::Relaxed)).collect();
     if tt[0] > 0 {
         println!("  transport calls {} avg CFL substeps {:.2}", tt[0], tt[1] as f64 / tt[0] as f64);

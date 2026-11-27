@@ -483,13 +483,13 @@ fn fill_aux(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Wektory q, r, s, a w f64 i macierz f64 (`asm_`), V-cykl (gpu_pcg) w f32:
 // jeden przebieg CG do tolerancji, bez restartów rund poprawiania (te
 // traciły ~1/3 iteracji: restart Krylowa i błąd macierzy w f32).
-const S_DENOM: u32 = 8u;
 const S_RZ: u32 = 9u;
-const S_RZNEW: u32 = 10u;
-const S_RZCROSS: u32 = 11u;   // r_nowe·z_stare (β Polaka–Ribière'a)
 
 fn nl_cells() -> u32 { return p.wl * p.hl; }
 fn l_groups() -> u32 { return (nl_cells() + WG - 1u) / WG; }
+// Sumy częściowe CG leżą za obszarem redukcji max (red_wr pisze part[0..groups)
+// na końcu rundy — sumy r·z muszą przetrwać do następnej rundy).
+fn cgp() -> u32 { return p.groups; }
 
 fn reduce_part_sum(lid: u32, wid: u32, v: f64) {
     red[lid] = v;
@@ -540,9 +540,9 @@ fn cg_zr_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
         v = r[i] * z_at(k, i);
         c = r[i] * cgv[2u * n_cells() + i];
     }
-    reduce_part_sum(lid.x, wid.x, v);
+    reduce_part_sum(lid.x, cgp() + wid.x, v);
     workgroupBarrier();
-    reduce_part_sum(lid.x, l_groups() + wid.x, c);
+    reduce_part_sum(lid.x, cgp() + l_groups() + wid.x, c);
 }
 
 fn reduce_final_sum_at(lid: u32, off: u32) -> f64 {
@@ -555,19 +555,6 @@ fn reduce_final_sum_at(lid: u32, off: u32) -> f64 {
         workgroupBarrier();
     }
     return red[0];
-}
-
-// rz poprzednie ← rz nowe, rz nowe ← Σ r·z, krzyżowe ← Σ r·z_stare.
-@compute @workgroup_size(256)
-fn cg_fin_rz(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = reduce_final_sum(lid.x);
-    workgroupBarrier();
-    let c = reduce_final_sum_at(lid.x, l_groups());
-    if (lid.x == 0u) {
-        scal[S_RZ] = scal[S_RZNEW];
-        scal[S_RZNEW] = t;
-        scal[S_RZCROSS] = c;
-    }
 }
 
 // s = z (pierwszy kierunek).
@@ -603,24 +590,24 @@ fn cg_matvec_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_i
         }
         cgv[n + i] = v;
     }
-    reduce_part_sum(lid.x, wid.x, dotv);
+    reduce_part_sum(lid.x, cgp() + 2u * l_groups() + wid.x, dotv);
 }
 
+// q += α s, r −= α a; wejście V-cyklu z nowej reszty. Sumy końcowe (r·z
+// z poprzedniego cg_zr_dot, s·a z cg_matvec_dot) liczy każda grupa sama z
+// sum częściowych — bez osobnych dyspozycji; grupa 0 zapisuje r·z dla
+// cg_update_s (β).
 @compute @workgroup_size(256)
-fn cg_fin_denom(@builtin(local_invocation_id) lid: vec3<u32>) {
-    let t = reduce_final_sum(lid.x);
-    if (lid.x == 0u) { scal[S_DENOM] = t; }
-}
-
-// q += α s, r −= α a; wejście V-cyklu z nowej reszty.
-@compute @workgroup_size(256)
-fn cg_update(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cg_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let rz = reduce_final_sum_at(lid.x, cgp());
+    workgroupBarrier();
+    let den = reduce_final_sum_at(lid.x, cgp() + 2u * l_groups());
+    if (wid.x == 0u && lid.x == 0u) { scal[S_RZ] = rz; }
     let k = gid.x;
     if (k >= nl_cells()) { return; }
     let i = global_of(k);
-    let den = scal[S_DENOM];
     var alpha = f64(0.0);
-    if (den > f64(0.0)) { alpha = scal[S_RZNEW] / den; }
+    if (den > f64(0.0)) { alpha = rz / den; }
     if (unk_i(i)) {
         q[i] = q[i] + alpha * cgv[i];
         r[i] = r[i] - alpha * cgv[n_cells() + i];
@@ -631,15 +618,19 @@ fn cg_update(@builtin(global_invocation_id) gid: vec3<u32>) {
     zx[k] = 0.0;
 }
 
-// s = z + β s.
+// s = z + β s (β Polaka–Ribière'a: r·z nowe i r·z_stare z sum częściowych
+// cg_zr_dot, r·z poprzednie zapisane przez cg_update).
 @compute @workgroup_size(256)
-fn cg_update_s(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cg_update_s(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let rz_new = reduce_final_sum_at(lid.x, cgp());
+    workgroupBarrier();
+    let rz_cross = reduce_final_sum_at(lid.x, cgp() + l_groups());
     let k = gid.x;
     if (k >= nl_cells()) { return; }
     let i = global_of(k);
     let rz = scal[S_RZ];
     var beta = f64(0.0);
-    if (rz != f64(0.0)) { beta = max((scal[S_RZNEW] - scal[S_RZCROSS]) / rz, f64(0.0)); }
+    if (rz != f64(0.0)) { beta = max((rz_new - rz_cross) / rz, f64(0.0)); }
     let z = z_at(k, i);
     cgv[i] = z + beta * cgv[i];
     cgv[2u * n_cells() + i] = z;

@@ -8,6 +8,9 @@ use super::gpu_transport::GpuTransport;
 
 const WG: u32 = 256;
 
+/// Profil: czas nagrywania komend PCG na CPU [ns] (bez czekania).
+pub(crate) static ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Restart CG w każdej rundzie kontynuacji (SBX_CG_RESTART — porównania;
 /// elastyczny CG z β Polaka–Ribière'a nie potrzebuje restartów).
 fn restart_rounds() -> bool {
@@ -88,10 +91,8 @@ struct SolveKernels {
     fill_aux: wgpu::ComputePipeline,
     cg_start: wgpu::ComputePipeline,
     cg_zr_dot: wgpu::ComputePipeline,
-    cg_fin_rz: wgpu::ComputePipeline,
     cg_init_s: wgpu::ComputePipeline,
     cg_matvec_dot: wgpu::ComputePipeline,
-    cg_fin_denom: wgpu::ComputePipeline,
     cg_update: wgpu::ComputePipeline,
     cg_update_s: wgpu::ComputePipeline,
     convective: wgpu::ComputePipeline,
@@ -182,10 +183,8 @@ impl GpuPressure {
             fill_aux: mk("fill_aux"),
             cg_start: mk("cg_start"),
             cg_zr_dot: mk("cg_zr_dot"),
-            cg_fin_rz: mk("cg_fin_rz"),
             cg_init_s: mk("cg_init_s"),
             cg_matvec_dot: mk("cg_matvec_dot"),
-            cg_fin_denom: mk("cg_fin_denom"),
             cg_update: mk("cg_update"),
             cg_update_s: mk("cg_update_s"),
             convective: mk("convective"),
@@ -211,7 +210,7 @@ impl GpuPressure {
             r: mk("p r", n * 8, st),
             wt: mk("p wt", n * 8, st),
             // Sumy częściowe redukcji po komórkach i po ściankach (≈2n).
-            part: mk("p part", ((3 * n as u32).div_ceil(WG) as usize + 4) * 8, st),
+            part: mk("p part", ((4 * n as u32).div_ceil(WG) as usize + 8) * 8, st),
             scal: mk("p scal", 128, st),
             cgv: mk("p cgv", 3 * n * 8, st),
             psol: mk("p psol", n * 4, st),
@@ -425,6 +424,7 @@ impl GpuPressure {
                 loop {
                     let cnt = (inner - done).min(BATCH);
                     let last = done + cnt == inner;
+                    let t_enc = std::time::Instant::now();
                     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p cg") });
                     {
                         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("p cg"), timestamp_writes: None });
@@ -436,8 +436,6 @@ impl GpuPressure {
                             pass.set_bind_group(0, &bind, &[]);
                             pass.set_pipeline(&k.cg_zr_dot);
                             pass.dispatch_workgroups(lg, 1, 1);
-                            pass.set_pipeline(&k.cg_fin_rz);
-                            pass.dispatch_workgroups(1, 1, 1);
                             pass.set_pipeline(&k.cg_init_s);
                             pass.dispatch_workgroups(lg, 1, 1);
                             started = true;
@@ -446,16 +444,12 @@ impl GpuPressure {
                             pass.set_bind_group(0, &bind, &[]);
                             pass.set_pipeline(&k.cg_matvec_dot);
                             pass.dispatch_workgroups(lg, 1, 1);
-                            pass.set_pipeline(&k.cg_fin_denom);
-                            pass.dispatch_workgroups(1, 1, 1);
                             pass.set_pipeline(&k.cg_update);
                             pass.dispatch_workgroups(lg, 1, 1);
                             pcg.encode_vcycle(&mut pass);
                             pass.set_bind_group(0, &bind, &[]);
                             pass.set_pipeline(&k.cg_zr_dot);
                             pass.dispatch_workgroups(lg, 1, 1);
-                            pass.set_pipeline(&k.cg_fin_rz);
-                            pass.dispatch_workgroups(1, 1, 1);
                             pass.set_pipeline(&k.cg_update_s);
                             pass.dispatch_workgroups(lg, 1, 1);
                         }
@@ -468,6 +462,7 @@ impl GpuPressure {
                         }
                     }
                     done += cnt;
+                    ENCODE_NS.fetch_add(t_enc.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
                     if last {
                         wmax = self.read_scalars(device, queue, enc)[4];
                         break;

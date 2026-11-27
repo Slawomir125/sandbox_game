@@ -73,6 +73,7 @@ struct Pipes {
     smooth: wgpu::ComputePipeline,
     smooth_block: wgpu::ComputePipeline,
     restrict: wgpu::ComputePipeline,
+    restrict_tile: wgpu::ComputePipeline,
     prolong: wgpu::ComputePipeline,
     coarse: wgpu::ComputePipeline,
     tail: wgpu::ComputePipeline,
@@ -191,6 +192,7 @@ impl GpuPcg {
             smooth: mk("mg_smooth"),
             smooth_block: mk("mg_smooth_block"),
             restrict: mk("mg_restrict"),
+            restrict_tile: mk("mg_restrict_tile"),
             prolong: mk("mg_prolong"),
             coarse: mk("mg_coarse"),
             tail: mk("mg_tail"),
@@ -266,7 +268,6 @@ impl GpuPcg {
     }
 
     fn push_vcycle<'a>(cmds: &mut Vec<Cmd<'a>>, pipes: &'a Pipes, m: &Matrix) {
-        let groups = |cells: usize| (cells as u32).div_ceil(WG);
         let tiles = |l: usize| ((m.dims[l].0 as u32).div_ceil(16), (m.dims[l].1 as u32).div_ceil(16));
         let nl = m.sizes.len();
         let ts = m.tail_start.min(nl - 1);
@@ -274,11 +275,11 @@ impl GpuPcg {
         for l in 0..ts {
             cmds.push((&pipes.smooth_block, 4 * l, tiles(l)));
             cmds.push((&pipes.smooth_block, 4 * l + 1, tiles(l)));
-            cmds.push((&pipes.restrict, m.restrict_base + l, (groups(m.sizes[l + 1]), 1)));
+            cmds.push((&pipes.restrict_tile, m.restrict_base + l, tiles(l + 1)));
         }
         cmds.push((&pipes.tail, m.tail_idx, (1, 1)));
         for l in (0..ts).rev() {
-            cmds.push((&pipes.prolong, m.restrict_base + l, (groups(m.sizes[l]), 1)));
+            // Przedłużenie wbudowane w wygładzanie po korekcie.
             cmds.push((&pipes.smooth_block, 4 * l + 2, tiles(l)));
             cmds.push((&pipes.smooth_block, 4 * l + 3, tiles(l)));
         }
@@ -426,10 +427,18 @@ impl GpuPcg {
         let mut params: Vec<Params> = Vec::new();
         // Na poziom 4 bloki wygładzania: (kolejność, kolor kafelków) =
         // przed korektą (0,0),(0,1); po korekcie (1,1),(1,0).
+        let tail_start = (0..nl).find(|&k| dims[k].0 * dims[k].1 <= tail_cells).unwrap_or(nl - 1);
         for l in 0..nl {
-            for (order, tile) in [(0u32, 0u32), (0, 1), (1, 1), (1, 0)] {
+            for (j, (order, tile)) in [(0u32, 0u32), (0, 1), (1, 1), (1, 0)].into_iter().enumerate() {
                 let (off, w, h) = lv(l);
-                params.push(Params { off, w, h, color: order, slot: tile, sweeps: block_sweeps, ..Default::default() });
+                let mut pr = Params { off, w, h, color: order, slot: tile, sweeps: block_sweeps, ..Default::default() };
+                // Wygładzanie po korekcie przedłuża korektę z grubszego poziomu
+                // przy wczytaniu kafelka (n = 1 / 2 — patrz mg_smooth_block).
+                if j >= 2 && l < tail_start && l + 1 < nl {
+                    let (coff, cw, ch) = lv(l + 1);
+                    pr = Params { coff, cw, ch, scale: coarse_scale, n: if j == 2 { 1 } else { 2 }, ..pr };
+                }
+                params.push(pr);
             }
         }
         let restrict_base = params.len();
@@ -443,7 +452,6 @@ impl GpuPcg {
             let (off, w, h) = lv(nl - 1);
             params.push(Params { off, w, h, sweeps: coarse_sweeps, ..Default::default() });
         }
-        let tail_start = (0..nl).find(|&k| dims[k].0 * dims[k].1 <= tail_cells).unwrap_or(nl - 1);
         let tail_idx = params.len();
         {
             let (off, w, h) = lv(tail_start);
