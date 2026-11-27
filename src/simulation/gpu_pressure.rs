@@ -271,7 +271,7 @@ impl GpuPressure {
         queue.submit(Some(enc.finish()));
         let slice = b.read.slice(..64);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu_at(device, 1);
         let mut out = [0.0f64; 8];
         out.copy_from_slice(bytemuck::cast_slice(&slice.get_mapped_range()));
         b.read.unmap();
@@ -441,7 +441,7 @@ impl GpuPressure {
         queue.submit(Some(enc.finish()));
         let slice = b.read.slice(..n * 44);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu(device);
         let out = {
             let data = slice.get_mapped_range();
             let ps: Vec<f64> = bytemuck::cast_slice(&data[..(n * 8) as usize]).to_vec();

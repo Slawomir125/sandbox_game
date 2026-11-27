@@ -514,7 +514,7 @@ impl GpuPcg {
         slice.map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu(&self.device);
         let ok = matches!(rx.recv(), Ok(Ok(())));
         let mut out = vec![0.0f32; n];
         if ok {
@@ -576,7 +576,7 @@ impl GpuPcg {
         self.queue.submit(Some(enc.finish()));
         let slice = read.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu(&self.device);
         let ts: Vec<u64> = bytemuck::cast_slice(&slice.get_mapped_range()).to_vec();
         let period = self.queue.get_timestamp_period() as f64;
         let mut out: Vec<(&'static str, f64, usize)> = Vec::new();

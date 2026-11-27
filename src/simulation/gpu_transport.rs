@@ -424,7 +424,7 @@ impl GpuTransport {
         let total = nub + nvb + ncb;
         let slice = b.staging.slice(..total);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        self.device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu_at(&self.device, 0);
         {
             let data = slice.get_mapped_range();
             let all: &[f32] = bytemuck::cast_slice(&data);
@@ -544,7 +544,7 @@ impl GpuTransport {
         slice.map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        self.device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu_at(&self.device, 2);
         if matches!(rx.recv(), Ok(Ok(()))) {
             let data = slice.get_mapped_range();
             let all: &[f32] = bytemuck::cast_slice(&data);

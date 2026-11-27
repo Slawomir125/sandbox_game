@@ -183,6 +183,11 @@ pub struct Grid {
     body_cells_touched: Vec<usize>,
 }
 
+/// Czas [ns] etapów `Grid::step` (profilowanie): przed podkrokami,
+/// snapshot/próżnia, ciepło, gaz, bryły, automatyka+zawory, sanitize,
+/// promieniowanie/fazy/zniszczenia, ciecz, reszta.
+pub(crate) static TICK_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
 impl Grid {
     pub fn new(width: usize, height: usize) -> Self {
         let chunks_x = width.div_ceil(CHUNK_SIZE);
@@ -489,6 +494,12 @@ impl Grid {
     /// komórki na tick) — w każdym podkroku ciepło/spalanie, gaz, bryły i
     /// automatyka (rozdzielczość czasowa zaworów i iskry też rośnie).
     pub fn step(&mut self, dt: f32) {
+        let mut t = std::time::Instant::now();
+        let mut lap = |k: usize| {
+            let now = std::time::Instant::now();
+            TICK_NS[k].fetch_add((now - t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            t = now;
+        };
         let n = self.body_substeps_needed(dt);
         let h = dt / n as f32;
         self.begin_tick();
@@ -498,31 +509,41 @@ impl Grid {
         }
         self.sim_time_s += dt as f64;
         let wet_bodies = !self.rotating_bodies.is_empty() && self.material.iter().any(|&m| is_liquid(m));
+        lap(0);
         for _ in 0..n {
             if wet_bodies {
                 self.fill_vacuum_cells();
             }
             let before = self.body_snapshots();
+            lap(1);
             self.step_heat_and_combustion(h);
+            lap(2);
             self.step_pressure(h);
+            lap(3);
             self.step_rotating_bodies(h);
+            lap(4);
             self.step_automation(h);
             self.step_check_valves();
+            lap(5);
             self.nan_repairs += self.sanitize_non_finite(&before) as u64;
+            lap(6);
         }
         self.step_radiation(dt);
         self.step_phase_transitions(dt);
         self.step_destruction();
         self.step_falling_bodies(dt);
+        lap(7);
         for _ in 0..3 {
             self.step_gravity_liquid();
         }
         // Naczynia połączone i przepływ od różnicy ciśnień gazu (dawne
         // wyrównywanie samą grawitacją walczyło z ciśnieniem gazu).
         self.step_liquid_pressure_flow();
+        lap(8);
         self.step_gravity_solid();
         self.step_pumps();
         self.end_tick();
+        lap(9);
     }
 
     /// Liczba podkroków ticku wynikająca z najszybszej powierzchni bryły.

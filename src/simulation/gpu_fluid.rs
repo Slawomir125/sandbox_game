@@ -9,6 +9,28 @@ use super::gpu_pressure::GpuPressure;
 use super::gpu_refine::GpuRefine;
 use super::gpu_transport::GpuTransport;
 
+/// Czas [ns] i liczba blokujących oczekiwań CPU na kartę (profilowanie).
+pub(crate) static GPU_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static GPU_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `device.poll(Wait)` z pomiarem czasu oczekiwania.
+pub(crate) fn wait_gpu(device: &wgpu::Device) {
+    wait_gpu_at(device, 3);
+}
+
+/// Czas oczekiwania [ns] wg miejsca: 0 prędkości (velocity), 1 skalary
+/// solvera ciśnienia, 2 wynik transportu, 3 inne.
+pub(crate) static GPU_WAIT_SITE_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+pub(crate) fn wait_gpu_at(device: &wgpu::Device, site: usize) {
+    let t = std::time::Instant::now();
+    device.poll(wgpu::Maintain::Wait);
+    let ns = t.elapsed().as_nanos() as u64;
+    GPU_WAIT_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    GPU_WAIT_SITE_NS[site].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+    GPU_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub struct GpuFluid {
     pub pcg: GpuPcg,
     pub transport: GpuTransport,

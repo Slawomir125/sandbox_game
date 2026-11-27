@@ -4036,3 +4036,100 @@ fn nan_in_gas_or_body_is_repaired_instead_of_spreading() {
         assert!(k.0.is_finite() && k.1.is_finite() && k.2.is_finite() && k.3.is_finite(), "body {b}: {k:?}");
     }
 }
+
+/// Świat dema o kluczu z menu (`app::DEMOS`) — do profilowania.
+fn demo_grid(key: &str) -> Grid {
+    use crate::scenes as s;
+    match key {
+        "otto" => s::engine_otto().grid,
+        "diesel" => s::engine_diesel().grid,
+        "inline4" => s::engine_inline4().grid,
+        "v2" => s::engine_v2().grid,
+        "boxer" => s::engine_boxer().grid,
+        "wankel" => s::engine_wankel().grid,
+        "clutch" => s::engine_with_clutch().grid,
+        "compressor" => s::engine_compressor().grid,
+        "windmill" => s::windmill_demo().0,
+        "pump" => s::water_pump_demo().0,
+        "wheel" => s::water_wheel_demo().0,
+        "pneumatic" => s::pneumatic_actuator_demo().0,
+        "gears" => s::mechanisms_demo().0,
+        "sandbox" => s::sandbox_world(),
+        _ => panic!("unknown demo {key}"),
+    }
+}
+
+/// Ticki rozgrzewki (SBX_WARM, domyślnie 10 s — silniki są już na obrotach).
+fn profile_warm() -> usize {
+    std::env::var("SBX_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(600)
+}
+
+const PROFILE_DEMOS: [&str; 14] =
+    ["otto", "diesel", "inline4", "v2", "boxer", "wankel", "clutch", "compressor", "windmill", "pump", "wheel", "pneumatic", "gears", "sandbox"];
+
+/// Wynik profilu jednej sceny: (ms/tick, średnie podkroki, ms/tick czekania na GPU, oczekiwań/tick).
+fn profile_demo(key: &str, warm: usize, n: usize, gpu: bool) -> (f64, f64, f64, f64) {
+    use crate::simulation::gpu_fluid::{GPU_WAITS, GPU_WAIT_NS};
+    use std::sync::atomic::Ordering;
+    let mut g = demo_grid(key);
+    if gpu {
+        g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    }
+    let dt = 1.0 / 60.0;
+    for _ in 0..warm { g.step(dt); }
+    for s in super::fluid::STAGE_NS.iter() { s.store(0, Ordering::Relaxed); }
+    for s in super::thermal::HEAT_NS.iter() { s.store(0, Ordering::Relaxed); }
+    for s in super::fluid::SOLVE_STATS.iter() { s.store(0, Ordering::Relaxed); }
+    for s in super::TICK_NS.iter() { s.store(0, Ordering::Relaxed); }
+    for s in crate::simulation::gpu_fluid::GPU_WAIT_SITE_NS.iter() { s.store(0, Ordering::Relaxed); }
+    GPU_WAIT_NS.store(0, Ordering::Relaxed);
+    GPU_WAITS.store(0, Ordering::Relaxed);
+    let t = std::time::Instant::now();
+    let mut subs = 0;
+    for _ in 0..n { subs += g.body_substeps_needed(dt); g.step(dt); }
+    let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+    let wait = GPU_WAIT_NS.load(Ordering::Relaxed) as f64 / 1e6 / n as f64;
+    let waits = GPU_WAITS.load(Ordering::Relaxed) as f64 / n as f64;
+    (ms, subs as f64 / n as f64, wait, waits)
+}
+
+/// Profil jednej sceny: `SBX_SCENE=otto SBX_GPU=1 cargo test --release profile_scene -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn profile_scene() {
+    use std::sync::atomic::Ordering;
+    let key = std::env::var("SBX_SCENE").unwrap_or_else(|_| "otto".into());
+    let gpu = std::env::var_os("SBX_GPU").is_some();
+    let n: usize = std::env::var("SBX_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    let (ms, subs, wait, waits) = profile_demo(&key, profile_warm(), n, gpu);
+    println!("{key}: {ms:.2} ms/tick ({:.2}× realtime), substeps {subs:.2}, gpu wait {wait:.2} ms/tick in {waits:.1} waits", 1000.0 / 60.0 / ms);
+    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  gpu transport"].iter().enumerate() {
+        println!("  gas {name:>15}: {:8.2} ms/tick", super::fluid::STAGE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
+    }
+    for (k, name) in ["body->grid", "diffuse T", "grid->body", "comb solid", "comb gas"].iter().enumerate() {
+        println!("  heat {name:>14}: {:8.2} ms/tick", super::thermal::HEAT_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
+    }
+    for (k, name) in ["pre", "snap/vacuum", "heat", "gas", "bodies", "auto+valves", "sanitize", "rad/phase/destr", "liquid", "rest"].iter().enumerate() {
+        println!("  tick {name:>15}: {:8.2} ms/tick", super::TICK_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
+    }
+    for (k, name) in ["velocity", "solver scalars", "transport out", "other"].iter().enumerate() {
+        println!("  wait {name:>15}: {:8.2} ms/tick", crate::simulation::gpu_fluid::GPU_WAIT_SITE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
+    }
+    let st: Vec<u64> = super::fluid::SOLVE_STATS.iter().map(|v| v.load(Ordering::Relaxed)).collect();
+    if st[0] > 0 {
+        println!("  gpu solves {} avg rounds {:.2} avg iters {:.1}", st[0], st[1] as f64 / st[0] as f64, st[2] as f64 / st[0] as f64);
+    }
+}
+
+/// Tabela wszystkich dem: `SBX_GPU=1 cargo test --release profile_all_demos -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn profile_all_demos() {
+    let gpu = std::env::var_os("SBX_GPU").is_some();
+    let n: usize = std::env::var("SBX_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+    println!("{:>11} {:>9} {:>8} {:>6} {:>8} {:>6}", "demo", "ms/tick", "realtime", "subs", "gpuwait", "waits");
+    for key in PROFILE_DEMOS {
+        let (ms, subs, wait, waits) = profile_demo(key, profile_warm(), n, gpu);
+        println!("{key:>11} {ms:9.2} {:7.2}× {subs:6.2} {wait:8.2} {waits:6.1}", 1000.0 / 60.0 / ms);
+    }
+}

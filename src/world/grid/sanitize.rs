@@ -25,13 +25,17 @@ impl Grid {
     pub(super) fn sanitize_non_finite(&mut self, before: &[BodySnapshot]) -> usize {
         let mut fixed = 0;
         let w = self.width;
-        for i in 0..w * self.height {
-            let gas_bad = self.gas[i].iter().any(|v| !v.is_finite());
-            let t_bad = !self.temperature[i].is_finite();
-            let p_bad = !self.pressure[i].is_finite() || !self.pressure_solved[i].is_finite();
-            if !(gas_bad || t_bad || p_bad) {
-                continue;
-            }
+        // Przegląd równoległy (w poprawnej scenie nic nie znajduje).
+        let bad: Vec<usize> = (0..w * self.height)
+            .into_par_iter()
+            .filter(|&i| {
+                self.gas[i].iter().any(|v| !v.is_finite())
+                    || !self.temperature[i].is_finite()
+                    || !self.pressure[i].is_finite()
+                    || !self.pressure_solved[i].is_finite()
+            })
+            .collect();
+        for i in bad {
             fixed += 1;
             let t = 293.15f32;
             self.temperature[i] = t;
@@ -51,12 +55,19 @@ impl Grid {
                 self.pressure_solved[i] = 0.0;
             }
         }
-        for v in self.face_u.iter_mut().chain(self.face_v.iter_mut()) {
-            if !v.is_finite() {
-                *v = 0.0;
-                fixed += 1;
-            }
-        }
+        fixed += self
+            .face_u
+            .par_iter_mut()
+            .chain(self.face_v.par_iter_mut())
+            .map(|v| {
+                if v.is_finite() {
+                    0
+                } else {
+                    *v = 0.0;
+                    1
+                }
+            })
+            .sum::<usize>();
         if fixed > 0 {
             // Rozgrzewka solvera mogła złapać NaN — od zera.
             for q in self.pressure_scratch.q.iter_mut() {

@@ -324,8 +324,28 @@ impl Grid {
     /// kilkunastu najbliższych komórek (gęstość otoczenia × objętość otwarta).
     pub(super) fn fill_vacuum_cells(&mut self) {
         let n = self.width * self.height;
-        for i in 0..n {
-            if !self.gas_open(i) || !self.process_mask[i] {
+        // Kandydaci (prawie pusta komórka gazu) szukani równolegle — w
+        // typowej scenie nie ma żadnego, a pełny przegląd kosztował ~1 ms
+        // na podkrok. Warunek sprawdzany ponownie niżej, na bieżącym stanie.
+        let me = &*self;
+        let is_vacuum = |i: usize| -> bool {
+            if !me.gas_open(i) || !me.process_mask[i] {
+                return false;
+            }
+            let have = species::total_density(&me.gas[i]);
+            let phi = me.cell_phi(i) as f64;
+            let (mut sum, mut cnt) = (0.0f64, 0usize);
+            for (nb, _, _) in me.neighbors4(i) {
+                if me.gas_open(nb) {
+                    sum += species::total_density(&me.gas[nb]) / me.cell_phi(nb) as f64;
+                    cnt += 1;
+                }
+            }
+            cnt > 0 && have < 0.05 * phi * sum / cnt as f64
+        };
+        let candidates: Vec<usize> = (0..n).into_par_iter().filter(|&i| is_vacuum(i)).collect();
+        for i in candidates {
+            if !self.gas_open(i) {
                 continue;
             }
             let have = species::total_density(&self.gas[i]);

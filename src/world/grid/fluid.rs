@@ -1504,6 +1504,7 @@ impl Grid {
         if gf.pressure.is_none() {
             return false;
         }
+        let mut tt = std::time::Instant::now();
         // Prostokąt niewiadomych.
         let ps = &self.pressure_scratch;
         let (mut bx0, mut bx1, mut by0, mut by1) = (w, 0usize, y1, y0);
@@ -1532,7 +1533,9 @@ impl Grid {
         let pr = pressure.as_mut().unwrap();
         let ps = &self.pressure_scratch;
         let conv = (!ps.f_u.is_empty()).then_some((&self.face_u[..], &self.face_v[..], &ps.f_u[..], &ps.f_v[..]));
+        stage_add(7, &mut tt);
         pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
+        stage_add(6, &mut tt);
         let mut rate = GPU_RATE;
         let mut prev: Option<(f64, usize)> = None;
         let res = pr.solve(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, (bx0, by0, bx1 - bx0, by1 - by0), q_range, scale, tol_base, |round, max_r| {
@@ -1545,6 +1548,9 @@ impl Grid {
             let ratio = (0.5 / max_r).clamp(1e-12, 1.0);
             let min_it = if round == 0 { 2.0 } else { 6.0 };
             let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
+            if std::env::var_os("SBX_TRACE_PCG").is_some() {
+                eprintln!("pcg round {round} wmax {max_r:.3e} rate {rate:.3} inner {inner}");
+            }
             prev = Some((max_r, inner));
             Some(inner)
         });

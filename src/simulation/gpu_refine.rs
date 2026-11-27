@@ -167,7 +167,7 @@ impl GpuRefine {
         queue.submit(Some(enc.finish()));
         let slice = b.res_read.slice(0..16);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu(device);
         let v = bytemuck::cast_slice::<u8, f32>(&slice.get_mapped_range())[0];
         b.res_read.unmap();
         v
@@ -183,7 +183,7 @@ impl GpuRefine {
         queue.submit(Some(enc.finish()));
         let slice = b.q_read.slice(0..bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::Maintain::Wait);
+        super::gpu_fluid::wait_gpu(device);
         let out = bytemuck::cast_slice::<u8, f64>(&slice.get_mapped_range()).to_vec();
         b.q_read.unmap();
         out
