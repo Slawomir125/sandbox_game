@@ -222,6 +222,8 @@ fn minmod(a: f32, b: f32) -> f32 {
 /// Profilowanie etapów kroku gazu [ns]: thermo, advect, visc, solve, transport, diffuse.
 pub(crate) static STAGE_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 /// Statystyka ścieżki GPU: (rozwiązania, rundy, iteracje).
+/// Transport: liczba wywołań i suma podkroków CFL (profilowanie).
+pub(crate) static SOLVE_STATS_T: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 pub(crate) static SOLVE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 fn stage_add(k: usize, t: &mut std::time::Instant) {
     let now = std::time::Instant::now();
@@ -476,6 +478,9 @@ impl Grid {
             STAGE_NS[k].fetch_add((now - t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
             t = now;
         };
+        if let Some(g) = self.gpu.as_mut() {
+            g.transport.invalidate_sync();
+        }
         self.compute_open_and_thermo(ya, yb);
         lap(0);
         self.save_prev_face_velocities();
@@ -1831,6 +1836,8 @@ impl Grid {
         let cfl_total = max_vel * dt / dx;
         let n_sub = ((cfl_total / TRANSPORT_CFL).ceil() as usize).clamp(1, MAX_TRANSPORT_SUBSTEPS);
         let dts = dt / n_sub as f32;
+        SOLVE_STATS_T[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        SOLVE_STATS_T[1].fetch_add(n_sub as u64, std::sync::atomic::Ordering::Relaxed);
         let ratio = dts / dx;
 
         let ys = ya;

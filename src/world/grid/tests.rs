@@ -4080,6 +4080,7 @@ fn profile_demo(key: &str, warm: usize, n: usize, gpu: bool) -> (f64, f64, f64, 
     for s in super::fluid::STAGE_NS.iter() { s.store(0, Ordering::Relaxed); }
     for s in super::thermal::HEAT_NS.iter() { s.store(0, Ordering::Relaxed); }
     for s in super::fluid::SOLVE_STATS.iter() { s.store(0, Ordering::Relaxed); }
+    for s in super::fluid::SOLVE_STATS_T.iter() { s.store(0, Ordering::Relaxed); }
     for s in super::TICK_NS.iter() { s.store(0, Ordering::Relaxed); }
     for s in crate::simulation::gpu_fluid::GPU_WAIT_SITE_NS.iter() { s.store(0, Ordering::Relaxed); }
     GPU_WAIT_NS.store(0, Ordering::Relaxed);
@@ -4118,6 +4119,10 @@ fn profile_scene() {
     let st: Vec<u64> = super::fluid::SOLVE_STATS.iter().map(|v| v.load(Ordering::Relaxed)).collect();
     if st[0] > 0 {
         println!("  gpu solves {} avg rounds {:.2} avg iters {:.1}", st[0], st[1] as f64 / st[0] as f64, st[2] as f64 / st[0] as f64);
+    }
+    let tt: Vec<u64> = super::fluid::SOLVE_STATS_T.iter().map(|v| v.load(Ordering::Relaxed)).collect();
+    if tt[0] > 0 {
+        println!("  transport calls {} avg CFL substeps {:.2}", tt[0], tt[1] as f64 / tt[0] as f64);
     }
 }
 

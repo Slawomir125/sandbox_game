@@ -328,16 +328,18 @@ impl Grid {
         // typowej scenie nie ma żadnego, a pełny przegląd kosztował ~1 ms
         // na podkrok. Warunek sprawdzany ponownie niżej, na bieżącym stanie.
         let me = &*self;
+        // Gęstość (NaN — komórka zamknięta dla gazu) raz na komórkę.
+        let dens: Vec<f64> = (0..n).into_par_iter().map(|i| if me.gas_open(i) { species::total_density(&me.gas[i]) } else { f64::NAN }).collect();
         let is_vacuum = |i: usize| -> bool {
-            if !me.gas_open(i) || !me.process_mask[i] {
+            if dens[i].is_nan() || !me.process_mask[i] {
                 return false;
             }
-            let have = species::total_density(&me.gas[i]);
+            let have = dens[i];
             let phi = me.cell_phi(i) as f64;
             let (mut sum, mut cnt) = (0.0f64, 0usize);
             for (nb, _, _) in me.neighbors4(i) {
-                if me.gas_open(nb) {
-                    sum += species::total_density(&me.gas[nb]) / me.cell_phi(nb) as f64;
+                if !dens[nb].is_nan() {
+                    sum += dens[nb] / me.cell_phi(nb) as f64;
                     cnt += 1;
                 }
             }

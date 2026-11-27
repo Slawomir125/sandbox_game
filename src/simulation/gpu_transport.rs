@@ -87,6 +87,9 @@ pub struct GpuTransport {
     /// Kopia tego, co leży na karcie: gaz AoS (13/komórkę) i geometria (4).
     mirror_gas: Vec<f32>,
     mirror_cell: Vec<[f32; 4]>,
+    /// `velocity` właśnie wysłał delty, a stan CPU (gaz, T, geometria) się
+    /// od tego czasu nie zmienił — `run` pomija ponowne porównanie.
+    synced: bool,
 }
 
 /// Wejście jednego wywołania transportu (z pracą ciśnienia i dyfuzją).
@@ -183,7 +186,7 @@ impl GpuTransport {
         }
         let spec = device.create_buffer(&wgpu::BufferDescriptor { label: Some("t spec"), size: 12 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         queue.write_buffer(&spec, 0, bytemuck::cast_slice(&tab));
-        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, advect_faces, nu_smag, visc_walls, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new() }
+        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, advect_faces, nu_smag, visc_walls, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new(), synced: false }
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
@@ -351,6 +354,12 @@ impl GpuTransport {
     /// aktywne [y0, y1). Wynik do `fu`, `fv` (w miejscu) i `nu_t` (wiersze
     /// [y0−1, y1+1)).
     #[allow(clippy::too_many_arguments)]
+    /// Stan CPU mógł się zmienić od ostatniego `velocity` (nowy krok) —
+    /// następny `run` porówna stan z kopią na karcie.
+    pub fn invalidate_sync(&mut self) {
+        self.synced = false;
+    }
+
     pub fn velocity(&mut self, w: usize, h: usize, gas: (&[[f32; 12]], &[f32], &[bool]), cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, fu: &mut [f32], fv: &mut [f32], nu_t: &mut [f32]) {
         self.ensure(w, h);
         if self.mirror_cell.len() != w * h {
@@ -361,6 +370,7 @@ impl GpuTransport {
         // ciepło zmieniły go na CPU) — potrzebny równaniu stanu na GPU.
         let dg = self.gas_deltas(gas.0, gas.1, gas.2);
         let dc = self.cell_deltas(cell);
+        self.synced = true;
         self.fit_delta_buffers(dg.len(), dc.len());
         let b = self.bufs.as_ref().unwrap();
         let n_dcell = dc.len() / 5;
@@ -454,8 +464,7 @@ impl GpuTransport {
             self.mirror_cell = vec![[f32::NAN; 4]; n];
         }
         let (gas, temp, open, cellv) = (inp.gas, inp.temperature, inp.open, inp.cell);
-        let dg = self.gas_deltas(gas, temp, open);
-        let dc = self.cell_deltas(cellv);
+        let (dg, dc) = if std::mem::take(&mut self.synced) && !full { (Vec::new(), Vec::new()) } else { (self.gas_deltas(gas, temp, open), self.cell_deltas(cellv)) };
         let (n_dgas, n_dcell) = (dg.len() / (NQ + 1), dc.len() / 5);
         self.fit_delta_buffers(dg.len(), dc.len());
         let b = self.bufs.as_ref().unwrap();

@@ -29,6 +29,12 @@ impl Grid {
         let bad: Vec<usize> = (0..w * self.height)
             .into_par_iter()
             .filter(|&i| {
+                // Szybki test: suma jest skończona, gdy wszystkie składniki są
+                // (NaN/∞ się propagują); przepełnienie sumy → dokładny test.
+                let sum = self.gas[i].iter().sum::<f32>() + self.temperature[i] + self.pressure[i] + self.pressure_solved[i];
+                if sum.is_finite() {
+                    return false;
+                }
                 self.gas[i].iter().any(|v| !v.is_finite())
                     || !self.temperature[i].is_finite()
                     || !self.pressure[i].is_finite()
