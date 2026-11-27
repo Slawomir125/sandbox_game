@@ -28,12 +28,16 @@ fn air_conductivity(t: f64) -> f64 {
 pub(crate) static HEAT_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 impl Grid {
+    #[allow(dead_code)] // pełny krok ciepła naraz (testy)
     pub fn step_heat_and_combustion(&mut self, dt: f32) {
-        for (hr, &p) in self.heat_release.iter_mut().zip(&self.process_mask) {
-            if p {
-                *hr = 0.0;
-            }
-        }
+        self.step_heat_conduction(dt);
+        self.step_all_combustion(dt);
+    }
+
+    /// Przewodzenie ciepła z wymianą z bryłami. Wolne w porównaniu z gazem
+    /// (jawny schemat z limitem stabilności), więc w `Grid::step` raz na
+    /// tick, nie w każdym podkroku brył.
+    pub(super) fn step_heat_conduction(&mut self, dt: f32) {
         let mut t = std::time::Instant::now();
         let mut lap = |k: usize| {
             let now = std::time::Instant::now();
@@ -46,6 +50,21 @@ impl Grid {
         lap(1);
         self.grid_temps_to_bodies();
         lap(2);
+    }
+
+    /// Spalanie stałych i gazu (w każdym podkroku — iskra i zawory).
+    pub(super) fn step_all_combustion(&mut self, dt: f32) {
+        for (hr, &p) in self.heat_release.iter_mut().zip(&self.process_mask) {
+            if p {
+                *hr = 0.0;
+            }
+        }
+        let mut t = std::time::Instant::now();
+        let mut lap = |k: usize| {
+            let now = std::time::Instant::now();
+            HEAT_NS[k].fetch_add((now - t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            t = now;
+        };
         self.step_combustion(dt);
         lap(3);
         self.step_gas_combustion(dt);

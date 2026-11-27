@@ -859,8 +859,12 @@ impl Grid {
                 changed.push((i, f_old, f_new));
             }
         }
+        // Komórki nowe w odcisku (nie było ich w poprzednim) — wyszukiwanie
+        // binarne zamiast liniowego (koło zamachowe to tysiące komórek).
+        let mut prev_sorted: Vec<usize> = prev.iter().map(|&(j, _)| j).collect();
+        prev_sorted.sort_unstable();
         for &i in &touched {
-            if !prev.iter().any(|&(j, _)| j == i) && self.body_fraction[i] > 0.0 {
+            if prev_sorted.binary_search(&i).is_err() && self.body_fraction[i] > 0.0 {
                 changed.push((i, 0.0, self.body_fraction[i]));
             }
         }

@@ -73,6 +73,11 @@ const PRESSURE_MAX_ITERATIONS: usize = 600;
 pub(crate) struct PressureScratch {
     /// Transport na GPU wykonał już dyfuzję gatunków w tym kroku.
     diffused_on_gpu: bool,
+    /// Geometria komórek dla GPU (φ_old, φ, otwarta, przetwarzana) —
+    /// budowana raz na podkrok (prędkości i transport).
+    gpu_cell: Vec<[f32; 4]>,
+    /// Wynik transportu z karty (trwały bufor — bez alokacji co podkrok).
+    gpu_out: Vec<f32>,
     /// Poprawka q na karcie pochodzi z poprzedniego rozwiązania (rozgrzewka
     /// na GPU dozwolona); jej zakres i Δt.
     gpu_q_fresh: bool,
@@ -136,6 +141,8 @@ pub(crate) struct PressureScratch {
 impl PressureScratch {
     pub(super) fn new(n: usize) -> Self {
         Self {
+            gpu_cell: Vec::new(),
+            gpu_out: Vec::new(),
             p_star: vec![0.0; n],
             rho_tot: vec![0.0; n],
             unknown: vec![false; n],
@@ -469,18 +476,21 @@ impl Grid {
         self.save_prev_face_velocities();
         if let Some(gpu) = self.gpu.as_mut().filter(|_| (yb - ya) * w >= GPU_MIN_CELLS) {
             // Adwekcja, lepkość + grawitacja i ścianki na karcie (ten sam schemat).
-            let ps = &self.pressure_scratch;
+            let ps = &mut self.pressure_scratch;
             let (og, pm) = (&self.open_gas_scratch, &self.process_mask);
-            let cell: Vec<[f32; 4]> = (0..w * h)
-                .into_par_iter()
-                .map(|i| [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32])
-                .collect();
+            let mut cell = std::mem::take(&mut ps.gpu_cell);
+            cell.resize(w * h, [0.0; 4]);
+            {
+                let (phi_old, phi) = (&ps.phi_old, &ps.phi);
+                cell.par_iter_mut().enumerate().for_each(|(i, c)| *c = [phi_old[i], phi[i], og[i] as u8 as f32, pm[i] as u8 as f32]);
+            }
             let g = self.gravity_m_s2;
             gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
+            self.pressure_scratch.gpu_cell = cell;
+            lap(1);
             // Człon konwekcyjny na CPU (prędkości ścianek i tak wracają z
             // karty); wynik idzie na kartę przy składaniu układu.
             self.apply_convective_acceleration(dt, y0, y1);
-            lap(1);
         } else {
             self.advect_face_velocities(dt, y0, y1);
             lap(1);
@@ -1843,12 +1853,15 @@ impl Grid {
         // Ścieżka GPU: podkroki, praca ciśnienia, powrót do (ρₖ, T) i dyfuzja
         // gatunków na karcie (ten sam schemat), wynik wprost do siatki.
         if gpu_path {
+            let mut cell = std::mem::take(&mut self.pressure_scratch.gpu_cell);
+            let mut out = std::mem::take(&mut self.pressure_scratch.gpu_out);
             let ps = &self.pressure_scratch;
             let (gas, temperature, og, pm) = (&self.gas, &self.temperature, &self.open_gas_scratch, &self.process_mask);
-            let cell: Vec<[f32; 4]> = (0..w * h)
-                .into_par_iter()
-                .map(|i| [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32])
-                .collect();
+            if cell.len() != w * h {
+                // Bez etapu prędkości na karcie w tym podkroku — zbuduj.
+                cell.resize(w * h, [0.0; 4]);
+                cell.par_iter_mut().enumerate().for_each(|(i, c)| *c = [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32]);
+            }
             let gpu_solved = ps.gpu_corrected.is_some();
             let aux: Vec<[f32; 2]> = if gpu_solved {
                 Vec::new()
@@ -1876,24 +1889,27 @@ impl Grid {
                 ys,
                 ye,
                 cell: &cell,
-                fu: if gpu_solved { &[] } else { &self.face_u },
-                fv: if gpu_solved { &[] } else { &self.face_v },
+                fu: &[],
+                fv: &[],
                 amb: &amb_flat,
                 n_sub,
                 ratio,
                 present: present_mask,
             };
-            let mut out = vec![0.0f32; w * h * crate::simulation::gpu_transport::NO];
+            out.resize(w * h * crate::simulation::gpu_transport::NO, 0.0);
             let mut t = std::time::Instant::now();
-            // Ścianki poprawione na karcie wracają razem z wynikiem transportu.
-            let mut fu_new = if gpu_solved { vec![0.0f32; (w + 1) * h] } else { Vec::new() };
-            let mut fv_new = if gpu_solved { vec![0.0f32; w * (h + 1)] } else { Vec::new() };
-            let faces_out = gpu_solved.then_some((&mut fu_new[..], &mut fv_new[..]));
-            self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, faces_out);
+            // Ścianki poprawione na karcie wracają razem z wynikiem transportu
+            // (wprost do face_u/face_v — `inp` ich wtedy nie pożycza).
+            let mut fu_new = std::mem::take(&mut self.face_u);
+            let mut fv_new = std::mem::take(&mut self.face_v);
             if gpu_solved {
-                self.face_u = fu_new;
-                self.face_v = fv_new;
+                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, Some((&mut fu_new[..], &mut fv_new[..])));
+            } else {
+                let inp = crate::simulation::gpu_transport::TransportInput { fu: &fu_new, fv: &fv_new, ..inp };
+                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, None);
             }
+            self.face_u = fu_new;
+            self.face_v = fv_new;
             stage_add(9, &mut t);
             // Zapis jak na CPU: komórki otwarte (⇒ przetwarzane) w wierszach.
             let ps = &self.pressure_scratch;
@@ -1926,6 +1942,8 @@ impl Grid {
                     }
                 });
             self.pressure_scratch.diffused_on_gpu = true;
+            self.pressure_scratch.gpu_out = out;
+            self.pressure_scratch.gpu_cell = cell;
             return;
         }
         let mut flux_u = std::mem::take(&mut self.pressure_scratch.flux_u);

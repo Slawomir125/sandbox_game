@@ -548,7 +548,7 @@ impl GpuTransport {
         if matches!(rx.recv(), Ok(Ok(()))) {
             let data = slice.get_mapped_range();
             let all: &[f32] = bytemuck::cast_slice(&data);
-            out.copy_from_slice(&all[..w * h * NO]);
+            out.par_chunks_mut(64 * 1024).zip(all[..w * h * NO].par_chunks(64 * 1024)).for_each(|(o, a)| o.copy_from_slice(a));
             if let Some((fu, fv)) = faces_out {
                 let o = w * h * NO;
                 fu.copy_from_slice(&all[o..o + (w + 1) * h]);

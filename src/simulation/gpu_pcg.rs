@@ -23,6 +23,14 @@ const TAIL_CELLS: usize = 512;
 const TAIL_SWEEPS: u32 = 4;
 const WG: u32 = 256;
 
+/// Nadpisanie stałej strojenia ze zmiennej środowiska (eksperymenty).
+fn tune(name: &str, default: f32) -> f32 {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<f32>>>> = std::sync::OnceLock::new();
+    let m = CACHE.get_or_init(Default::default);
+    let mut m = m.lock().unwrap();
+    m.entry(name.to_string()).or_insert_with(|| std::env::var(name).ok().and_then(|v| v.parse().ok())).unwrap_or(default)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
@@ -360,6 +368,11 @@ impl GpuPcg {
     /// Bloki parametrów i opis hierarchii dla poziomów o wymiarach `dims`;
     /// zwraca łączną liczbę komórek wszystkich poziomów.
     fn layout(&mut self, dims: &[(usize, usize)], coarse_scale: f32) -> usize {
+        let coarse_scale = tune("SBX_CCS", coarse_scale);
+        let block_sweeps = tune("SBX_BLOCK_SWEEPS", BLOCK_SWEEPS as f32) as u32;
+        let coarse_sweeps = tune("SBX_COARSE_SWEEPS", COARSE_SWEEPS as f32) as u32;
+        let tail_sweeps = tune("SBX_TAIL_SWEEPS", TAIL_SWEEPS as f32) as u32;
+        let tail_cells = tune("SBX_TAIL_CELLS", TAIL_CELLS as f32) as usize;
         let nl = dims.len();
         let n = dims[0].0 * dims[0].1;
         let mut offs = Vec::with_capacity(nl);
@@ -375,7 +388,7 @@ impl GpuPcg {
         for l in 0..nl {
             for (order, tile) in [(0u32, 0u32), (0, 1), (1, 1), (1, 0)] {
                 let (off, w, h) = lv(l);
-                params.push(Params { off, w, h, color: order, slot: tile, sweeps: BLOCK_SWEEPS, ..Default::default() });
+                params.push(Params { off, w, h, color: order, slot: tile, sweeps: block_sweeps, ..Default::default() });
             }
         }
         let restrict_base = params.len();
@@ -387,13 +400,13 @@ impl GpuPcg {
         let coarse_idx = params.len();
         {
             let (off, w, h) = lv(nl - 1);
-            params.push(Params { off, w, h, sweeps: COARSE_SWEEPS, ..Default::default() });
+            params.push(Params { off, w, h, sweeps: coarse_sweeps, ..Default::default() });
         }
-        let tail_start = (0..nl).find(|&k| dims[k].0 * dims[k].1 <= TAIL_CELLS).unwrap_or(nl - 1);
+        let tail_start = (0..nl).find(|&k| dims[k].0 * dims[k].1 <= tail_cells).unwrap_or(nl - 1);
         let tail_idx = params.len();
         {
             let (off, w, h) = lv(tail_start);
-            params.push(Params { off, w, h, n: (nl - tail_start) as u32, sweeps: TAIL_SWEEPS, coff: COARSE_SWEEPS, scale: coarse_scale, ..Default::default() });
+            params.push(Params { off, w, h, n: (nl - tail_start) as u32, sweeps: tail_sweeps, coff: coarse_sweeps, scale: coarse_scale, ..Default::default() });
         }
         // Bloki PCG: [początkowe sigma → slot 0], potem dla parzystych i
         // nieparzystych iteracji (sigma w slocie 0 / 2): mianownik (slot 1)

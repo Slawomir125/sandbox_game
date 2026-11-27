@@ -4103,7 +4103,7 @@ fn profile_scene() {
     let n: usize = std::env::var("SBX_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
     let (ms, subs, wait, waits) = profile_demo(&key, profile_warm(), n, gpu);
     println!("{key}: {ms:.2} ms/tick ({:.2}× realtime), substeps {subs:.2}, gpu wait {wait:.2} ms/tick in {waits:.1} waits", 1000.0 / 60.0 / ms);
-    for (k, name) in ["thermo", "advect", "visc", "solve", "transport", "diffuse", " assemble", " mg build", " pcg iters", "  gpu transport"].iter().enumerate() {
+    for (k, name) in ["thermo", "advect(velocity)", "visc/convective", "solve", "transport", "diffuse", " assemble", " solve prelude", " pcg iters", "  gpu transport"].iter().enumerate() {
         println!("  gas {name:>15}: {:8.2} ms/tick", super::fluid::STAGE_NS[k].load(Ordering::Relaxed) as f64 / 1e6 / n as f64);
     }
     for (k, name) in ["body->grid", "diffuse T", "grid->body", "comb solid", "comb gas"].iter().enumerate() {

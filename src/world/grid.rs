@@ -510,13 +510,17 @@ impl Grid {
         self.sim_time_s += dt as f64;
         let wet_bodies = !self.rotating_bodies.is_empty() && self.material.iter().any(|&m| is_liquid(m));
         lap(0);
+
         for _ in 0..n {
             if wet_bodies {
                 self.fill_vacuum_cells();
             }
             let before = self.body_snapshots();
             lap(1);
-            self.step_heat_and_combustion(h);
+            // Przewodzenie w każdym podkroku: raz na tick (z pełnym Δt)
+            // psuło zapłon rzędowej czwórki (accept_inline4_runs).
+            self.step_heat_conduction(h);
+            self.step_all_combustion(h);
             lap(2);
             self.step_pressure(h);
             lap(3);
@@ -555,7 +559,9 @@ impl Grid {
     /// zajęcia komórek. Normalne wygładzone po sąsiednich punktach brzegu
     /// (promień ~2 komórek), żeby schodki rastra nie udawały ruchomych ścianek.
     pub(crate) fn body_substeps_needed(&self, dt: f32) -> usize {
-        const MAX_SUBSTEPS: usize = 8;
+        // Limit podkroków (SBX_MAX_SUBSTEPS — do eksperymentów).
+        static MAX_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let max_substeps = MAX_OVERRIDE.get_or_init(|| std::env::var("SBX_MAX_SUBSTEPS").ok().and_then(|v| v.parse().ok())).unwrap_or(8);
         /// Limit dla brył bez kolizji: przy zbyt dużym kroku zamiatanie
         /// komórek przy ścianie rozsadza gaz (NaN w całym świecie).
         const MAX_SUBSTEPS_SLIDING: usize = 32;
@@ -616,7 +622,7 @@ impl Grid {
             }
         }
         let n = |v: f32| (v * dt / (BODY_MAX_SHIFT_CELLS * cs)).ceil() as usize;
-        n(v_max).clamp(1, MAX_SUBSTEPS).max(n(v_slide).min(MAX_SUBSTEPS_SLIDING))
+        n(v_max).clamp(1, max_substeps).max(n(v_slide).min(MAX_SUBSTEPS_SLIDING))
     }
 
     /// Diagnostyka dla pętli gry: (liczba aktywnych chunków, liczba
