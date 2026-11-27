@@ -4133,3 +4133,28 @@ fn profile_all_demos() {
         println!("{key:>11} {ms:9.2} {:7.2}× {subs:6.2} {wait:8.2} {waits:6.1}", 1000.0 / 60.0 / ms);
     }
 }
+
+/// Mikrobenchmark dyfuzji T: `cargo test --release bench_diffuse_temperature -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_diffuse_temperature() {
+    let mut g = demo_grid("otto");
+    for _ in 0..120 { g.step(1.0 / 60.0); }
+    g.begin_tick();
+    let n = 200;
+    let t = std::time::Instant::now();
+    for _ in 0..n { g.diffuse_temperature(1.0 / 480.0); }
+    println!("diffuse_temperature: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    let t = std::time::Instant::now();
+    for _ in 0..n { g.step_gas_combustion(1.0 / 480.0); }
+    println!("step_gas_combustion: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    let t = std::time::Instant::now();
+    for _ in 0..n { g.step_combustion(1.0 / 480.0); }
+    println!("step_combustion: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    let t = std::time::Instant::now();
+    for _ in 0..n { g.rasterize_bodies(); }
+    println!("rasterize_bodies: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+    let t = std::time::Instant::now();
+    for _ in 0..n { g.compute_body_fluid_forces(); }
+    println!("compute_body_fluid_forces: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
+}

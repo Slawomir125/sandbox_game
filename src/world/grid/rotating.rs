@@ -805,47 +805,62 @@ impl Grid {
         let mut touched = std::mem::take(&mut self.body_cells_touched);
         touched.clear();
         let n = RASTER_SAMPLES as f32;
-        for (bi, body) in self.rotating_bodies.iter().enumerate() {
-            let r = body.bounding_radius_cells.ceil() as isize + 1;
-            let (cx, cy) = (body.pos_x.round() as isize, body.pos_y.round() as isize);
-            let (rs, rc) = body.angle.sin_cos();
-            for wy in (cy - r).max(0)..=(cy + r).min(self.height as isize - 1) {
-                for wx in (cx - r).max(0)..=(cx + r).min(self.width as isize - 1) {
-                    // Środek komórki w układzie bryły; próbki przesunięte o
-                    // obrócone wektory bazy (jeden sin/cos na bryłę).
-                    let (clx, cly) = body.world_cells_to_local(wx as f32, wy as f32, cs);
-                    let count = match body.coarse_class(clx, cly, cs) {
-                        Some(true) => RASTER_SAMPLES as u32 * RASTER_SAMPLES as u32,
-                        Some(false) => 0,
-                        None => {
-                            let mut count = 0u32;
-                            for sy in 0..RASTER_SAMPLES {
-                                for sx in 0..RASTER_SAMPLES {
-                                    let dx = (sx as f32 + 0.5) / n - 0.5;
-                                    let dy = (sy as f32 + 0.5) / n - 0.5;
-                                    let lx = clx + (dx * rc + dy * rs) * cs;
-                                    let ly = cly + (-dx * rs + dy * rc) * cs;
-                                    if body.inside_smooth(lx, ly, cs) {
-                                        count += 1;
+        // Próbkowanie odcisków równolegle po bryłach (wiersze bryły też
+        // równolegle), scalanie niżej szeregowo w tej samej kolejności co
+        // dawniej — wynik identyczny.
+        let (gw, gh) = (self.width as isize, self.height as isize);
+        let footprints: Vec<Vec<(usize, u32)>> = self
+            .rotating_bodies
+            .par_iter()
+            .map(|body| {
+                let r = body.bounding_radius_cells.ceil() as isize + 1;
+                let (cx, cy) = (body.pos_x.round() as isize, body.pos_y.round() as isize);
+                let (rs, rc) = body.angle.sin_cos();
+                ((cy - r).max(0)..=(cy + r).min(gh - 1))
+                    .into_par_iter()
+                    .map(|wy| {
+                        let mut row = Vec::new();
+                        for wx in (cx - r).max(0)..=(cx + r).min(gw - 1) {
+                            let (clx, cly) = body.world_cells_to_local(wx as f32, wy as f32, cs);
+                            let count = match body.coarse_class(clx, cly, cs) {
+                                Some(true) => RASTER_SAMPLES as u32 * RASTER_SAMPLES as u32,
+                                Some(false) => 0,
+                                None => {
+                                    let mut count = 0u32;
+                                    for sy in 0..RASTER_SAMPLES {
+                                        for sx in 0..RASTER_SAMPLES {
+                                            let dx = (sx as f32 + 0.5) / n - 0.5;
+                                            let dy = (sy as f32 + 0.5) / n - 0.5;
+                                            let lx = clx + (dx * rc + dy * rs) * cs;
+                                            let ly = cly + (-dx * rs + dy * rc) * cs;
+                                            if body.inside_smooth(lx, ly, cs) {
+                                                count += 1;
+                                            }
+                                        }
                                     }
+                                    count
                                 }
+                            };
+                            if count > 0 {
+                                row.push((wy as usize * gw as usize + wx as usize, count));
                             }
-                            count
                         }
-                    };
-                    if count == 0 {
-                        continue;
-                    }
-                    let i = wy as usize * self.width + wx as usize;
-                    let f = count as f32 / (n * n);
-                    if self.body_owner[i] < 0 {
-                        touched.push(i);
-                    }
-                    if self.body_owner[i] < 0 || f > self.body_fraction[i] {
-                        self.body_owner[i] = bi as i16;
-                    }
-                    self.body_fraction[i] = (self.body_fraction[i] + f).min(1.0);
+                        row
+                    })
+                    .flatten_iter()
+                    .collect()
+            })
+            .collect();
+        for (bi, fp) in footprints.into_iter().enumerate() {
+            for (i, count) in fp {
+                let f = count as f32 / (n * n);
+                if self.body_owner[i] < 0 {
+                    touched.push(i);
                 }
+                if self.body_owner[i] < 0 || f > self.body_fraction[i] {
+                    self.body_owner[i] = bi as i16;
+                }
+                self.body_fraction[i] = (self.body_fraction[i] + f).min(1.0);
             }
         }
         for &i in &touched {

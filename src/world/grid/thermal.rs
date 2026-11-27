@@ -106,6 +106,20 @@ impl Grid {
         }
     }
 
+    /// (pojemność, przewodność, temperatura wrzenia lub NaN) — jak
+    /// `cell_heat_capacity` + `cell_conductivity` + `liquid_boiling_point`,
+    /// ale dla gazu jedno przejście po gatunkach.
+    fn cell_thermal_props(&self, i: usize) -> (f64, f64, f64) {
+        if !self.rotating_body_mask[i] && properties(self.material[i]).is_gas {
+            let v = combustion::CELL_VOLUME_M3 as f64;
+            let t = self.temperature[i] as f64;
+            let (cv, cp_vol) = species::heat_capacities(&self.gas[i], t);
+            let nu_t = if self.process_mask[i] { self.pressure_scratch.nu_t[i] as f64 } else { 0.0 };
+            return ((cv * v).max(1e-6), air_conductivity(t) + cp_vol * nu_t / TURBULENT_PRANDTL, f64::NAN);
+        }
+        (self.cell_heat_capacity(i), self.cell_conductivity(i), self.liquid_boiling_point(i).unwrap_or(f64::NAN))
+    }
+
     /// Temperatura wrzenia cieczy w komórce pod ciśnieniem otoczenia wiersza
     /// (do przełączenia na współczynnik wrzenia).
     fn liquid_boiling_point(&self, i: usize) -> Option<f64> {
@@ -140,7 +154,7 @@ impl Grid {
                         || (y > 0 && this.process_mask[i - w])
                         || (y + 1 < h && this.process_mask[i + w]);
                     if near {
-                        *pr = (this.cell_heat_capacity(i), this.cell_conductivity(i), this.liquid_boiling_point(i).unwrap_or(f64::NAN));
+                        *pr = this.cell_thermal_props(i);
                     }
                 }
             });

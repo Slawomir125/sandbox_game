@@ -238,6 +238,27 @@ pub fn energy_coefficients(g: &GasState) -> (f64, f64) {
     (a, b)
 }
 
+/// (cv, cp) na m³ w jednym przejściu po gatunkach — te same wyniki co
+/// `heat_capacity_cv` / `heat_capacity_cp` (ta sama kolejność sumowania).
+pub fn heat_capacities(g: &GasState, temperature_k: f64) -> (f64, f64) {
+    let (mut a, mut b, mut n) = (0.0f64, 0.0f64, 0.0f64);
+    for s in ALL_SPECIES {
+        let p = props(s);
+        let rho = g[s as usize] as f64;
+        if !p.particulate {
+            n += rho / p.molar_mass;
+        }
+        if rho == 0.0 {
+            continue;
+        }
+        let r_spec = if p.particulate { 0.0 } else { R_UNIVERSAL / p.molar_mass };
+        a += rho * (p.cp_a - r_spec);
+        b += rho * p.cp_b * 0.5;
+    }
+    let cv = a + 2.0 * b * temperature_k;
+    (cv, cv + n * R_UNIVERSAL)
+}
+
 /// Energia wewnętrzna na m³ [J/m³] (zero przy T=0 K).
 pub fn internal_energy(g: &GasState, temperature_k: f64) -> f64 {
     let (a, b) = energy_coefficients(g);
