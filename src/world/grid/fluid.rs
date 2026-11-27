@@ -87,8 +87,6 @@ pub(crate) struct PressureScratch {
     /// Geometria komórek dla GPU (φ_old, φ, otwarta, przetwarzana) —
     /// budowana raz na podkrok (prędkości i transport).
     gpu_cell: Vec<[f32; 4]>,
-    /// Wynik transportu z karty (trwały bufor — bez alokacji co podkrok).
-    gpu_out: Vec<f32>,
     /// Etap prędkości i człon konwekcyjny zostały na karcie — face_u/face_v
     /// i ν_t na CPU są nieaktualne do odczytu transportu (albo
     /// `read_velocity`, gdy solve wraca na CPU).
@@ -157,7 +155,6 @@ impl PressureScratch {
     pub(super) fn new(n: usize) -> Self {
         Self {
             gpu_cell: Vec::new(),
-            gpu_out: Vec::new(),
             faces_on_gpu: false,
             p_star: vec![0.0; n],
             rho_tot: vec![0.0; n],
@@ -516,9 +513,13 @@ impl Grid {
             g.transport.invalidate_sync();
         }
         self.compute_open_and_thermo(ya, yb);
+        let gpu_velocity = self.gpu.is_some() && (yb - ya) * w >= GPU_MIN_CELLS;
+        if !gpu_velocity {
+            self.compute_thermo(ya, yb);
+        }
         lap(0);
         self.save_prev_face_velocities();
-        if let Some(gpu) = self.gpu.as_mut().filter(|_| (yb - ya) * w >= GPU_MIN_CELLS) {
+        if let Some(gpu) = self.gpu.as_mut().filter(|_| gpu_velocity) {
             // Adwekcja, lepkość + grawitacja i ścianki na karcie (ten sam schemat).
             let ps = &mut self.pressure_scratch;
             let (og, pm) = (&self.open_gas_scratch, &self.process_mask);
@@ -591,6 +592,14 @@ impl Grid {
                 let i = r0 + k;
                 *o = pm[i] && properties(material[i]).is_gas && phi[i] >= PHI_MIN;
             });
+        let _ = (r0, r1);
+    }
+
+    /// p*, ρ (równanie stanu) dla wierszy [ya, yb) — tylko na ścieżkach CPU
+    /// (na GPU liczy je karta przy składaniu układu).
+    fn compute_thermo(&mut self, ya: usize, yb: usize) {
+        let w = self.width;
+        let (r0, r1) = (ya * w, yb * w);
         let open = &self.open_gas_scratch;
         let gas = &self.gas;
         let temperature = &self.temperature;
@@ -1193,6 +1202,7 @@ impl Grid {
             if let Some(g) = self.gpu.as_mut() {
                 g.transport.read_velocity(w, h, y0, y1, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
             }
+            self.compute_thermo(y0.saturating_sub(2), (y1 + 2).min(h));
             self.apply_convective_acceleration(dt, y0, y1);
         }
         self.pressure_scratch.gpu_q_fresh = false;
@@ -1930,6 +1940,7 @@ impl Grid {
 
         // Podkroki wg CFL.
         let (pm, og, fu_all, fv_all) = (&self.process_mask, &self.open_gas_scratch, &self.face_u, &self.face_v);
+        let cpu_max = || {
         let max_u = (y0..y1)
             .into_par_iter()
             .map(|y| {
@@ -1948,7 +1959,10 @@ impl Grid {
                     .fold(0.0f32, f32::max)
             })
             .reduce(|| 0.0, f32::max);
-        let max_vel = self.pressure_scratch.gpu_corrected.unwrap_or(max_u.max(max_v));
+        max_u.max(max_v)
+        };
+        // Na GPU największą prędkość po korekcie podaje karta.
+        let max_vel = self.pressure_scratch.gpu_corrected.unwrap_or_else(cpu_max);
         // Transport z jednakowymi podkrokami dla wszystkich ścianek (CFL ≤
         // TRANSPORT_CFL). Próby wielotempowe (wolne ścianki raz na krok,
         // szybkie w podkrokach) zachowywały masę, ale strumień wolnej ścianki
@@ -2000,7 +2014,6 @@ impl Grid {
         // gatunków na karcie (ten sam schemat), wynik wprost do siatki.
         if gpu_path {
             let mut cell = std::mem::take(&mut self.pressure_scratch.gpu_cell);
-            let mut out = std::mem::take(&mut self.pressure_scratch.gpu_out);
             let ps = &self.pressure_scratch;
             let (gas, temperature, og, pm) = (&self.gas, &self.temperature, &self.open_gas_scratch, &self.process_mask);
             if cell.len() != w * h {
@@ -2042,7 +2055,6 @@ impl Grid {
                 ratio,
                 present: present_mask,
             };
-            out.resize(w * h * crate::simulation::gpu_transport::NO, 0.0);
             let mut t = std::time::Instant::now();
             // Ścianki poprawione na karcie wracają razem z wynikiem transportu
             // (wprost do face_u/face_v — `inp` ich wtedy nie pożycza).
@@ -2051,49 +2063,57 @@ impl Grid {
             // ν_t z etapu prędkości wraca razem z wynikiem (gdy nie był
             // doczytany wcześniej).
             let mut nu_t = std::mem::take(&mut self.pressure_scratch.nu_t);
-            let nut_out = std::mem::take(&mut self.pressure_scratch.faces_on_gpu).then_some((&mut nu_t[..], y0, y1));
-            if gpu_solved {
-                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, Some((&mut fu_new[..], &mut fv_new[..])), nut_out);
-            } else {
-                let inp = crate::simulation::gpu_transport::TransportInput { fu: &fu_new, fv: &fv_new, ..inp };
-                self.gpu.as_mut().unwrap().transport.run(&inp, &mut out, None, nut_out);
+            let want_nut = std::mem::take(&mut self.pressure_scratch.faces_on_gpu);
+            {
+                let tr = &mut self.gpu.as_mut().unwrap().transport;
+                if gpu_solved {
+                    tr.submit(&inp, true, want_nut);
+                } else {
+                    let inp = crate::simulation::gpu_transport::TransportInput { fu: &fu_new, fv: &fv_new, ..inp };
+                    tr.submit(&inp, false, want_nut);
+                }
             }
-            self.pressure_scratch.nu_t = nu_t;
-            self.face_u = fu_new;
-            self.face_v = fv_new;
-            stage_add(9, &mut t);
-            // Zapis jak na CPU: komórki otwarte (⇒ przetwarzane) w wierszach.
+            // Zapis jak na CPU (komórki otwarte ⇒ przetwarzane, w wierszach)
+            // wprost ze zmapowanego bufora odczytu.
             let ps = &self.pressure_scratch;
             let og = &self.open_gas_scratch;
             let rows = ys * w..ye * w;
             const NOUT: usize = crate::simulation::gpu_transport::NO;
-            self.gas[rows.clone()]
-                .par_chunks_mut(w)
-                .zip(self.temperature[rows.clone()].par_chunks_mut(w))
-                .zip(self.pressure[rows.clone()].par_chunks_mut(w))
-                .zip(self.phi_prev[rows.clone()].par_chunks_mut(w))
-                .zip(self.pressure_peak[rows.clone()].par_chunks_mut(w))
-                .zip(self.pressure_solved[rows].par_chunks_mut(w))
-                .enumerate()
-                .for_each(|(ly, (((((g_row, t_row), p_row), phi_row), peak_row), solved_row))| {
-                    let y = ys + ly;
-                    for x in 0..w {
-                        let i = y * w + x;
-                        if !og[i] {
-                            continue;
+            let (gas, temperature, pressure, phi_prev, peak, solved) = (&mut self.gas, &mut self.temperature, &mut self.pressure, &mut self.phi_prev, &mut self.pressure_peak, &mut self.pressure_solved);
+            let faces_out = gpu_solved.then_some((&mut fu_new[..], &mut fv_new[..]));
+            let nut_out = want_nut.then_some((&mut nu_t[..], y0, y1));
+            self.gpu.as_mut().unwrap().transport.finish(og, ys, ye, faces_out, nut_out, |out| {
+                gas[rows.clone()]
+                    .par_chunks_mut(w)
+                    .zip(temperature[rows.clone()].par_chunks_mut(w))
+                    .zip(pressure[rows.clone()].par_chunks_mut(w))
+                    .zip(phi_prev[rows.clone()].par_chunks_mut(w))
+                    .zip(peak[rows.clone()].par_chunks_mut(w))
+                    .zip(solved[rows].par_chunks_mut(w))
+                    .enumerate()
+                    .for_each(|(ly, (((((g_row, t_row), p_row), phi_row), peak_row), solved_row))| {
+                        let y = ys + ly;
+                        for x in 0..w {
+                            let i = y * w + x;
+                            if !og[i] {
+                                continue;
+                            }
+                            let o = &out[i * NOUT..(i + 1) * NOUT];
+                            g_row[x].copy_from_slice(&o[..NS]);
+                            t_row[x] = o[NS];
+                            p_row[x] = o[NS + 1];
+                            phi_row[x] = ps.phi[i];
+                            let p_solved = o[NS + 2];
+                            peak_row[x] = peak_row[x].max(p_solved);
+                            solved_row[x] = if ps.unknown[i] { p_solved } else { o[NS + 1] };
                         }
-                        let o = &out[i * NOUT..(i + 1) * NOUT];
-                        g_row[x].copy_from_slice(&o[..NS]);
-                        t_row[x] = o[NS];
-                        p_row[x] = o[NS + 1];
-                        phi_row[x] = ps.phi[i];
-                        let p_solved = o[NS + 2];
-                        peak_row[x] = peak_row[x].max(p_solved);
-                        solved_row[x] = if ps.unknown[i] { p_solved } else { o[NS + 1] };
-                    }
-                });
+                    });
+            });
+            self.pressure_scratch.nu_t = nu_t;
+            self.face_u = fu_new;
+            self.face_v = fv_new;
+            stage_add(9, &mut t);
             self.pressure_scratch.diffused_on_gpu = true;
-            self.pressure_scratch.gpu_out = out;
             self.pressure_scratch.gpu_cell = cell;
             return;
         }

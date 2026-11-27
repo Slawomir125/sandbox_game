@@ -97,6 +97,9 @@ pub struct GpuTransport {
     /// `velocity` właśnie wysłał delty, a stan CPU (gaz, T, geometria) się
     /// od tego czasu nie zmienił — `run` pomija ponowne porównanie.
     synced: bool,
+    /// Wysłany transport czekający na odczyt: (w, h, bajty, przesunięcie ν_t, kanał mapowania).
+    #[allow(clippy::type_complexity)]
+    pending: Option<(usize, usize, u64, u64, Arc<std::sync::atomic::AtomicU32>)>,
 }
 
 /// Wejście jednego wywołania transportu (z pracą ciśnienia i dyfuzją).
@@ -193,7 +196,7 @@ impl GpuTransport {
         }
         let spec = device.create_buffer(&wgpu::BufferDescriptor { label: Some("t spec"), size: 12 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         queue.write_buffer(&spec, 0, bytemuck::cast_slice(&tab));
-        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, advect_faces, nu_smag, visc_walls, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new(), synced: false }
+        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, advect_faces, nu_smag, visc_walls, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new(), synced: false, pending: None }
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
@@ -492,12 +495,13 @@ impl GpuTransport {
         b.staging.unmap();
     }
 
-    /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków.
-    /// Wynik AoS `out` (w·h·NO): gatunki, T, p — ważny dla komórek otwartych
-    /// w wierszach [ys, ye).
-    pub fn run(&mut self, inp: &TransportInput, out: &mut [f32], faces_out: Option<(&mut [f32], &mut [f32])>, nut_out: Option<(&mut [f32], usize, usize)>) {
+    /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków —
+    /// wysyłane przez `submit`, wynik (AoS w·h·NO: gatunki, T, p, p po
+    /// rozwiązaniu — dla komórek otwartych w wierszach [ys, ye)) przez `finish`.
+    /// Pierwsza połowa:: delty, podkroki transportu i kopia wyniku do
+    /// bufora odczytu (mapowanie zlecone).
+    pub fn submit(&mut self, inp: &TransportInput, want_faces: bool, want_nut: bool) {
         let (w, h) = (inp.w, inp.h);
-        assert_eq!(out.len(), w * h * NO);
         self.ensure(w, h);
         // Różnice względem stanu na karcie (CPU zmienia zwykle kilka-kilkanaście
         // procent komórek między krokami — reszta już tam jest).
@@ -584,7 +588,7 @@ impl GpuTransport {
         let bytes = (w * h * NO * 4) as u64;
         enc.copy_buffer_to_buffer(&b.outb, 0, &b.staging, 0, bytes);
         let (nub, nvb) = (((w + 1) * h * 4) as u64, (w * (h + 1) * 4) as u64);
-        let mut total = if faces_out.is_some() {
+        let mut total = if want_faces {
             enc.copy_buffer_to_buffer(&b.fu, 0, &b.staging, bytes, nub);
             enc.copy_buffer_to_buffer(&b.fv, 0, &b.staging, bytes + nub, nvb);
             bytes + nub + nvb
@@ -592,22 +596,36 @@ impl GpuTransport {
             bytes
         };
         let nut_at = total;
-        if nut_out.is_some() {
+        if want_nut {
             let ncb = (w * h * 4) as u64;
             enc.copy_buffer_to_buffer(&b.nut, 0, &b.staging, total, ncb);
             total += ncb;
         }
         self.queue.submit(Some(enc.finish()));
         let slice = b.staging.slice(..total);
-        let (tx, rx) = std::sync::mpsc::channel();
+        // Stan mapowania: 0 — w toku, 1 — gotowe, 2 — błąd.
+        let st = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let st2 = st.clone();
         slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
+            st2.store(if r.is_ok() { 1 } else { 2 }, std::sync::atomic::Ordering::Release);
         });
+        self.pending = Some((w, h, total, nut_at, st));
+    }
+
+    /// Druga połowa: czeka na wynik i oddaje go (`consume` dostaje
+    /// AoS w·h·NO wprost ze zmapowanego bufora), ścianki i ν_t do wyjść,
+    /// kopia CPU stanu na karcie.
+    #[allow(clippy::type_complexity)]
+    pub fn finish(&mut self, open: &[bool], ys: usize, ye: usize, faces_out: Option<(&mut [f32], &mut [f32])>, nut_out: Option<(&mut [f32], usize, usize)>, consume: impl FnOnce(&[f32])) {
+        let Some((w, h, total, nut_at, st)) = self.pending.take() else { return };
+        let b = self.bufs.as_ref().unwrap();
+        let slice = b.staging.slice(..total);
         super::gpu_fluid::wait_gpu_at(&self.device, 2);
-        if matches!(rx.recv(), Ok(Ok(()))) {
+        if st.load(std::sync::atomic::Ordering::Acquire) == 1 {
             let data = slice.get_mapped_range();
             let all: &[f32] = bytemuck::cast_slice(&data);
-            out.par_chunks_mut(64 * 1024).zip(all[..w * h * NO].par_chunks(64 * 1024)).for_each(|(o, a)| o.copy_from_slice(a));
+            let res = &all[..w * h * NO];
+            consume(res);
             if let Some((fu, fv)) = faces_out {
                 let o = w * h * NO;
                 fu.copy_from_slice(&all[o..o + (w + 1) * h]);
@@ -620,15 +638,14 @@ impl GpuTransport {
                 let ye = (y1 + 1).min(h);
                 nu_t[ys * w..ye * w].copy_from_slice(&all[o + ys * w..o + ye * w]);
             }
+            // Kopia CPU tego, co store_back zostawił na karcie.
+            self.mirror_gas[ys * w * NQ..ye * w * NQ].par_chunks_mut(NQ).enumerate().for_each(|(k, m)| {
+                let i = ys * w + k;
+                if open[i] {
+                    m.copy_from_slice(&res[i * NO..i * NO + NQ]);
+                }
+            });
         }
         b.staging.unmap();
-        // Kopia CPU tego, co store_back zostawił na karcie.
-        let (ys, ye) = (inp.ys, inp.ye);
-        self.mirror_gas[ys * w * NQ..ye * w * NQ].par_chunks_mut(NQ).enumerate().for_each(|(k, m)| {
-            let i = ys * w + k;
-            if open[i] {
-                m.copy_from_slice(&out[i * NO..i * NO + NQ]);
-            }
-        });
     }
 }
