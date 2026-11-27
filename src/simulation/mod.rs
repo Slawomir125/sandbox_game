@@ -8,6 +8,7 @@ pub mod gpu_pcg;
 pub mod gpu_pressure;
 pub mod gpu_refine;
 pub mod gpu_transport;
+pub mod mg_lab;
 pub mod multigrid;
 pub mod pressure;
 pub mod program;

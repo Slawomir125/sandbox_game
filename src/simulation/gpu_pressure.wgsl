@@ -47,6 +47,10 @@ struct P {
 // Mianownik członu konwekcyjnego ścianek (≥ 1): [ściany u | ściany v],
 // jak `PressureScratch::f_u/f_v` na CPU.
 @group(0) @binding(19) var<storage, read> ffac: array<f32>;
+// PCG w f64 (ciągły, bez rund poprawiania): [s | a] po n (indeks globalny).
+@group(0) @binding(20) var<storage, read_write> cgv: array<f64>;
+// x poziomu 0 prekondycjonera (wynik V-cyklu w f32, indeks lokalny).
+@group(0) @binding(21) var<storage, read_write> zx: array<f32>;
 
 const RELATIVE_RESIDUAL: f64 = 1e-9;
 const CELL_RELATIVE_RESIDUAL: f64 = 1e-6;
@@ -463,4 +467,147 @@ fn fill_aux(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= n_cells()) { return; }
     aux[i] = vec2<f32>(f32(p_new(i)), nut[i]);
+}
+
+
+// ── PCG w f64 z prekondycjonerem MG w f32 ─────────────────────────────────
+// Wektory q, r, s, a w f64 i macierz f64 (`asm_`), V-cykl (gpu_pcg) w f32:
+// jeden przebieg CG do tolerancji, bez restartów rund poprawiania (te
+// traciły ~1/3 iteracji: restart Krylowa i błąd macierzy w f32).
+const S_DENOM: u32 = 8u;
+const S_RZ: u32 = 9u;
+const S_RZNEW: u32 = 10u;
+
+fn nl_cells() -> u32 { return p.wl * p.hl; }
+fn l_groups() -> u32 { return (nl_cells() + WG - 1u) / WG; }
+
+fn reduce_part_sum(lid: u32, wid: u32, v: f64) {
+    red[lid] = v;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid < st) { red[lid] = red[lid] + red[lid + st]; }
+        workgroupBarrier();
+    }
+    if (lid == 0u) { part[wid] = red[0]; }
+}
+
+fn reduce_final_sum(lid: u32) -> f64 {
+    var m = f64(0.0);
+    for (var k = lid; k < l_groups(); k += WG) { m = m + part[k]; }
+    red[lid] = m;
+    workgroupBarrier();
+    for (var st = WG / 2u; st > 0u; st >>= 1u) {
+        if (lid < st) { red[lid] = red[lid] + red[lid + st]; }
+        workgroupBarrier();
+    }
+    return red[0];
+}
+
+fn z_at(k: u32, i: u32) -> f64 {
+    if (!unk_i(i)) { return f64(0.0); }
+    return f64(zx[k]);
+}
+
+// Wejście V-cyklu: b₀ = r (f32), x₀ = 0.
+@compute @workgroup_size(256)
+fn cg_start(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= nl_cells()) { return; }
+    let i = global_of(k);
+    e[k] = select(0.0, f32(r[i]), unk_i(i));
+    zx[k] = 0.0;
+}
+
+// Suma częściowa r·z.
+@compute @workgroup_size(256)
+fn cg_zr_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let k = gid.x;
+    var v = f64(0.0);
+    if (k < nl_cells()) {
+        let i = global_of(k);
+        v = r[i] * z_at(k, i);
+    }
+    reduce_part_sum(lid.x, wid.x, v);
+}
+
+// rz poprzednie ← rz nowe, rz nowe ← Σ.
+@compute @workgroup_size(256)
+fn cg_fin_rz(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = reduce_final_sum(lid.x);
+    if (lid.x == 0u) {
+        scal[S_RZ] = scal[S_RZNEW];
+        scal[S_RZNEW] = t;
+    }
+}
+
+// s = z (pierwszy kierunek).
+@compute @workgroup_size(256)
+fn cg_init_s(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= nl_cells()) { return; }
+    let i = global_of(k);
+    cgv[i] = z_at(k, i);
+}
+
+// a = A·s (sąsiedzi w prostokącie i wierszach niewiadomych), suma s·a.
+@compute @workgroup_size(256)
+fn cg_matvec_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
+    let k = gid.x;
+    var dotv = f64(0.0);
+    if (k < nl_cells()) {
+        let i = global_of(k);
+        let n = n_cells();
+        var v = f64(0.0);
+        if (unk_i(i)) {
+            let lx = k % p.wl;
+            let ly = k / p.wl;
+            let x = i % p.w;
+            let y = i / p.w;
+            v = asm_[i] * cgv[i];
+            if (x + 1u < p.w && lx + 1u < p.wl) { v = v + asm_[n + i] * cgv[i + 1u]; }
+            if (x > 0u && lx > 0u) { v = v + asm_[n + i - 1u] * cgv[i - 1u]; }
+            if (y + 1u < p.y1 && ly + 1u < p.hl) { v = v + asm_[2u * n + i] * cgv[i + p.w]; }
+            if (y > p.y0 && ly > 0u) { v = v + asm_[2u * n + i - p.w] * cgv[i - p.w]; }
+            dotv = cgv[i] * v;
+        }
+        cgv[n + i] = v;
+    }
+    reduce_part_sum(lid.x, wid.x, dotv);
+}
+
+@compute @workgroup_size(256)
+fn cg_fin_denom(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let t = reduce_final_sum(lid.x);
+    if (lid.x == 0u) { scal[S_DENOM] = t; }
+}
+
+// q += α s, r −= α a; wejście V-cyklu z nowej reszty.
+@compute @workgroup_size(256)
+fn cg_update(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= nl_cells()) { return; }
+    let i = global_of(k);
+    let den = scal[S_DENOM];
+    var alpha = f64(0.0);
+    if (den > f64(0.0)) { alpha = scal[S_RZNEW] / den; }
+    if (unk_i(i)) {
+        q[i] = q[i] + alpha * cgv[i];
+        r[i] = r[i] - alpha * cgv[n_cells() + i];
+        e[k] = f32(r[i]);
+    } else {
+        e[k] = 0.0;
+    }
+    zx[k] = 0.0;
+}
+
+// s = z + β s.
+@compute @workgroup_size(256)
+fn cg_update_s(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= nl_cells()) { return; }
+    let i = global_of(k);
+    let rz = scal[S_RZ];
+    var beta = f64(0.0);
+    if (rz != f64(0.0)) { beta = scal[S_RZNEW] / rz; }
+    cgv[i] = z_at(k, i) + beta * cgv[i];
 }

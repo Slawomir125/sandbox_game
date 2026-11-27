@@ -68,6 +68,12 @@ const GPU_RATE: f64 = 0.47;
 /// Zakładane tempo zbieżności MG-PCG w f32 na karcie (pomiar ~0,31/iterację;
 /// 0,36 — najmniej iteracji + rund w scenie Otto).
 const GPU_RESIDENT_RATE: f64 = 0.36;
+/// Zakładane tempo ciągłego PCG w f64 z dwuliniowym MG (~0,22 w `mg_lab`).
+const GPU_CG_RATE: f64 = 0.25;
+/// Najmniej iteracji w partii kontynuacji ciągłego PCG.
+const GPU_CG_MIN_ITERS_LATER: f64 = 2.0;
+/// Najmniej iteracji w rundzie poprawiania po pierwszej.
+const GPU_MIN_ITERS_LATER: f64 = 6.0;
 /// Najmniejsza względna redukcja reszty osiągalna w jednej rundzie f32.
 const F32_ROUND_FLOOR: f64 = 3e-7;
 const PRESSURE_MAX_ITERATIONS: usize = 600;
@@ -222,6 +228,23 @@ fn minmod(a: f32, b: f32) -> f32 {
 /// Profilowanie etapów kroku gazu [ns]: thermo, advect, visc, solve, transport, diffuse.
 pub(crate) static STAGE_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 /// Statystyka ścieżki GPU: (rozwiązania, rundy, iteracje).
+/// Układ ciśnienia (prostokąt niewiadomych) przechwycony do eksperymentów
+/// z prekondycjonerem: A x = extra·x + Σ k (x − x_sąsiada), prawa strona r,
+/// wagi tolerancji wt (zbieżność: max |r|·wt ≤ 1).
+#[allow(dead_code)]
+pub(crate) struct CapturedSystem {
+    pub w: usize,
+    pub h: usize,
+    pub unk: Vec<bool>,
+    pub extra: Vec<f64>,
+    pub kx: Vec<f64>,
+    pub ky: Vec<f64>,
+    pub r: Vec<f64>,
+    pub wt: Vec<f64>,
+}
+pub(crate) static MG_CAPTURE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static MG_CAPTURE: std::sync::Mutex<Vec<CapturedSystem>> = std::sync::Mutex::new(Vec::new());
+
 /// Transport: liczba wywołań i suma podkroków CFL (profilowanie).
 pub(crate) static SOLVE_STATS_T: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 pub(crate) static SOLVE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
@@ -1313,6 +1336,27 @@ impl Grid {
                     }
                 });
         }
+        if MG_CAPTURE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            // Układ do eksperymentów z prekondycjonerem (testy).
+            let mut r = vec![0.0f64; nl];
+            let mut wt = vec![0.0f64; nl];
+            for y in by0..by1 {
+                for x in bx0..bx1 {
+                    r[(y - by0) * wl + x - bx0] = ps.r[y * w + x];
+                    wt[(y - by0) * wl + x - bx0] = ps.wt[y * w + x];
+                }
+            }
+            MG_CAPTURE.lock().unwrap().push(CapturedSystem {
+                w: wl,
+                h: hl,
+                unk: ps.mg_unk[..nl].to_vec(),
+                extra: ps.mg_extra[..nl].to_vec(),
+                kx: ps.mg_kx[..nl].to_vec(),
+                ky: ps.mg_ky[..nl].to_vec(),
+                r,
+                wt,
+            });
+        }
         // Na GPU hierarchię buduje karta z samego poziomu 0.
         let gpu_path = nl >= GPU_MIN_CELLS && self.gpu.is_some();
         if !gpu_path {
@@ -1355,7 +1399,7 @@ impl Grid {
                             outside = outside.max(ps.r[i].abs() * ps.wt[i]);
                         }
                     }
-                    pcg.set_matrix_fine(wl, hl, &ps.mg_unk[..nl], &ps.mg_extra[..nl], &ps.mg_kx[..nl], &ps.mg_ky[..nl], crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+                    pcg.set_matrix_fine(wl, hl, &ps.mg_unk[..nl], &ps.mg_extra[..nl], &ps.mg_kx[..nl], &ps.mg_ky[..nl], crate::simulation::gpu_pcg::COARSE_SCALE);
                     refine.upload(pcg, wl, hl, &a0, &axl, &ayl, &rl, &wl_, &ps.mg_unk[..nl]);
                     let mut max_r = weighted_max(ps);
                     let (mut iters, mut rounds) = (0usize, 0usize);
@@ -1416,7 +1460,7 @@ impl Grid {
                     prev = Some((max_r, inner));
                     rounds += 1;
                     if round == 0 {
-                        gpu.set_matrix_fine(wl, hl, &ps.mg_unk[..nl], &ps.mg_extra[..nl], &ps.mg_kx[..nl], &ps.mg_ky[..nl], crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+                        gpu.set_matrix_fine(wl, hl, &ps.mg_unk[..nl], &ps.mg_extra[..nl], &ps.mg_kx[..nl], &ps.mg_ky[..nl], crate::simulation::gpu_pcg::COARSE_SCALE);
                     }
                     let e = gpu.solve_rhs(&ps.mg_r[..nl], inner);
                     for i in r0..r1 {
@@ -1560,9 +1604,15 @@ impl Grid {
         // zejdzie poniżej ~3e-7 względnie (precyzja) — dalsze iteracje w tej
         // rundzie nic nie dają, resztę robi następna runda poprawiania f64.
         static TUNE: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
+        // Ciągły PCG w f64 (domyślnie): bez podłogi f32, kolejne partie krótkie.
+        let cg = std::env::var_os("SBX_GPU_ROUNDS").is_none();
         let (rate0, f32_floor) = *TUNE.get_or_init(|| {
             let e = |n: &str, d: f64| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-            (e("SBX_GPU_RATE", GPU_RESIDENT_RATE), e("SBX_F32_FLOOR", F32_ROUND_FLOOR))
+            if cg {
+                (e("SBX_GPU_RATE", GPU_CG_RATE), e("SBX_F32_FLOOR", 1e-12))
+            } else {
+                (e("SBX_GPU_RATE", GPU_RESIDENT_RATE), e("SBX_F32_FLOOR", F32_ROUND_FLOOR))
+            }
         });
         let mut rate = rate0;
         let mut prev: Option<(f64, usize)> = None;
@@ -1574,12 +1624,12 @@ impl Grid {
                 rate = (max_r / r_before).powf(1.0 / it as f64).clamp(0.2, 0.9);
             }
             let ratio = (0.5 / max_r).clamp(f32_floor, 1.0);
-            let min_it = if round == 0 { 2.0 } else { 6.0 };
-            static CAPS: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
-            let (cap0, cap) = *CAPS.get_or_init(|| {
+            static CAPS: std::sync::OnceLock<(f64, f64, f64)> = std::sync::OnceLock::new();
+            let (cap0, cap, min_n) = *CAPS.get_or_init(|| {
                 let e = |n: &str, d: f64| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-                (e("SBX_R0_MAX", 24.0), e("SBX_RN_MAX", 24.0))
+                (e("SBX_R0_MAX", if cg { 32.0 } else { 24.0 }), e("SBX_RN_MAX", 24.0), e("SBX_MIN_IT_N", if cg { GPU_CG_MIN_ITERS_LATER } else { GPU_MIN_ITERS_LATER }))
             });
+            let min_it = if round == 0 { 2.0 } else { min_n };
             let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, if round == 0 { cap0 } else { cap }) as usize;
             if std::env::var_os("SBX_TRACE_PCG").is_some() {
                 eprintln!("pcg round {round} wmax {max_r:.3e} rate {rate:.3} inner {inner}");

@@ -22,6 +22,11 @@ const TAIL_CELLS: usize = 512;
 /// Przebiegi red-black na poziomach ogona (przed i po korekcie).
 const TAIL_SWEEPS: u32 = 4;
 const WG: u32 = 256;
+/// Grube ścianki = FACE_SCALE · suma drobnych (pasuje do dwuliniowego
+/// przedłużenia; dobrane na układach ze scen silników, `mg_lab`).
+const FACE_SCALE: f32 = 0.4;
+/// Mnożnik korekty z grubej siatki (przy dwuliniowym P ≈ 1).
+pub const COARSE_SCALE: f32 = 1.0;
 
 /// Nadpisanie stałej strojenia ze zmiennej środowiska (eksperymenty).
 fn tune(name: &str, default: f32) -> f32 {
@@ -45,7 +50,8 @@ struct Params {
     scale: f32,
     slot: u32,
     sweeps: u32,
-    pad: u32,
+    /// Skala grubych ścianek (budowa hierarchii).
+    fscale: f32,
 }
 
 #[repr(C)]
@@ -72,6 +78,7 @@ struct Pipes {
     tail: wgpu::ComputePipeline,
     coarsen: wgpu::ComputePipeline,
     diag: wgpu::ComputePipeline,
+    links: wgpu::ComputePipeline,
     pre: wgpu::ComputePipeline,
     post: wgpu::ComputePipeline,
     post_first: wgpu::ComputePipeline,
@@ -189,6 +196,7 @@ impl GpuPcg {
             tail: mk("mg_tail"),
             coarsen: mk("mg_coarsen"),
             diag: mk("mg_diag"),
+            links: mk("mg_links"),
             pre: mk("pre_precond"),
             post: mk("post_precond"),
             post_first: mk("post_precond_first"),
@@ -300,12 +308,31 @@ impl GpuPcg {
         let total = self.layout(&dims, coarse_scale);
         let b = self.bufs.as_ref().unwrap();
         let mut coef: Vec<Coef> = Vec::with_capacity(total);
-        for l in levels {
+        // Hierarchia z CPU ma pełne sumy ścianek; na karcie grube ścianki są
+        // skalowane (FACE_SCALE na poziom) — przekątne przeliczone.
+        let face_scale = tune("SBX_FSCALE", FACE_SCALE);
+        for (li, l) in levels.iter().enumerate() {
+            let fs = face_scale.powi(li as i32);
             for i in 0..l.w * l.h {
-                coef.push(Coef { kx: l.kx[i], ky: l.ky[i], diag: l.diag[i], unk: if l.unk[i] { 1.0 } else { 0.0 } });
+                let (x, y) = (i % l.w, i / l.w);
+                let mut inc = l.kx[i] + l.ky[i];
+                if x > 0 {
+                    inc += l.kx[i - 1];
+                }
+                if y > 0 {
+                    inc += l.ky[i - l.w];
+                }
+                let diag = if l.unk[i] { l.diag[i] - inc + fs * inc } else { l.diag[i] };
+                coef.push(Coef { kx: fs * l.kx[i], ky: fs * l.ky[i], diag, unk: if l.unk[i] { 1.0 } else { 0.0 } });
             }
         }
         self.queue.write_buffer(&b.coef, 0, bytemuck::cast_slice(&coef));
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mg links") });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("mg links"), timestamp_writes: None });
+            self.encode_links(&mut pass);
+        }
+        self.queue.submit(Some(enc.finish()));
     }
 
     /// Jak `set_matrix`, ale z samego poziomu 0 (agregacja Galerkina 2×2
@@ -361,14 +388,28 @@ impl GpuPcg {
                 pass.set_bind_group(0, &b.bind, &[(4 * l) as u32 * stride]);
                 pass.dispatch_workgroups(groups(m.sizes[l]).max(1), 1, 1);
             }
+            self.encode_links(&mut pass);
         }
         self.queue.submit(Some(enc.finish()));
+    }
+
+    /// Bity połączeń dla przedłużenia dwuliniowego (po zbudowaniu grubych poziomów).
+    fn encode_links<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        let b = self.bufs.as_ref().unwrap();
+        let m = self.matrix.as_ref().unwrap();
+        let stride = self.param_stride as u32;
+        pass.set_pipeline(&self.pipes.links);
+        for l in 0..m.sizes.len() - 1 {
+            pass.set_bind_group(0, &b.bind, &[(m.restrict_base + l) as u32 * stride]);
+            pass.dispatch_workgroups((m.sizes[l] as u32).div_ceil(WG).max(1), 1, 1);
+        }
     }
 
     /// Bloki parametrów i opis hierarchii dla poziomów o wymiarach `dims`;
     /// zwraca łączną liczbę komórek wszystkich poziomów.
     fn layout(&mut self, dims: &[(usize, usize)], coarse_scale: f32) -> usize {
         let coarse_scale = tune("SBX_CCS", coarse_scale);
+        let face_scale = tune("SBX_FSCALE", FACE_SCALE);
         let block_sweeps = tune("SBX_BLOCK_SWEEPS", BLOCK_SWEEPS as f32) as u32;
         let coarse_sweeps = tune("SBX_COARSE_SWEEPS", COARSE_SWEEPS as f32) as u32;
         let tail_sweeps = tune("SBX_TAIL_SWEEPS", TAIL_SWEEPS as f32) as u32;
@@ -395,7 +436,7 @@ impl GpuPcg {
         for l in 0..nl - 1 {
             let (off, w, h) = lv(l);
             let (coff, cw, ch) = lv(l + 1);
-            params.push(Params { off, w, h, coff, cw, ch, scale: coarse_scale, ..Default::default() });
+            params.push(Params { off, w, h, coff, cw, ch, scale: coarse_scale, fscale: face_scale, ..Default::default() });
         }
         let coarse_idx = params.len();
         {
@@ -497,6 +538,19 @@ impl GpuPcg {
     }
 
     /// Bufor prawej strony / wyniku (f32) — wspólny z `GpuRefine`.
+    pub(crate) fn x_buffer(&self) -> &wgpu::Buffer {
+        &self.bufs.as_ref().expect("buffers").xs
+    }
+
+    /// Sam V-cykl (prekondycjoner): b poziomu 0 w `rhs_buffer`, x poziomu 0
+    /// (wyzerowany przez wołającego) w `x_buffer`.
+    pub(crate) fn encode_vcycle<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
+        let m = self.matrix.as_ref().expect("set_matrix first");
+        let mut cmds: Vec<Cmd> = Vec::new();
+        Self::push_vcycle(&mut cmds, &self.pipes, m);
+        self.run_cmds(pass, &cmds);
+    }
+
     pub(crate) fn rhs_buffer(&self) -> &wgpu::Buffer {
         &self.bufs.as_ref().expect("buffers").bs
     }
@@ -677,7 +731,7 @@ mod tests {
         let mut outer = 0;
         for _ in 0..6 {
             outer += 1;
-            let e = gpu.solve(&mg.levels(), &r, 12, crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+            let e = gpu.solve(&mg.levels(), &r, 12, crate::simulation::gpu_pcg::COARSE_SCALE);
             for (qv, ev) in q.iter_mut().zip(&e) {
                 *qv += *ev as f64;
             }
@@ -695,13 +749,13 @@ mod tests {
         // Czas pojedynczego rozwiązania (12 iteracji).
         let t = std::time::Instant::now();
         for _ in 0..10 {
-            let _ = gpu.solve(&mg.levels(), &b, 12, crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+            let _ = gpu.solve(&mg.levels(), &b, 12, crate::simulation::gpu_pcg::COARSE_SCALE);
         }
         println!("one GPU solve (12 it): {:?}", t.elapsed() / 10);
         for it in [0usize, 4, 8, 24] {
             let t = std::time::Instant::now();
             for _ in 0..10 {
-                let _ = gpu.solve(&mg.levels(), &b, it, crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+                let _ = gpu.solve(&mg.levels(), &b, it, crate::simulation::gpu_pcg::COARSE_SCALE);
             }
             println!("  {it} it: {:?}", t.elapsed() / 10);
         }
@@ -720,9 +774,9 @@ mod bench {
         let (unk, extra, kx, ky, b) = super::tests::problem(w, h);
         let mut mg = Multigrid::default();
         mg.build(w, h, &unk, &extra, &kx, &ky);
-        gpu.set_matrix(&mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+        gpu.set_matrix(&mg.levels(), crate::simulation::gpu_pcg::COARSE_SCALE);
         let a = gpu.solve_rhs(&b, 12);
-        gpu.set_matrix_fine(w, h, &unk, &extra, &kx, &ky, crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+        gpu.set_matrix_fine(w, h, &unk, &extra, &kx, &ky, crate::simulation::gpu_pcg::COARSE_SCALE);
         let c = gpu.solve_rhs(&b, 12);
         let scale = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let diff = a.iter().zip(&c).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
@@ -747,7 +801,7 @@ mod bench {
             let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 / 1000.0 - 0.5).collect();
             let mut mg = Multigrid::default();
             mg.build(w, h, &unk, &extra, &kx, &ky);
-            gpu.set_matrix(&mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+            gpu.set_matrix(&mg.levels(), crate::simulation::gpu_pcg::COARSE_SCALE);
             let _ = gpu.solve_rhs(&b, 4);
             let mut acc: Vec<(&'static str, f64, usize)> = Vec::new();
             let reps = 20;
@@ -780,7 +834,7 @@ mod bench {
             let b: Vec<f64> = (0..n).map(|i| ((i * 7919) % 1000) as f64 / 1000.0 - 0.5).collect();
             let mut mg = Multigrid::default();
             mg.build(w, h, &unk, &extra, &kx, &ky);
-            gpu.set_matrix(&mg.levels(), crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+            gpu.set_matrix(&mg.levels(), crate::simulation::gpu_pcg::COARSE_SCALE);
             let _ = gpu.solve_rhs(&b, 4);
             let time = |it: usize, gpu: &mut GpuPcg| {
                 let t = std::time::Instant::now();

@@ -4163,3 +4163,38 @@ fn bench_diffuse_temperature() {
     for _ in 0..n { g.compute_body_fluid_forces(); }
     println!("compute_body_fluid_forces: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
 }
+
+/// Zapis układów ciśnienia ze sceny silnika (do `simulation::mg_lab`):
+/// `SBX_CAPTURE_DIR=/tmp/x SBX_SCENE=otto cargo test --release capture_pressure_systems -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn capture_pressure_systems() {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    let dir = std::env::var("SBX_CAPTURE_DIR").expect("SBX_CAPTURE_DIR");
+    let key = std::env::var("SBX_SCENE").unwrap_or_else(|_| "otto".into());
+    let warm = profile_warm();
+    let n: usize = std::env::var("SBX_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    let mut g = demo_grid(&key);
+    g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    for _ in 0..warm { g.step(1.0 / 60.0); }
+    // Dalej na CPU (tam budowany jest układ do zapisu); pierwszy tick bez
+    // zapisu — rozgrzewka q na CPU.
+    let _ = g.take_gpu_solver();
+    g.step(1.0 / 60.0);
+    super::fluid::MG_CAPTURE_ON.store(true, Ordering::Relaxed);
+    for _ in 0..n { g.step(1.0 / 60.0); }
+    super::fluid::MG_CAPTURE_ON.store(false, Ordering::Relaxed);
+    let caps = std::mem::take(&mut *super::fluid::MG_CAPTURE.lock().unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    for (k, c) in caps.iter().enumerate() {
+        let mut f = std::io::BufWriter::new(std::fs::File::create(format!("{dir}/{key}_{k:03}.sys")).unwrap());
+        f.write_all(&(c.w as u64).to_le_bytes()).unwrap();
+        f.write_all(&(c.h as u64).to_le_bytes()).unwrap();
+        for &u in &c.unk { f.write_all(&[u as u8]).unwrap(); }
+        for v in [&c.extra, &c.kx, &c.ky, &c.r, &c.wt] {
+            for &x in v.iter() { f.write_all(&x.to_le_bytes()).unwrap(); }
+        }
+    }
+    println!("saved {} systems to {dir}", caps.len());
+}

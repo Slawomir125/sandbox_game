@@ -15,7 +15,7 @@ struct P {
     scale: f32,
     slot: u32,
     sweeps: u32,
-    pad: u32,
+    fscale: f32,  // skala grubych ścianek przy budowie hierarchii
 };
 
 struct Coef {
@@ -72,28 +72,120 @@ fn mg_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
     xs[i] = (bs[i] + nb_sum(p.off, p.w, p.h, x, y)) / c.diag;
 }
 
-// Reszta poziomu drobnego zsumowana do b poziomu grubego (R = Pᵀ); x grubego = 0.
+
+// ── Przedłużenie dwuliniowe (świadome ścian) i restrykcja R = Pᵀ ─────────
+// Komórka drobna (fx, fy) bierze 9/16 z rodzica, 3/16 z sąsiada rodzica po
+// swojej stronie w x i w y, 1/16 z przekątnego — tylko z grubych komórek
+// połączonych z rodzicem grubą ścianką (k > 0); wagi znormalizowane. Gruby
+// operator: ścianki = fscale · suma drobnych (poziom niżej), co pasuje do
+// dwuliniowego P lepiej niż pełna suma (agregacja przy stałym P).
+struct PW {
+    i: vec4<u32>,   // indeksy w poziomie grubym
+    w: vec4<f32>,
+};
+
+fn link_x(coff: u32, cw: u32, ax: u32, ay: u32, bx: i32) -> bool {
+    if (bx < 0 || u32(bx) >= cw) { return false; }
+    let b = coff + ay * cw + u32(bx);
+    if (coef[b].unk == 0.0) { return false; }
+    return coef[coff + ay * cw + min(ax, u32(bx))].kx > 0.0;
+}
+
+fn link_y(coff: u32, cw: u32, ch: u32, ax: u32, ay: u32, by: i32) -> bool {
+    if (by < 0 || u32(by) >= ch) { return false; }
+    let b = coff + u32(by) * cw + ax;
+    if (coef[b].unk == 0.0) { return false; }
+    return coef[coff + min(ay, u32(by)) * cw + ax].ky > 0.0;
+}
+
+// Bity połączeń komórki drobnej z grubymi sąsiadami rodzica (1 — w x,
+// 2 — w y, 4 — po przekątnej), zapisane przez `mg_links` w coef.unk = 1 + bity.
+fn link_bits(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32) -> u32 {
+    let cx = fx / 2u;
+    let cy = fy / 2u;
+    let nx = i32(cx) + select(-1, 1, (fx & 1u) == 1u);
+    let ny = i32(cy) + select(-1, 1, (fy & 1u) == 1u);
+    let hx = link_x(coff, cw, cx, cy, nx);
+    let hy = link_y(coff, cw, ch, cx, cy, ny);
+    var hd = false;
+    if (hx) { hd = link_y(coff, cw, ch, u32(nx), cy, ny); }
+    if (!hd && hy) { hd = link_x(coff, cw, cx, u32(ny), nx); }
+    return select(0u, 1u, hx) | select(0u, 2u, hy) | select(0u, 4u, hd);
+}
+
+// Bity połączeń dla poziomu (p.off, p.w, p.h) względem grubszego (p.coff…).
+@compute @workgroup_size(256)
+fn mg_links(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.w * p.h) { return; }
+    let i = p.off + k;
+    if (coef[i].unk == 0.0) { return; }
+    coef[i].unk = 1.0 + f32(link_bits(p.coff, p.cw, p.ch, k % p.w, k / p.w));
+}
+
+// Wagi przedłużenia komórki drobnej `fi` (globalny indeks) z bitów połączeń.
+fn pweights(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32, fi: u32) -> PW {
+    let bits = u32(coef[fi].unk) - 1u;
+    let cx = fx / 2u;
+    let cy = fy / 2u;
+    let nx = select(cx - 1u, cx + 1u, (fx & 1u) == 1u);
+    let ny = select(cy - 1u, cy + 1u, (fy & 1u) == 1u);
+    var o: PW;
+    o.i = vec4<u32>(cy * cw + cx, cy * cw + nx, ny * cw + cx, ny * cw + nx);
+    o.w = vec4<f32>(9.0, select(0.0, 3.0, (bits & 1u) != 0u), select(0.0, 3.0, (bits & 2u) != 0u), select(0.0, 1.0, (bits & 4u) != 0u));
+    o.w = o.w / (o.w.x + o.w.y + o.w.z + o.w.w);
+    return o;
+}
+
+// Reszta komórki drobnej (0 poza niewiadomymi).
+fn resid(off: u32, w: u32, h: u32, fx: u32, fy: u32) -> f32 {
+    let i = off + fy * w + fx;
+    let c = coef[i];
+    if (c.unk == 0.0) { return 0.0; }
+    return bs[i] - (c.diag * xs[i] - nb_sum(off, w, h, fx, fy));
+}
+
+// b grubej komórki k = Σ P[f][k]·r_f po drobnych komórkach, które mogą do
+// niej sięgać (4×4 wokół bloku 2×2).
+fn restrict_cell(off: u32, w: u32, h: u32, coff: u32, cw: u32, ch: u32, k: u32) -> f32 {
+    let cx = k % cw;
+    let cy = k / cw;
+    var sum = 0.0;
+    let fx0 = max(i32(2u * cx) - 1, 0);
+    let fy0 = max(i32(2u * cy) - 1, 0);
+    let fx1 = min(2u * cx + 3u, w);
+    let fy1 = min(2u * cy + 3u, h);
+    for (var fy = u32(fy0); fy < fy1; fy++) {
+        for (var fx = u32(fx0); fx < fx1; fx++) {
+            let fi = off + fy * w + fx;
+            if (coef[fi].unk == 0.0) { continue; }
+            let pw = pweights(coff, cw, ch, fx, fy, fi);
+            var wk = 0.0;
+            if (pw.i.x == k) { wk += pw.w.x; }
+            if (pw.w.y > 0.0 && pw.i.y == k) { wk += pw.w.y; }
+            if (pw.w.z > 0.0 && pw.i.z == k) { wk += pw.w.z; }
+            if (pw.w.w > 0.0 && pw.i.w == k) { wk += pw.w.w; }
+            if (wk > 0.0) { sum += wk * resid(off, w, h, fx, fy); }
+        }
+    }
+    return sum;
+}
+
+// Korekta komórki drobnej (fx, fy) z poziomu grubego.
+fn prolong_val(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32, fi: u32) -> f32 {
+    let pw = pweights(coff, cw, ch, fx, fy, fi);
+    var v = pw.w.x * xs[coff + pw.i.x];
+    if (pw.w.y > 0.0) { v += pw.w.y * xs[coff + pw.i.y]; }
+    if (pw.w.z > 0.0) { v += pw.w.z * xs[coff + pw.i.z]; }
+    if (pw.w.w > 0.0) { v += pw.w.w * xs[coff + pw.i.w]; }
+    return v;
+}
+
 @compute @workgroup_size(256)
 fn mg_restrict(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
     if (k >= p.cw * p.ch) { return; }
-    let cx = k % p.cw;
-    let cy = k / p.cw;
-    var sum = 0.0;
-    for (var dy = 0u; dy < 2u; dy++) {
-        for (var dx = 0u; dx < 2u; dx++) {
-            let fx = 2u * cx + dx;
-            let fy = 2u * cy + dy;
-            if (fx < p.w && fy < p.h) {
-                let i = p.off + fy * p.w + fx;
-                let c = coef[i];
-                if (c.unk != 0.0) {
-                    sum += bs[i] - (c.diag * xs[i] - nb_sum(p.off, p.w, p.h, fx, fy));
-                }
-            }
-        }
-    }
-    bs[p.coff + k] = sum;
+    bs[p.coff + k] = restrict_cell(p.off, p.w, p.h, p.coff, p.cw, p.ch, k);
     xs[p.coff + k] = 0.0;
 }
 
@@ -103,9 +195,7 @@ fn mg_prolong(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (k >= p.w * p.h) { return; }
     let i = p.off + k;
     if (coef[i].unk == 0.0) { return; }
-    let x = k % p.w;
-    let y = k / p.w;
-    xs[i] += p.scale * xs[p.coff + (y / 2u) * p.cw + x / 2u];
+    xs[i] += p.scale * prolong_val(p.coff, p.cw, p.ch, k % p.w, k / p.w, i);
 }
 
 // Najgrubszy poziom: jedna grupa robocza, wiele przebiegów red-black od x = 0.
@@ -184,25 +274,10 @@ fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
         }
         let coff = offs[l + 1u];
         let cw = ws[l + 1u];
-        let cn = cw * hs[l + 1u];
+        let ch = hs[l + 1u];
+        let cn = cw * ch;
         for (var k = lid; k < cn; k += WG) {
-            let cx = k % cw;
-            let cy = k / cw;
-            var sum = 0.0;
-            for (var dy = 0u; dy < 2u; dy++) {
-                for (var dx = 0u; dx < 2u; dx++) {
-                    let fx = 2u * cx + dx;
-                    let fy = 2u * cy + dy;
-                    if (fx < w && fy < h) {
-                        let i = off + fy * w + fx;
-                        let c = coef[i];
-                        if (c.unk != 0.0) {
-                            sum += bs[i] - (c.diag * xs[i] - nb_sum(off, w, h, fx, fy));
-                        }
-                    }
-                }
-            }
-            bs[coff + k] = sum;
+            bs[coff + k] = restrict_cell(off, w, h, coff, cw, ch, k);
             xs[coff + k] = 0.0;
         }
         storageBarrier();
@@ -231,12 +306,11 @@ fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
         let h = hs[f];
         let coff = offs[l];
         let cw = ws[l];
+        let ch = hs[l];
         for (var k = lid; k < w * h; k += WG) {
             let i = off + k;
             if (coef[i].unk != 0.0) {
-                let x = k % w;
-                let y = k / w;
-                xs[i] += p.scale * xs[coff + (y / 2u) * cw + x / 2u];
+                xs[i] += p.scale * prolong_val(coff, cw, ch, k % w, k / w, i);
             }
         }
         storageBarrier();
@@ -272,7 +346,7 @@ fn mg_coarsen(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (fy + 1u < p.h && c.ky != 0.0 && (fy & 1u) == 1u) { kys += c.ky; }
         }
     }
-    coef[p.coff + k] = Coef(kxs, kys, 0.0, select(0.0, 1.0, u));
+    coef[p.coff + k] = Coef(p.fscale * kxs, p.fscale * kys, 0.0, select(0.0, 1.0, u));
     bs[p.coff + k] = e;
 }
 
@@ -308,7 +382,7 @@ fn pre_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn post_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
-    v[3u * p.n + i] = xs[i] * coef[i].unk;
+    v[3u * p.n + i] = select(0.0, xs[i], coef[i].unk != 0.0);
 }
 
 // Pierwsza iteracja: z = M r, s = z, q = 0.
@@ -316,7 +390,7 @@ fn post_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn post_precond_first(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= p.n) { return; }
-    let z = xs[i] * coef[i].unk;
+    let z = select(0.0, xs[i], coef[i].unk != 0.0);
     v[3u * p.n + i] = z;
     v[2u * p.n + i] = z;
     v[0u * p.n + i] = 0.0;
@@ -547,7 +621,7 @@ fn post_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoca
     let i = gid.x;
     var val = 0.0;
     if (i < p.n) {
-        let z = xs[i] * coef[i].unk;
+        let z = select(0.0, xs[i], coef[i].unk != 0.0);
         v[3u * p.n + i] = z;
         val = z * v[1u * p.n + i];
     }
@@ -560,7 +634,7 @@ fn post_first_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_
     let i = gid.x;
     var val = 0.0;
     if (i < p.n) {
-        let z = xs[i] * coef[i].unk;
+        let z = select(0.0, xs[i], coef[i].unk != 0.0);
         v[3u * p.n + i] = z;
         v[2u * p.n + i] = z;
         v[i] = 0.0;

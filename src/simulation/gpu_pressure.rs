@@ -53,6 +53,8 @@ struct Bufs {
     read: wgpu::Buffer,
     /// Mianowniki członu konwekcyjnego ścianek [u | v].
     ffac: wgpu::Buffer,
+    /// Wektory PCG w f64: [s | a].
+    cgv: wgpu::Buffer,
     /// `ffac` zawiera same jedynki (nie trzeba ponownie wysyłać).
     ffac_ones: bool,
 }
@@ -75,6 +77,14 @@ struct SolveKernels {
     correct_faces: wgpu::ComputePipeline,
     fin6: wgpu::ComputePipeline,
     fill_aux: wgpu::ComputePipeline,
+    cg_start: wgpu::ComputePipeline,
+    cg_zr_dot: wgpu::ComputePipeline,
+    cg_fin_rz: wgpu::ComputePipeline,
+    cg_init_s: wgpu::ComputePipeline,
+    cg_matvec_dot: wgpu::ComputePipeline,
+    cg_fin_denom: wgpu::ComputePipeline,
+    cg_update: wgpu::ComputePipeline,
+    cg_update_s: wgpu::ComputePipeline,
 }
 
 pub struct GpuPressure {
@@ -123,6 +133,8 @@ impl GpuPressure {
                 entry(17, rw),
                 entry(18, rw),
                 entry(19, ro),
+                entry(20, rw),
+                entry(21, rw),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[&layout], push_constant_ranges: &[] });
@@ -156,6 +168,14 @@ impl GpuPressure {
             correct_faces: mk("correct_faces"),
             fin6: mk("fin6"),
             fill_aux: mk("fill_aux"),
+            cg_start: mk("cg_start"),
+            cg_zr_dot: mk("cg_zr_dot"),
+            cg_fin_rz: mk("cg_fin_rz"),
+            cg_init_s: mk("cg_init_s"),
+            cg_matvec_dot: mk("cg_matvec_dot"),
+            cg_fin_denom: mk("cg_fin_denom"),
+            cg_update: mk("cg_update"),
+            cg_update_s: mk("cg_update_s"),
         };
         Self { layout, thermo: mk("thermo"), assemble: mk("assemble"), k, spec, bufs: None }
     }
@@ -179,7 +199,8 @@ impl GpuPressure {
             wt: mk("p wt", n * 8, st),
             // Sumy częściowe redukcji po komórkach i po ściankach (≈2n).
             part: mk("p part", ((3 * n as u32).div_ceil(WG) as usize + 4) * 8, st),
-            scal: mk("p scal", 64, st),
+            scal: mk("p scal", 128, st),
+            cgv: mk("p cgv", 2 * n * 8, st),
             read: mk("p read", n * 44, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             ffac: mk("p ffac", (2 * n + n / h.max(1) + h) * 4, st),
             ffac_ones: false,
@@ -214,6 +235,8 @@ impl GpuPressure {
                 wgpu::BindGroupEntry { binding: 17, resource: aux.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 18, resource: nut.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 19, resource: b.ffac.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 20, resource: b.cgv.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 21, resource: pcg.x_buffer().as_entire_binding() },
             ],
         })
     }
@@ -306,7 +329,7 @@ impl GpuPressure {
         let n = w * h;
         let (bx0, by0, wl, hl) = bbox;
         let nl = wl * hl;
-        pcg.layout_fine(wl, hl, crate::simulation::multigrid::COARSE_CORRECTION_SCALE);
+        pcg.layout_fine(wl, hl, crate::simulation::gpu_pcg::COARSE_SCALE);
         let b = self.bufs.as_ref().unwrap();
         let groups = (n as u32).div_ceil(WG);
         queue.write_buffer(
@@ -365,8 +388,76 @@ impl GpuPressure {
         let (max_r, mut wmax) = (sc[2], sc[4]);
         let mut out = SolveOut { iterations: 0, rounds: 0, max_vel: 0.0 };
         let bind = self.bind(device, t, pcg);
+        let use_cg = std::env::var_os("SBX_GPU_ROUNDS").is_none();
+        if use_cg && max_r > 1e-9 {
+            // Ciągły PCG w f64 (V-cykl f32 jako prekondycjoner); partie
+            // iteracji wysyłane od razu, max |r|·wt czytane na końcu partii
+            // planu — przy braku zbieżności CG leci dalej bez restartu.
+            const BATCH: usize = 4;
+            let lg = (nl as u32).div_ceil(WG).max(1);
+            let mut started = false;
+            let mut round = 0;
+            while let Some(inner) = inner_for(round, wmax) {
+                let mut done = 0;
+                loop {
+                    let cnt = (inner - done).min(BATCH);
+                    let last = done + cnt == inner;
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p cg") });
+                    {
+                        let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("p cg"), timestamp_writes: None });
+                        if !started {
+                            pass.set_bind_group(0, &bind, &[]);
+                            pass.set_pipeline(&k.cg_start);
+                            pass.dispatch_workgroups(lg, 1, 1);
+                            pcg.encode_vcycle(&mut pass);
+                            pass.set_bind_group(0, &bind, &[]);
+                            pass.set_pipeline(&k.cg_zr_dot);
+                            pass.dispatch_workgroups(lg, 1, 1);
+                            pass.set_pipeline(&k.cg_fin_rz);
+                            pass.dispatch_workgroups(1, 1, 1);
+                            pass.set_pipeline(&k.cg_init_s);
+                            pass.dispatch_workgroups(lg, 1, 1);
+                            started = true;
+                        }
+                        for _ in 0..cnt {
+                            pass.set_bind_group(0, &bind, &[]);
+                            pass.set_pipeline(&k.cg_matvec_dot);
+                            pass.dispatch_workgroups(lg, 1, 1);
+                            pass.set_pipeline(&k.cg_fin_denom);
+                            pass.dispatch_workgroups(1, 1, 1);
+                            pass.set_pipeline(&k.cg_update);
+                            pass.dispatch_workgroups(lg, 1, 1);
+                            pcg.encode_vcycle(&mut pass);
+                            pass.set_bind_group(0, &bind, &[]);
+                            pass.set_pipeline(&k.cg_zr_dot);
+                            pass.dispatch_workgroups(lg, 1, 1);
+                            pass.set_pipeline(&k.cg_fin_rz);
+                            pass.dispatch_workgroups(1, 1, 1);
+                            pass.set_pipeline(&k.cg_update_s);
+                            pass.dispatch_workgroups(lg, 1, 1);
+                        }
+                        if last {
+                            pass.set_bind_group(0, &bind, &[]);
+                            pass.set_pipeline(&k.red_wr);
+                            pass.dispatch_workgroups(groups, 1, 1);
+                            pass.set_pipeline(&k.fin4);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        }
+                    }
+                    done += cnt;
+                    if last {
+                        wmax = self.read_scalars(device, queue, enc)[4];
+                        break;
+                    }
+                    queue.submit(Some(enc.finish()));
+                }
+                out.iterations += inner;
+                out.rounds += 1;
+                round += 1;
+            }
+        }
         for round in 0.. {
-            if max_r <= 1e-9 {
+            if use_cg || max_r <= 1e-9 {
                 break;
             }
             let Some(inner) = inner_for(round, wmax) else { break };
