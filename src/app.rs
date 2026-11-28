@@ -259,6 +259,8 @@ pub(crate) struct App {
     sim_accumulator: f64,
     tick_ms: f32,
     rt_factor: f32,
+    /// Okno pomiaru realtime: czas symulacji i rzeczywisty od ostatniego odczytu [s].
+    rt_window: (f64, f64),
     /// Kursor nad światem [komórki, środek komórki = liczba całkowita].
     pub(crate) cursor_world: Option<(f32, f32)>,
     /// Solver GPU odłączony przyciskiem (trzymany tutaj, żeby nie tworzyć
@@ -374,6 +376,7 @@ impl App {
             sim_accumulator: 0.0,
             tick_ms: 0.0,
             rt_factor: 1.0,
+            rt_window: (0.0, 0.0),
             cursor_world: None,
             parked_gpu: None,
             ui: UiState::default(),
@@ -585,8 +588,13 @@ impl App {
         if self.paused || self.menu.is_some() {
             self.sim_accumulator = 0.0;
             self.rt_factor = 0.0;
+            self.rt_window = (0.0, 0.0);
             return;
         }
+        // Czas symulacji = czas rzeczywisty × suwak „Speed” (1× domyślnie):
+        // symulacja nigdy nie biegnie szybciej, niż pozwala suwak — szybka
+        // scena czeka na zegar (reszta poniżej jednego ticku przechodzi do
+        // następnej klatki), wolna zwalnia bez nadrabiania zaległości.
         self.sim_accumulator += (frame_dt * self.sim_speed as f64).min(0.5);
         let start = Instant::now();
         let mut ticks = 0u32;
@@ -607,8 +615,17 @@ impl App {
             // Nie nadrabiamy zaległości — gra zwalnia.
             self.sim_accumulator = SIM_DT;
         }
-        let rt = if frame_dt > 0.0 { (ticks as f64 * SIM_DT / frame_dt) as f32 } else { 0.0 };
-        self.rt_factor = self.rt_factor * 0.95 + rt * 0.05;
+        // Realtime z okna ~1 s (suma czasu symulacji / suma czasu rzeczywistego):
+        // stosunek z pojedynczych klatek skakał (klatka z dwoma tickami po
+        // klatce bez ticku) i pokazywał chwilowo ponad 1×.
+        self.rt_window.0 += ticks as f64 * SIM_DT;
+        self.rt_window.1 += frame_dt;
+        if self.rt_window.1 >= 1.0 {
+            // Nadwyżka ponad suwak to tylko kwantyzacja (reszta ticku z
+            // poprzedniego okna) — średnio symulacja nie biegnie szybciej.
+            self.rt_factor = ((self.rt_window.0 / self.rt_window.1) as f32).min(self.sim_speed);
+            self.rt_window = (0.0, 0.0);
+        }
         if std::env::var_os("SBX_LOG_RT").is_some() {
             // Diagnostyka: co ~2 s realtime, tick i klatka.
             static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2476,6 +2493,36 @@ fn rule_desc(r: &AutomationRule) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Symulacja nie wyprzedza zegara: przy dowolnych czasach klatek czas
+    /// symulacji ≤ czas rzeczywisty × suwak „Speed” (+ jeden tick reszty).
+    #[test]
+    fn simulation_never_runs_faster_than_the_speed_slider_allows() {
+        for speed in [1.0f32, 0.5, 2.0] {
+            let mut app = App::new();
+            app.set_world(scenes::empty_world(60, 40), (0, 0));
+            app.sim_speed = speed;
+            app.menu = None;
+            app.paused = false;
+            let t0 = app.grid.sim_time_s;
+            let mut real = 0.0f64;
+            // Klatki od 1 ms (szybki monitor, lekka scena) do 120 ms.
+            let pattern = [0.001, 0.004, 0.0069, 0.0167, 0.002, 0.033, 0.0005, 0.12, 0.008, 0.0167];
+            for k in 0..600 {
+                let dt = pattern[k % pattern.len()];
+                app.step_frame(dt);
+                real += dt;
+                let sim = app.grid.sim_time_s - t0;
+                assert!(sim <= real * speed as f64 + SIM_DT + 1e-9, "speed {speed}: symulacja {sim:.4} s wyprzedziła zegar {real:.4} s");
+            }
+            let sim = app.grid.sim_time_s - t0;
+            // Lekka scena nadąża (poza klatkami 120 ms, z których bez
+            // nadrabiania zostaje najwyżej kilka ticków).
+            assert!(sim > 0.5 * real * speed as f64, "speed {speed}: symulacja stoi ({sim:.3} s z {real:.3} s)");
+            println!("speed {speed}: sim {sim:.3} s / real {real:.3} s, meter {:.3}×", app.rt_factor);
+            assert!(app.rt_factor <= speed + 1e-3, "speed {speed}: pasek pokazuje {}× realtime", app.rt_factor);
+        }
+    }
 
     fn click(app: &mut App, x: f32, y: f32) {
         app.cursor_world = Some((x, y));
