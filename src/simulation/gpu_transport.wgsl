@@ -24,8 +24,8 @@ struct P {
     vy1: u32,
     g: f32,        // grawitacja [m/s²] (dodatnia w dół)
     n_dtemp: u32,  // komórki ze zmienioną tylko temperaturą (za pełnymi)
-    pad4: u32,
-    pad5: u32,
+    n_dheat: u32,  // zmienione rekordy przewodzenia ciepła
+    t_amb: f32,    // temperatura otoczenia poza światem [K]
 };
 // Układ na GPU: składowa-główny (SoA) — src/dst/lim[k·NC + i],
 // flux[k·NF + f] — sąsiednie wątki czytają sąsiednie adresy.
@@ -57,6 +57,15 @@ struct P {
 @group(0) @binding(16) var<storage, read_write> fu2: array<f32>;
 @group(0) @binding(17) var<storage, read_write> fv2: array<f32>;
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
+// Przewodzenie ciepła: T komórek zamkniętych dla gazu (otwarte — w gres),
+// właściwości (pojemność [J/K], przewodność [W/(m·K)], T wrzenia lub −1,
+// współczynnik wrzenia [W/(m²·K)]); pojemność < 0 — gaz liczony tu.
+@group(0) @binding(19) var<storage, read_write> tall: array<f32>;
+@group(0) @binding(20) var<storage, read_write> hprop: array<vec4<f32>>;
+// Różnice z CPU: [indeks, T, c, k, wrzenie, htc].
+@group(0) @binding(21) var<storage, read> dheat: array<f32>;
+// T po przewodzeniu (wszystkie komórki wierszy; też odczyt CPU).
+@group(0) @binding(22) var<storage, read_write> tnew: array<f32>;
 
 const NS: u32 = 12u;
 const NO: u32 = 15u;
@@ -568,4 +577,116 @@ fn visc_walls(@builtin(global_invocation_id) gid: vec3<u32>) {
     var right = cur;
     if (x + 1 < w) { right = select(0.0, fv2[j + 1u], v_open(x + 1, y)); }
     fv[j] = cur + p.dt * nuf * (left + right + up + down - 4.0 * cur) / (p.dx * p.dx) + p.g * p.dt;
+}
+
+
+// ── Przewodzenie ciepła (1:1 z `Grid::diffuse_temperature`) ───────────────
+// Po transporcie: krok przewodzenia następnego podkroku na stanie z karty.
+const TURBULENT_PRANDTL: f32 = 0.85;
+
+@compute @workgroup_size(256)
+fn scatter_heat(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let k = gid.x;
+    if (k >= p.n_dheat) { return; }
+    let base = k * 6u;
+    let i = bitcast<u32>(dheat[base]);
+    tall[i] = dheat[base + 1u];
+    hprop[i] = vec4<f32>(dheat[base + 2u], dheat[base + 3u], dheat[base + 4u], dheat[base + 5u]);
+}
+
+fn air_conductivity(t: f32) -> f32 {
+    return 0.0257 * pow(max(t, 50.0) / 293.15, 0.8);
+}
+
+// T wejściowe: komórka otwarta z rekordem T < 0 — ze stanu gazu po
+// transporcie; reszta (zamknięte, otwarte z T bryły) — z rekordu.
+fn heat_t(i: u32) -> f32 {
+    if (cell[i].z > 0.5 && tall[i] < 0.0) { return gres[i * NQ + NS]; }
+    return tall[i];
+}
+
+// (pojemność, przewodność, T wrzenia lub −1, htc) komórki.
+fn heat_props(i: u32) -> vec4<f32> {
+    let hp = hprop[i];
+    if (hp.x >= 0.0) { return hp; }
+    // Gaz: c_v·V, przewodność molekularna + turbulentna (c_p·ν_t/Pr_t).
+    let t = gres[i * NQ + NS];
+    var a = 0.0;
+    var b = 0.0;
+    var n = 0.0;
+    for (var k = 0u; k < NS; k++) {
+        let r = gres[i * NQ + k];
+        a += r * spec[k].x;
+        b += r * spec[k].y;
+        n += r * spec[k].z;
+    }
+    let cv = a + 2.0 * b * t;
+    let cp = cv + n;
+    var nu_t = 0.0;
+    if (cell[i].w > 0.5) { nu_t = nut[i]; }
+    let v = p.dx * p.dx * p.dx;
+    return vec4<f32>(max(cv * v, 1e-6), air_conductivity(t) + cp * nu_t / TURBULENT_PRANDTL, -1.0, 0.0);
+}
+
+fn harmonic(k1: f32, k2: f32) -> f32 {
+    if (k1 + k2 <= 1.1920929e-7) { return 0.0; }
+    return 2.0 * k1 * k2 / (k1 + k2);
+}
+
+@compute @workgroup_size(256)
+fn heat_diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= nc()) { return; }
+    let x = i32(i % p.w);
+    let y = i32(i / p.w);
+    let ts = heat_t(i);
+    tnew[i] = ts;
+    if (u32(y) < p.ys || u32(y) >= p.ye || cell[i].w < 0.5) { return; }
+    let pi = heat_props(i);
+    let dtd = p.dt;
+    var flux = 0.0;
+    for (var d = 0; d < 4; d++) {
+        var nx = x;
+        var ny = y;
+        if (d == 0) { nx = x - 1; }
+        if (d == 1) { nx = x + 1; }
+        if (d == 2) { ny = y - 1; }
+        if (d == 3) { ny = y + 1; }
+        var tn = p.t_amb;
+        var kn = air_conductivity(p.t_amb);
+        var cn = 3.0e38;
+        var bn = -1.0;
+        var hn = 0.0;
+        if (nx >= 0 && ny >= 0 && nx < i32(p.w) && ny < i32(p.h)) {
+            let j = u32(ny) * p.w + u32(nx);
+            let pj = heat_props(j);
+            tn = heat_t(j);
+            cn = pj.x;
+            kn = pj.y;
+            bn = pj.z;
+            hn = pj.w;
+        }
+        var g = harmonic(pi.y, kn) * p.dx;
+        // Wrzenie: ciecz na punkcie wrzenia, sąsiad cieplejszy.
+        if (pi.z >= 0.0 && ts >= pi.z - 0.5 && tn > ts) { g = max(g, pi.w * p.dx * p.dx); }
+        if (bn >= 0.0 && tn >= bn - 0.5 && ts > tn) { g = max(g, hn * p.dx * p.dx); }
+        g = min(g, 0.2 * min(pi.x, cn) / dtd);
+        flux += g * (tn - ts);
+    }
+    tnew[i] = ts + dtd * flux / pi.x;
+}
+
+// Zapis T po przewodzeniu: stan na karcie (gres / tall) i wynik dla CPU.
+@compute @workgroup_size(256)
+fn heat_store(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= nc()) { return; }
+    let y = i / p.w;
+    if (y < p.ys || y >= p.ye || cell[i].w < 0.5) { return; }
+    if (cell[i].z > 0.5) {
+        gres[i * NQ + NS] = tnew[i];
+        outb[i * NO + NS] = tnew[i];
+    } else {
+        tall[i] = tnew[i];
+    }
 }

@@ -26,6 +26,20 @@ pub fn co2_mass_fraction_of_products(fuel: Material) -> f32 {
     }
 }
 
+/// Uzysk sadzy [kg/kg paliwa] przy spalaniu paliw stałych w płomieniu
+/// dyfuzyjnym (rzędy wielkości z tablic SFPE: drewno ~0,015, polietylen
+/// ~0,06; węgiel drzewny/kamienny pali się prawie bez dymu). Sadza czyni
+/// płomień świecącym — to ona promieniuje (emisyjność gazu) — i dopala się
+/// w gorącym gazie z tlenem.
+pub fn soot_yield_of_solid(fuel: Material) -> f32 {
+    match fuel {
+        Material::Wood => 0.015,
+        Material::PlasticPipe => 0.06,
+        Material::Coal => 0.005,
+        _ => 0.01,
+    }
+}
+
 /// Promień (w komórkach), z jakiego płonąca komórka "zasysa" tlen —
 /// poprzednio tylko 1 (bezpośredni sąsiad). Realny płomień pobiera powietrze
 /// z obszaru wokół siebie (entrainment), nie z pojedynczego punktu kontaktu;

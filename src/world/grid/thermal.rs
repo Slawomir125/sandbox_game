@@ -120,6 +120,43 @@ impl Grid {
         (self.cell_heat_capacity(i), self.cell_conductivity(i), self.liquid_boiling_point(i).unwrap_or(f64::NAN))
     }
 
+    /// Rekordy przewodzenia dla karty (`TransportInput::heat`): na komórkę
+    /// (T lub −1 — ze stanu gazu, pojemność, przewodność, T wrzenia lub −1,
+    /// htc wrzenia); wymaga świeżego `body_temps_to_grid`. Gaz w
+    /// komórce otwartej — pojemność −1 (karta liczy ją ze składu). Właściwości
+    /// tylko przy komórkach przetwarzanych, jak w `diffuse_temperature`.
+    pub(super) fn gpu_heat_records(&self) -> Vec<[f32; 5]> {
+        let (w, h) = (self.width, self.height);
+        let og = &self.open_gas_scratch;
+        let mut body_t = vec![false; w * h];
+        for &i in &self.body_temp_cells {
+            body_t[i] = true;
+        }
+        (0..w * h)
+            .into_par_iter()
+            .map(|i| {
+                // T komórki otwartej bierze karta ze stanu gazu po transporcie
+                // (−1), chyba że CPU wpisuje jej T bryły (`body_temps_to_grid`).
+                let t = if og[i] && !body_t[i] { -1.0 } else { self.temperature[i] };
+                if og[i] && !self.rotating_body_mask[i] && properties(self.material[i]).is_gas {
+                    return [t, -1.0, 0.0, -1.0, 0.0];
+                }
+                let (x, y) = (i % w, i / w);
+                let near = self.process_mask[i]
+                    || (x > 0 && self.process_mask[i - 1])
+                    || (x + 1 < w && self.process_mask[i + 1])
+                    || (y > 0 && self.process_mask[i - w])
+                    || (y + 1 < h && self.process_mask[i + w]);
+                if !near {
+                    return [t, 1.0, 0.0, -1.0, 0.0];
+                }
+                let (c, k, boil) = self.cell_thermal_props(i);
+                let (boil, htc) = if boil.is_nan() { (-1.0, 0.0) } else { (boil as f32, boiling_htc(self.material[i]) as f32) };
+                [t, c as f32, k as f32, boil, htc]
+            })
+            .collect()
+    }
+
     /// Temperatura wrzenia cieczy w komórce pod ciśnieniem otoczenia wiersza
     /// (do przełączenia na współczynnik wrzenia).
     fn liquid_boiling_point(&self, i: usize) -> Option<f64> {
@@ -321,21 +358,50 @@ impl Grid {
                 if fuel_burned <= 0.0 {
                     continue;
                 }
-                // Masa: paliwo + O₂ → CO₂ + H₂O (do gazu).
-                let o2_consumed = fuel_burned * fuel_props.oxygen_required_per_kg_fuel;
-                let products_kg = fuel_burned + o2_consumed;
+                // Masa: paliwo + O₂ → CO₂ + H₂O + sadza (do gazu). Węgiel
+                // sadzy nie utlenia się w płomieniu: mniej O₂ i CO₂
+                // (dopala się później w gorącym gazie, `react_gas_cell`).
                 let co2_fraction = combustion::co2_mass_fraction_of_products(m);
+                let full_o2 = fuel_burned * fuel_props.oxygen_required_per_kg_fuel;
+                let full_products = fuel_burned + full_o2;
+                let soot_kg = (fuel_burned * combustion::soot_yield_of_solid(m)).min(full_products * co2_fraction * 12.0 / 44.0);
+                let o2_consumed = full_o2 - soot_kg * 32.0 / 12.0;
+                let co2_kg = full_products * co2_fraction - soot_kg * 44.0 / 12.0;
+                let h2o_kg = full_products * (1.0 - co2_fraction);
                 let share = 1.0 / n_air as f32;
                 let v = combustion::CELL_VOLUME_M3;
-                for &n_i in &air_neighbors[..n_air] {
-                    let g = &mut self.gas[n_i];
-                    let take = (o2_consumed * share / v).min(g[Species::O2 as usize]);
-                    g[Species::O2 as usize] -= take;
-                    g[Species::CO2 as usize] += products_kg * share * co2_fraction / v;
-                    g[Species::H2O as usize] += products_kg * share * (1.0 - co2_fraction) / v;
+                // Tlen po równo z sąsiadów; czego sąsiad nie ma, dają pozostali
+                // (obcięcie do zawartości bez rozdziału reszty brało mniej, niż
+                // liczą produkty — gaz zyskiwał masę). Spalanie ograniczone
+                // przez `o2_lim`, więc łącznie tlenu wystarcza.
+                let mut takes = [0.0f32; MAX_INTAKE];
+                let mut need = o2_consumed / v;
+                for _ in 0..n_air {
+                    let open_n = (0..n_air).filter(|&k| self.gas[air_neighbors[k]][Species::O2 as usize] - takes[k] > 0.0).count();
+                    if need <= 0.0 || open_n == 0 {
+                        break;
+                    }
+                    let per = need / open_n as f32;
+                    for k in 0..n_air {
+                        let left = self.gas[air_neighbors[k]][Species::O2 as usize] - takes[k];
+                        if left > 0.0 {
+                            let t = per.min(left);
+                            takes[k] += t;
+                            need -= t;
+                        }
+                    }
                 }
-                // Energia: większość wydziela się w płomieniu (w gazie).
-                let heat_j = fuel_burned * fuel_props.fuel_energy_density;
+                for (k, &n_i) in air_neighbors[..n_air].iter().enumerate() {
+                    let g = &mut self.gas[n_i];
+                    let take = takes[k];
+                    g[Species::O2 as usize] -= take;
+                    g[Species::CO2 as usize] += co2_kg * share / v;
+                    g[Species::H2O as usize] += h2o_kg * share / v;
+                    g[Species::Soot as usize] += soot_kg * share / v;
+                }
+                // Energia: większość wydziela się w płomieniu (w gazie); bez
+                // ciepła spalania węgla, który został sadzą.
+                let heat_j = fuel_burned * fuel_props.fuel_energy_density - soot_kg * combustion::SOOT_LHV as f32;
                 let to_gas = heat_j * combustion::FLAME_HEAT_FRACTION_TO_GAS;
                 for &n_i in &air_neighbors[..n_air] {
                     self.add_gas_energy(n_i, (to_gas * share) as f64);

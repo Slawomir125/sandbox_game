@@ -30,8 +30,8 @@ struct Params {
     vy1: u32,
     g: f32,
     n_dtemp: u32,
-    pad4: u32,
-    pad5: u32,
+    n_dheat: u32,
+    t_amb: f32,
 }
 
 /// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p z równania stanu,
@@ -59,6 +59,10 @@ struct Bufs {
     nut: wgpu::Buffer,
     /// Ścianki u, v sprzed adwekcji (punkt linearyzacji członu konwekcyjnego).
     fprev: wgpu::Buffer,
+    /// Przewodzenie: T komórek zamkniętych, właściwości, T po przewodzeniu.
+    tall: wgpu::Buffer,
+    hprop: wgpu::Buffer,
+    tnew: wgpu::Buffer,
     bind_ab: Option<wgpu::BindGroup>,
     bind_ba: Option<wgpu::BindGroup>,
     #[allow(dead_code)] // bufory robocze żyjące przez grupy wiązań
@@ -83,6 +87,9 @@ pub struct GpuTransport {
     scatter_gas: wgpu::ComputePipeline,
     scatter_cell: wgpu::ComputePipeline,
     store_back: wgpu::ComputePipeline,
+    scatter_heat: wgpu::ComputePipeline,
+    heat_diffuse: wgpu::ComputePipeline,
+    heat_store: wgpu::ComputePipeline,
     advect_faces: wgpu::ComputePipeline,
     nu_smag: wgpu::ComputePipeline,
     visc_walls: wgpu::ComputePipeline,
@@ -91,6 +98,9 @@ pub struct GpuTransport {
     /// Bufory różnic (rosną w miarę potrzeby; zmiana → nowe grupy wiązań).
     dgas: wgpu::Buffer,
     dcell: wgpu::Buffer,
+    dheat: wgpu::Buffer,
+    /// Kopia rekordów przewodzenia na karcie: (T zamkniętej, c, k, wrzenie, htc).
+    mirror_heat: Vec<[f32; 5]>,
     /// Kopia tego, co leży na karcie: gaz AoS (13/komórkę) i geometria (4).
     mirror_gas: Vec<f32>,
     mirror_cell: Vec<[f32; 4]>,
@@ -100,6 +110,9 @@ pub struct GpuTransport {
     /// Wysłany transport czekający na odczyt: (w, h, bajty, przesunięcie ν_t, kanał mapowania).
     #[allow(clippy::type_complexity)]
     pending: Option<(usize, usize, u64, u64, Arc<std::sync::atomic::AtomicU32>)>,
+    /// Przesunięcie T po przewodzeniu w buforze odczytu (gdy ciepło na karcie).
+    pending_heat: Option<u64>,
+    heat_check: bool,
 }
 
 /// Wejście jednego wywołania transportu (z pracą ciśnienia i dyfuzją).
@@ -128,6 +141,16 @@ pub struct TransportInput<'a> {
     pub n_sub: usize,
     pub ratio: f32,
     pub present: u32,
+    /// Przewodzenie ciepła po transporcie (krok następnego podkroku) na
+    /// karcie: na komórkę (T lub −1 — ze stanu gazu, pojemność [J/K] lub < 0
+    /// dla gazu otwartego — liczony na karcie, przewodność, T wrzenia lub −1,
+    /// htc wrzenia).
+    pub heat: Option<&'a [[f32; 5]]>,
+    /// Temperatura otoczenia poza światem [K] (przewodzenie).
+    pub t_amb: f32,
+    /// Kontrola (SBX_CHECK_HEAT): przewodzenie policzone, ale nie zapisane
+    /// do stanu na karcie (CPU liczy swoje i porównuje).
+    pub heat_check: bool,
 }
 
 impl GpuTransport {
@@ -173,6 +196,10 @@ impl GpuTransport {
                 entry(16, false),
                 entry(17, false),
                 entry(18, false),
+                entry(19, false),
+                entry(20, false),
+                entry(21, true),
+                entry(22, false),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -184,9 +211,10 @@ impl GpuTransport {
         let (faces, limiter, update) = (mk("faces"), mk("limiter"), mk("update"));
         let (load_gas, finish, diffuse) = (mk("load_gas"), mk("finish"), mk("diffuse"));
         let (scatter_gas, scatter_cell, store_back) = (mk("scatter_gas"), mk("scatter_cell"), mk("store_back"));
+        let (scatter_heat, heat_diffuse, heat_store) = (mk("scatter_heat"), mk("heat_diffuse"), mk("heat_store"));
         let (advect_faces, nu_smag, visc_walls) = (mk("advect_faces"), mk("nu_smag"), mk("visc_walls"));
         let mkd = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 1024, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-        let (dgas, dcell) = (mkd("t dgas"), mkd("t dcell"));
+        let (dgas, dcell, dheat) = (mkd("t dgas"), mkd("t dcell"), mkd("t dheat"));
         // Tabela gatunków (stała): współczynniki energii i R/M do EOS.
         let mut tab = [[0.0f32; 4]; 12];
         for (k, sp) in crate::simulation::species::ALL_SPECIES.iter().enumerate() {
@@ -196,7 +224,7 @@ impl GpuTransport {
         }
         let spec = device.create_buffer(&wgpu::BufferDescriptor { label: Some("t spec"), size: 12 * 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         queue.write_buffer(&spec, 0, bytemuck::cast_slice(&tab));
-        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, advect_faces, nu_smag, visc_walls, spec, bufs: None, dgas, dcell, mirror_gas: Vec::new(), mirror_cell: Vec::new(), synced: false, pending: None }
+        Self { device, queue, layout, faces, limiter, update, load_gas, finish, diffuse, scatter_gas, scatter_cell, store_back, scatter_heat, heat_diffuse, heat_store, advect_faces, nu_smag, visc_walls, spec, bufs: None, dgas, dcell, dheat, mirror_heat: Vec::new(), mirror_gas: Vec::new(), mirror_cell: Vec::new(), synced: false, pending: None, pending_heat: None, heat_check: false }
     }
 
     fn ensure(&mut self, w: usize, h: usize) {
@@ -221,7 +249,7 @@ impl GpuTransport {
         let flux = mk("t flux", nfaces * NQ * 4, st);
         let lim = mk("t lim", cells * NQ * 4, st);
         // Wynik + ścianki u, v (≈ 2 wartości na komórkę + brzegi).
-        let staging = mk("t staging", (cells * (NO + 3) + w + h + 2) * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
+        let staging = mk("t staging", (cells * (NO + 4) + w + h + 2) * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let aux = mk("t aux", cells * 8, st);
         let outb = mk("t out", cells * NO * 4, st);
         let gtmp = mk("t gas tmp", cells * 12 * 4, st);
@@ -230,10 +258,14 @@ impl GpuTransport {
         let fv2 = mk("t fv2", w * (h + 1) * 4, st);
         let nut = mk("t nu_t", cells * 4, st);
         let fprev = mk("t fprev", nfaces_uv(w, h) * 4, st);
+        let tall = mk("t heat T", cells * 4, st);
+        let hprop = mk("t heat props", cells * 16, st);
+        let tnew = mk("t heat T new", cells * 4, st);
         // Nowe bufory na karcie: kopia CPU nieaktualna — pełne wpisanie.
         self.mirror_gas.clear();
         self.mirror_cell.clear();
-        let old = Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, gres, fu2, fv2, nut, fprev, bind_ab: None, bind_ba: None, work: (flux, lim, gtmp) };
+        self.mirror_heat.clear();
+        let old = Bufs { w, h, params, cell, fu, fv, amb, sa, sb, staging, aux, outb, gres, fu2, fv2, nut, fprev, tall, hprop, tnew, bind_ab: None, bind_ba: None, work: (flux, lim, gtmp) };
         self.rebind(old);
     }
 
@@ -264,6 +296,10 @@ impl GpuTransport {
                     wgpu::BindGroupEntry { binding: 16, resource: b.fu2.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 17, resource: b.fv2.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 18, resource: b.nut.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 19, resource: b.tall.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 20, resource: b.hprop.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 21, resource: self.dheat.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 22, resource: b.tnew.as_entire_binding() },
                 ],
             })
         };
@@ -343,6 +379,34 @@ impl GpuTransport {
         (out, n_full, n_temp)
     }
 
+    /// Różnice rekordów przewodzenia względem kopii na karcie (aktualizuje
+    /// kopię): [indeks, T (−1 — ze stanu gazu), c, k, wrzenie, htc].
+    fn heat_deltas(&mut self, heat: &[[f32; 5]]) -> Vec<f32> {
+        const BLK: usize = 1024;
+        if self.mirror_heat.len() != heat.len() {
+            self.mirror_heat = vec![[f32::NAN; 5]; heat.len()];
+        }
+        self.mirror_heat
+            .par_chunks_mut(BLK)
+            .enumerate()
+            .map(|(blk, ms)| {
+                let mut v = Vec::new();
+                for (k, m) in ms.iter_mut().enumerate() {
+                    let i = blk * BLK + k;
+                    let want = heat[i];
+                    if want.iter().zip(m.iter()).all(|(a, b)| a.to_bits() == b.to_bits()) {
+                        continue;
+                    }
+                    *m = want;
+                    v.push(f32::from_bits(i as u32));
+                    v.extend_from_slice(&want);
+                }
+                v
+            })
+            .collect::<Vec<Vec<f32>>>()
+            .concat()
+    }
+
     /// Różnice geometrii względem kopii na karcie (aktualizuje kopię).
     fn cell_deltas(&mut self, cellv: &[[f32; 4]]) -> Vec<f32> {
         const BLK: usize = 1024;
@@ -368,9 +432,9 @@ impl GpuTransport {
     }
 
     /// Powiększa bufor różnic, jeśli trzeba (wtedy odtwarza grupy wiązań).
-    fn fit_delta_buffers(&mut self, dg_len: usize, dc_len: usize) {
+    fn fit_delta_buffers(&mut self, dg_len: usize, dc_len: usize, dh_len: usize) {
         let mut grown = false;
-        for (buf, len, label) in [(&mut self.dgas, dg_len, "t dgas"), (&mut self.dcell, dc_len, "t dcell")] {
+        for (buf, len, label) in [(&mut self.dgas, dg_len, "t dgas"), (&mut self.dcell, dc_len, "t dcell"), (&mut self.dheat, dh_len, "t dheat")] {
             let bytes = (len * 4) as u64;
             if bytes > buf.size() {
                 *buf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: bytes.next_power_of_two(), usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -408,7 +472,7 @@ impl GpuTransport {
         let (dg, n_dgas, n_dtemp) = self.gas_deltas(gas.0, gas.1, gas.2);
         let dc = self.cell_deltas(cell);
         self.synced = true;
-        self.fit_delta_buffers(dg.len(), dc.len());
+        self.fit_delta_buffers(dg.len(), dc.len(), 0);
         let b = self.bufs.as_ref().unwrap();
         let n_dcell = dc.len() / 5;
         let p = Params {
@@ -429,8 +493,8 @@ impl GpuTransport {
             vy1: y1 as u32,
             g,
             n_dtemp: n_dtemp as u32,
-            pad4: 0,
-            pad5: 0,
+            n_dheat: 0,
+            t_amb: 0.0,
         };
         self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
         if !dc.is_empty() {
@@ -514,7 +578,12 @@ impl GpuTransport {
         let (gas, temp, open, cellv) = (inp.gas, inp.temperature, inp.open, inp.cell);
         let ((dg, n_dgas, n_dtemp), dc) = if std::mem::take(&mut self.synced) && !full { ((Vec::new(), 0, 0), Vec::new()) } else { (self.gas_deltas(gas, temp, open), self.cell_deltas(cellv)) };
         let n_dcell = dc.len() / 5;
-        self.fit_delta_buffers(dg.len(), dc.len());
+        let dh = match inp.heat {
+            Some(heat) => self.heat_deltas(heat),
+            None => Vec::new(),
+        };
+        let n_dheat = dh.len() / 6;
+        self.fit_delta_buffers(dg.len(), dc.len(), dh.len());
         let b = self.bufs.as_ref().unwrap();
         let p = Params {
             w: w as u32,
@@ -534,10 +603,13 @@ impl GpuTransport {
             vy1: 0,
             g: 0.0,
             n_dtemp: n_dtemp as u32,
-            pad4: 0,
-            pad5: 0,
+            n_dheat: n_dheat as u32,
+            t_amb: inp.t_amb,
         };
         self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
+        if !dh.is_empty() {
+            self.queue.write_buffer(&self.dheat, 0, bytemuck::cast_slice(&dh));
+        }
         if !dg.is_empty() {
             self.queue.write_buffer(&self.dgas, 0, bytemuck::cast_slice(&dg));
         }
@@ -584,6 +656,18 @@ impl GpuTransport {
             pass.dispatch_workgroups(gc, 1, 1);
             pass.set_pipeline(&self.store_back);
             pass.dispatch_workgroups(gc, 1, 1);
+            if inp.heat.is_some() {
+                if n_dheat > 0 {
+                    pass.set_pipeline(&self.scatter_heat);
+                    pass.dispatch_workgroups((n_dheat as u32).div_ceil(WG), 1, 1);
+                }
+                pass.set_pipeline(&self.heat_diffuse);
+                pass.dispatch_workgroups(gc, 1, 1);
+                if !inp.heat_check {
+                    pass.set_pipeline(&self.heat_store);
+                    pass.dispatch_workgroups(gc, 1, 1);
+                }
+            }
         }
         let bytes = (w * h * NO * 4) as u64;
         enc.copy_buffer_to_buffer(&b.outb, 0, &b.staging, 0, bytes);
@@ -601,6 +685,14 @@ impl GpuTransport {
             enc.copy_buffer_to_buffer(&b.nut, 0, &b.staging, total, ncb);
             total += ncb;
         }
+        self.pending_heat = None;
+        self.heat_check = inp.heat_check;
+        if inp.heat.is_some() {
+            let ncb = (w * h * 4) as u64;
+            enc.copy_buffer_to_buffer(&b.tnew, 0, &b.staging, total, ncb);
+            self.pending_heat = Some(total);
+            total += ncb;
+        }
         self.queue.submit(Some(enc.finish()));
         let slice = b.staging.slice(..total);
         // Stan mapowania: 0 — w toku, 1 — gotowe, 2 — błąd.
@@ -616,8 +708,9 @@ impl GpuTransport {
     /// AoS w·h·NO wprost ze zmapowanego bufora), ścianki i ν_t do wyjść,
     /// kopia CPU stanu na karcie.
     #[allow(clippy::type_complexity)]
-    pub fn finish(&mut self, open: &[bool], ys: usize, ye: usize, faces_out: Option<(&mut [f32], &mut [f32])>, nut_out: Option<(&mut [f32], usize, usize)>, consume: impl FnOnce(&[f32])) {
+    pub fn finish(&mut self, open: &[bool], ys: usize, ye: usize, faces_out: Option<(&mut [f32], &mut [f32])>, nut_out: Option<(&mut [f32], usize, usize)>, heat_out: Option<&mut [f32]>, consume: impl FnOnce(&[f32])) {
         let Some((w, h, total, nut_at, st)) = self.pending.take() else { return };
+        let heat_at = self.pending_heat.take();
         let b = self.bufs.as_ref().unwrap();
         let slice = b.staging.slice(..total);
         super::gpu_fluid::wait_gpu_at(&self.device, 2);
@@ -637,6 +730,21 @@ impl GpuTransport {
                 let ys = y0.saturating_sub(1);
                 let ye = (y1 + 1).min(h);
                 nu_t[ys * w..ye * w].copy_from_slice(&all[o + ys * w..o + ye * w]);
+            }
+            if let (Some(t_out), Some(at)) = (heat_out, heat_at) {
+                // T po przewodzeniu w wierszach (komórki otwarte — też w
+                // wyniku transportu); kopia T komórek zamkniętych na karcie.
+                let o = at as usize / 4;
+                let tn = &all[o + ys * w..o + ye * w];
+                t_out[ys * w..ye * w].copy_from_slice(tn);
+                if self.mirror_heat.len() == w * h && !self.heat_check {
+                    self.mirror_heat[ys * w..ye * w].par_iter_mut().zip(tn.par_iter()).enumerate().for_each(|(k, (m, &t))| {
+                        // heat_store pisze tall tylko w komórkach zamkniętych.
+                        if !open[ys * w + k] {
+                            m[0] = t;
+                        }
+                    });
+                }
             }
             // Kopia CPU tego, co store_back zostawił na karcie.
             self.mirror_gas[ys * w * NQ..ye * w * NQ].par_chunks_mut(NQ).enumerate().for_each(|(k, m)| {

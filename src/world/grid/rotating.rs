@@ -1557,8 +1557,10 @@ impl Grid {
                 }
             }
         }
+        self.body_temp_cells.clear();
         for (i, (sum, n)) in acc {
             self.temperature[i] = sum / n as f32;
+            self.body_temp_cells.push(i);
         }
     }
 

@@ -4200,3 +4200,369 @@ fn capture_pressure_systems() {
     }
     println!("saved {} systems to {dir}", caps.len());
 }
+
+/// Wierność przy mniejszej liczbie podkroków brył:
+/// `SBX_FID_SCENES=otto,inline4 SBX_FID_CFG=16:0.25,8:0.5,4:2 cargo test --release substep_fidelity -- --ignored --nocapture`.
+/// SBX_CPU=1 — ścieżka CPU. Dla każdej sceny i konfiguracji (maks. podkroków : maks. przesunięcie
+/// powierzchni na podkrok [komórki]) — średnie obr/min w oknie, szczyt
+/// ciśnienia w pełnych komórkach gazu, najgorszy nadmiar ciśnienia komórki
+/// ciętej nad pełnymi sąsiadami (skoki w rogach), maks. prędkość ścianki.
+#[test]
+#[ignore]
+fn substep_fidelity() {
+    let scenes = std::env::var("SBX_FID_SCENES").unwrap_or_else(|_| "otto,inline4,wankel,diesel".into());
+    let cfgs: Vec<(usize, f32)> = std::env::var("SBX_FID_CFG")
+        .unwrap_or_else(|_| "16:0.25,8:0.5,5:2,4:2".into())
+        .split(',')
+        .map(|c| {
+            let mut it = c.split(':');
+            (it.next().unwrap().parse().unwrap(), it.next().map(|v| v.parse().unwrap()).unwrap_or(0.5))
+        })
+        .collect();
+    let ticks: usize = std::env::var("SBX_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
+    let window = ticks / 3;
+    let gpu = std::env::var_os("SBX_CPU").is_none();
+    println!("{:>8} {:>9} {:>6} {:>8} {:>8} {:>9} {:>9} {:>9} {:>7}", "scene", "cfg", "subs", "rpm", "rpm_sd", "pfull bar", "pcut bar", "cutexc", "max|u|");
+    for key in scenes.split(',') {
+        for &(nmax, shift) in &cfgs {
+            let sc = match key {
+                "otto" => crate::scenes::engine_otto(),
+                "diesel" => crate::scenes::engine_diesel(),
+                "inline4" => crate::scenes::engine_inline4(),
+                "wankel" => crate::scenes::engine_wankel(),
+                "boxer" => crate::scenes::engine_boxer(),
+                "v2" => crate::scenes::engine_v2(),
+                _ => panic!("unknown scene {key}"),
+            };
+            let fly = sc.flywheel;
+            let mut g = sc.grid;
+            if gpu {
+                g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+            }
+            g.substep_override = Some((nmax, shift));
+            let dt = 1.0 / 60.0;
+            let (mut rpm, mut subs) = (Vec::new(), 0usize);
+            let (mut pfull, mut pcut, mut cutexc, mut umax) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let t0 = std::time::Instant::now();
+            for t in 0..ticks {
+                subs += g.body_substeps_needed(dt);
+                g.step(dt);
+                if t + window < ticks {
+                    continue;
+                }
+                rpm.push(g.body_kinematics(fly).unwrap().3 * 60.0 / std::f32::consts::TAU);
+                let w = g.width;
+                for y in 1..g.height - 1 {
+                    for x in 1..w - 1 {
+                        let i = g.idx(x, y);
+                        if !g.gas_open(i) {
+                            continue;
+                        }
+                        // Pełne komórki: ciśnienie z równania stanu (zawsze aktualne);
+                        // cięte: rozwiązane (z niego liczą się siły na bryły).
+                        let phi = g.cell_phi(i);
+                        if phi >= 0.99 {
+                            pfull = pfull.max(g.pressure[i]);
+                            continue;
+                        }
+                        let p = g.pressure_solved[i].max(g.pressure[i]);
+                        pcut = pcut.max(p);
+                        // Nadmiar nad najwyższym pełnym sąsiadem w promieniu 2.
+                        let mut nb = 0.0f32;
+                        for yy in y.saturating_sub(2)..(y + 3).min(g.height) {
+                            for xx in x.saturating_sub(2)..(x + 3).min(w) {
+                                let j = g.idx(xx, yy);
+                                if g.gas_open(j) && g.cell_phi(j) >= 0.99 {
+                                    nb = nb.max(g.pressure[j]);
+                                }
+                            }
+                        }
+                        if nb > 1e4 && p / nb > cutexc {
+                            cutexc = p / nb;
+                        }
+                    }
+                }
+                let m = g.face_u.iter().chain(g.face_v.iter()).fold(0.0f32, |a, &v| if v.is_finite() { a.max(v.abs()) } else { f32::INFINITY });
+                umax = umax.max(m);
+            }
+            let n = rpm.len() as f32;
+            let mean = rpm.iter().sum::<f32>() / n;
+            let sd = (rpm.iter().map(|r| (r - mean).powi(2)).sum::<f32>() / n).sqrt();
+            println!(
+                "{key:>8} {:>9} {:6.2} {mean:8.1} {sd:8.1} {:9.1} {:9.1} {cutexc:9.2} {umax:7.0}   ({:.0} ms/tick)",
+                format!("{nmax}:{shift}"),
+                subs as f64 / ticks as f64,
+                pfull / 1e5,
+                pcut / 1e5,
+                t0.elapsed().as_secs_f64() * 1000.0 / ticks as f64
+            );
+        }
+    }
+}
+
+// ── Bilans moli i mas molowych (spalanie, spaliny, detonacje) ──────────
+
+/// Atomy (C, H, O, N) w molach na jednostkę objętości dla każdego gatunku
+/// (opary i mgły paliw jak ich surogaty: C8H18, C12H26, C2H5OH).
+fn species_atoms(s: Species) -> [f64; 4] {
+    match s {
+        Species::N2 => [0.0, 0.0, 0.0, 2.0],
+        Species::O2 => [0.0, 0.0, 2.0, 0.0],
+        Species::H2O | Species::WaterMist => [0.0, 2.0, 1.0, 0.0],
+        Species::CO2 => [1.0, 0.0, 2.0, 0.0],
+        Species::Gasoline | Species::GasolineMist => [8.0, 18.0, 0.0, 0.0],
+        Species::Diesel | Species::DieselMist => [12.0, 26.0, 0.0, 0.0],
+        Species::Ethanol | Species::EthanolMist => [2.0, 6.0, 1.0, 0.0],
+        Species::Soot => [1.0, 0.0, 0.0, 0.0],
+    }
+}
+
+/// Mole atomów C, H, O, N w stanie gazu.
+fn element_moles(g: &GasState) -> [f64; 4] {
+    let mut out = [0.0f64; 4];
+    for s in species::ALL_SPECIES {
+        let n = g[s as usize] as f64 / species::props(s).molar_mass;
+        for (o, a) in out.iter_mut().zip(species_atoms(s)) {
+            *o += n * a;
+        }
+    }
+    out
+}
+
+/// Suma po komórkach siatki: (masa gazu [kg], mole gazu bez cząstek,
+/// mole atomów C, H, O, N) — komórki bez brył, więc objętość komórki stała.
+fn grid_gas_totals(g: &Grid) -> (f64, f64, [f64; 4]) {
+    let v = combustion::CELL_VOLUME_M3 as f64;
+    let (mut mass, mut moles, mut el) = (0.0f64, 0.0f64, [0.0f64; 4]);
+    for gs in &g.gas {
+        mass += species::total_density(gs) * v;
+        moles += species::molar_concentration(gs) * v;
+        for (e, a) in el.iter_mut().zip(element_moles(gs)) {
+            *e += a * v;
+        }
+    }
+    (mass, moles, el)
+}
+
+fn grid_species_kg(g: &Grid, s: Species) -> f64 {
+    g.gas.iter().map(|gs| gs[s as usize] as f64).sum::<f64>() * combustion::CELL_VOLUME_M3 as f64
+}
+
+/// Przyrost liczby moli gazu na mol spalonego paliwa z prawdziwej
+/// stechiometrii: CₓHᵧOᵤ + (x + y/4 − z/2) O₂ → x CO₂ + y/2 H₂O.
+fn delta_moles_per_mol_fuel(fuel: Species) -> f64 {
+    let [c, h, o, _] = species_atoms(fuel);
+    let o2 = c + h / 4.0 - o / 2.0;
+    (c + h / 2.0) - (1.0 + o2)
+}
+
+#[test]
+fn gas_combustion_changes_mole_count_by_true_stoichiometry() {
+    // Mieszanka uboga (1,5× powietrza), żeby całe paliwo spłonęło. Benzyna
+    // +3,5, olej napędowy +5,5, etanol +1 mol gazu na mol paliwa.
+    for (fuel, o2_per_kg) in [(Species::Gasoline, 3.501), (Species::Diesel, 3.475), (Species::Ethanol, 2.084)] {
+        let mut g = stoich_mixture(fuel, 1.5 * o2_per_kg, 101_325.0, 1200.0);
+        let (n0, m0, el0) = (species::molar_concentration(&g), species::total_density(&g), element_moles(&g));
+        let fuel_mol0 = g[fuel as usize] as f64 / species::props(fuel).molar_mass;
+        let (mut t, mut ign) = (1200.0f32, 0.0f32);
+        for _ in 0..30 {
+            thermal::react_gas_cell(&mut g, &mut t, &mut ign, 1.0 / 60.0);
+        }
+        let fuel_mol1 = g[fuel as usize] as f64 / species::props(fuel).molar_mass;
+        assert!(fuel_mol1 < 1e-3 * fuel_mol0, "{fuel:?}: paliwo nie spłonęło ({fuel_mol1} z {fuel_mol0} mol/m³)");
+        let (n1, m1, el1) = (species::molar_concentration(&g), species::total_density(&g), element_moles(&g));
+        let expected = delta_moles_per_mol_fuel(fuel) * (fuel_mol0 - fuel_mol1);
+        assert!(((n1 - n0) - expected).abs() < 0.01 * expected, "{fuel:?}: przyrost moli {} mol/m³, ze stechiometrii {expected}", n1 - n0);
+        assert!((m1 - m0).abs() < 1e-5 * m0, "{fuel:?}: masa {m0} → {m1}");
+        for (k, name) in ["C", "H", "O", "N"].iter().enumerate() {
+            assert!((el1[k] - el0[k]).abs() <= 5e-3 * el0[k].max(1e-9), "{fuel:?}: atomy {name} {} → {}", el0[k], el1[k]);
+        }
+        // Średnia masa molowa spada (z cięższych cząsteczek paliwa i O₂
+        // powstaje więcej lżejszych), a ciśnienie przy tej samej T rośnie
+        // dokładnie jak liczba moli.
+        let (mm0, mm1) = (m0 / n0, species::mean_molar_mass(&g));
+        assert!(mm1 < mm0, "{fuel:?}: masa molowa {mm0} → {mm1}");
+        let mut g0 = stoich_mixture(fuel, 1.5 * o2_per_kg, 101_325.0, 1200.0);
+        let ratio = species::pressure(&g, 1500.0) / species::pressure(&g0, 1500.0);
+        assert!((ratio - n1 / n0).abs() < 1e-6, "{fuel:?}: p₁/p₀ = {ratio}, n₁/n₀ = {}", n1 / n0);
+    }
+}
+
+/// Zamknięte pudło ze stali (niezniszczalne — ściany z muru pękają od
+/// nadciśnienia wybuchu i naczynie przestaje być szczelne).
+fn steel_box(w: usize, h: usize) -> Grid {
+    let mut g = Grid::new(w, h);
+    for x in 0..w {
+        g.set_material(x, 0, Material::SteelPipe);
+        g.set_material(x, h - 1, Material::SteelPipe);
+    }
+    for y in 0..h {
+        g.set_material(0, y, Material::SteelPipe);
+        g.set_material(w - 1, y, Material::SteelPipe);
+    }
+    g
+}
+
+/// Wypełnia wnętrze zamkniętego pudła mieszanką `gas` w temperaturze `t`.
+fn fill_box_interior(g: &mut Grid, gas: GasState, t: f32) {
+    for y in 1..g.height - 1 {
+        for x in 1..g.width - 1 {
+            g.set_gas_state(x, y, gas, t);
+        }
+    }
+}
+
+#[test]
+fn combustion_in_a_closed_vessel_conserves_elements_and_adds_moles() {
+    // Zamknięte naczynie z uboższą mieszanką benzyny; iskra w środku, front
+    // płomienia przechodzi przez naczynie. Masa i atomy zachowane, przyrost
+    // moli = 3,5 × mole faktycznie spalonego paliwa.
+    let mut g = steel_box(24, 14);
+    fill_box_interior(&mut g, stoich_mixture(Species::Gasoline, 1.2 * 3.501, 101_325.0, 300.0), 300.0);
+    let fuel0 = grid_species_kg(&g, Species::Gasoline);
+    let (m0, n0, el0) = grid_gas_totals(&g);
+    for y in 6..9 {
+        for x in 11..14 {
+            g.set_temperature(x, y, 1600.0);
+        }
+    }
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+    }
+    let fuel1 = grid_species_kg(&g, Species::Gasoline);
+    let (m1, n1, el1) = grid_gas_totals(&g);
+    assert!(fuel1 < 0.5 * fuel0, "płomień powinien przejść przez naczynie: paliwo {fuel0} → {fuel1} kg");
+    let burned_mol = (fuel0 - fuel1) / species::props(Species::Gasoline).molar_mass;
+    let expected = 3.5 * burned_mol;
+    println!("moles {n0:.5} → {n1:.5} (Δ {:.5}, stoich {expected:.5}), mass {m0:.6} → {m1:.6}", n1 - n0);
+    assert!(((n1 - n0) - expected).abs() < 0.02 * expected, "przyrost moli {} vs stechiometria {expected}", n1 - n0);
+    assert!((m1 - m0).abs() < 1e-4 * m0, "masa gazu w zamkniętym naczyniu: {m0} → {m1}");
+    for (k, name) in ["C", "H", "O", "N"].iter().enumerate() {
+        assert!((el1[k] - el0[k]).abs() <= 2e-3 * el0[k], "atomy {name}: {} → {}", el0[k], el1[k]);
+    }
+    // Spaliny: CO₂ i H₂O w proporcji molowej 8 : 9 (C8H18), poza sadzą.
+    let co2 = grid_species_kg(&g, Species::CO2) / species::props(Species::CO2).molar_mass;
+    let h2o = grid_species_kg(&g, Species::H2O) / species::props(Species::H2O).molar_mass;
+    let soot = grid_species_kg(&g, Species::Soot) / species::props(Species::Soot).molar_mass;
+    assert!(((co2 + soot) / h2o - 8.0 / 9.0).abs() < 0.01, "C : H₂O w spalinach {:.4}, oczekiwane {:.4}", (co2 + soot) / h2o, 8.0 / 9.0);
+}
+
+#[test]
+fn exhaust_accumulates_in_a_sealed_room_until_oxygen_runs_out() {
+    // Szczelne pomieszczenie, kolejne porcje oparów benzyny (po 40% tego,
+    // co spala cały tlen) zapalane rozgrzaniem gazu. Po każdym cyklu: mole
+    // = początkowe + wprowadzone paliwo + 3,5 × spalone; CO₂ i H₂O rosną,
+    // O₂ maleje, nigdy poniżej zera; gdy tlen się kończy, paliwo zostaje.
+    let mut g = steel_box(20, 12);
+    let (_, n_start, _) = grid_gas_totals(&g);
+    let o2_kg = grid_species_kg(&g, Species::O2);
+    let interior: Vec<usize> = (0..g.material.len()).filter(|&i| g.gas_open(i)).collect();
+    let v = combustion::CELL_VOLUME_M3 as f64;
+    let fuel_per_cycle_kg = 0.4 * o2_kg / 3.501;
+    let m_f = species::props(Species::Gasoline).molar_mass;
+    let (mut injected_mol, mut burned_mol) = (0.0f64, 0.0f64);
+    let (mut co2_prev, mut h2o_prev, mut o2_prev) = (grid_species_kg(&g, Species::CO2), grid_species_kg(&g, Species::H2O), o2_kg);
+    let mut last_burned_frac = 1.0;
+    for cycle in 0..5 {
+        let fuel_before = grid_species_kg(&g, Species::Gasoline);
+        let add = (fuel_per_cycle_kg / v / interior.len() as f64) as f32;
+        for &i in &interior {
+            g.gas[i][Species::Gasoline as usize] += add;
+            g.temperature[i] = 1200.0;
+        }
+        let fuel_in = grid_species_kg(&g, Species::Gasoline);
+        injected_mol += (fuel_in - fuel_before) / m_f;
+        for _ in 0..90 {
+            g.step(1.0 / 60.0);
+        }
+        let fuel_after = grid_species_kg(&g, Species::Gasoline);
+        let burned = (fuel_in - fuel_after) / m_f;
+        burned_mol += burned;
+        last_burned_frac = burned / ((fuel_in - fuel_before) / m_f);
+        let (co2, h2o, o2) = (grid_species_kg(&g, Species::CO2), grid_species_kg(&g, Species::H2O), grid_species_kg(&g, Species::O2));
+        let (_, n, _) = grid_gas_totals(&g);
+        let expected_n = n_start + injected_mol + 3.5 * burned_mol;
+        println!("cycle {cycle}: burned {:.1}% of the dose, O2 {:.2}% of start, moles {n:.5} (expected {expected_n:.5})", 100.0 * last_burned_frac, 100.0 * o2 / o2_kg);
+        assert!((n - expected_n).abs() < 2e-3 * expected_n, "cykl {cycle}: mole {n} vs bilans {expected_n}");
+        // (Tolerancja 1e-5: zaokrąglenia f32 transportu, gdy nic już nie płonie.)
+        assert!(co2 >= co2_prev * (1.0 - 1e-5) && h2o >= h2o_prev * (1.0 - 1e-5) && o2 <= o2_prev * (1.0 + 1e-5) + 1e-12, "cykl {cycle}: spaliny powinny narastać, a tlen maleć");
+        let o2_min = interior.iter().map(|&i| g.gas[i][Species::O2 as usize]).fold(f32::MAX, f32::min);
+        assert!(o2_min >= 0.0, "cykl {cycle}: ujemny tlen {o2_min}");
+        (co2_prev, h2o_prev, o2_prev) = (co2, h2o, o2);
+    }
+    assert!(o2_prev < 0.05 * o2_kg, "tlen powinien się wyczerpać: zostało {:.1}%", 100.0 * o2_prev / o2_kg);
+    assert!(last_burned_frac < 0.1, "bez tlenu nowa porcja nie powinna się palić: spłonęło {:.1}%", 100.0 * last_burned_frac);
+}
+
+#[test]
+fn gunpowder_detonation_releases_gas_of_the_stated_composition() {
+    // Proch: 43% masy przechodzi w gaz (CO₂ 60%, N₂ 40% masowo) — przyrost
+    // masy i moli gazu w zamkniętym pudle dokładnie taki.
+    let mut g = closed_box(16, 16);
+    g.set_material(8, 8, Material::Gunpowder);
+    let i = g.idx(8, 8);
+    let powder_kg = (properties(Material::Gunpowder).density * combustion::CELL_VOLUME_M3 * g.fuel_fraction[i]) as f64;
+    let (m0, n0, _) = grid_gas_totals(&g);
+    let (co2_0, n2_0) = (grid_species_kg(&g, Species::CO2), grid_species_kg(&g, Species::N2));
+    g.set_temperature(8, 8, properties(Material::Gunpowder).ignition_temperature + 50.0);
+    g.step_combustion(1.0 / 60.0);
+    assert_eq!(g.material[i], Material::Ash, "proch powinien wybuchnąć");
+    let (m1, n1, _) = grid_gas_totals(&g);
+    let gas_kg = 0.43 * powder_kg;
+    let expected_mol = gas_kg * (0.6 / species::props(Species::CO2).molar_mass + 0.4 / species::props(Species::N2).molar_mass);
+    assert!(((m1 - m0) - gas_kg).abs() < 1e-3 * gas_kg, "masa gazu z detonacji {} kg, oczekiwane {gas_kg}", m1 - m0);
+    assert!(((n1 - n0) - expected_mol).abs() < 1e-3 * expected_mol, "mole gazu z detonacji {}, oczekiwane {expected_mol}", n1 - n0);
+    let (dco2, dn2) = (grid_species_kg(&g, Species::CO2) - co2_0, grid_species_kg(&g, Species::N2) - n2_0);
+    assert!((dco2 / (dco2 + dn2) - 0.6).abs() < 1e-3, "udział CO₂ w gazach detonacji {}", dco2 / (dco2 + dn2));
+    // Lżejsze N₂ i cięższe CO₂: średnia masa molowa gazów detonacji ~36 g/mol.
+    let m_det = gas_kg / expected_mol;
+    assert!((m_det - 0.0357).abs() < 0.001, "masa molowa gazów detonacji {m_det}");
+}
+
+#[test]
+fn wood_fire_in_a_sealed_room_conserves_mass_and_dies_out_for_lack_of_oxygen() {
+    // Palenisko: drewno osadzone w grubej stalowej podłodze (podparte, więc
+    // nie pęka od nadciśnienia pożaru), odsłonięte od góry. Masa gazu rośnie
+    // dokładnie o spalone paliwo stałe (paliwo + O₂ → CO₂ + H₂O), a ogień
+    // gaśnie, zanim zużyje cały tlen (próg ~70% udziału O₂ otoczenia).
+    let (w, h) = (24, 16);
+    let mut g = steel_box(w, h);
+    for y in h - 4..h - 1 {
+        for x in 1..w - 1 {
+            g.set_material(x, y, Material::SteelPipe);
+        }
+    }
+    let cell_kg = (properties(Material::Wood).density * combustion::CELL_VOLUME_M3) as f64;
+    let wood: Vec<usize> = (10..14).map(|x| g.idx(x, h - 4)).collect();
+    for &i in &wood {
+        let (x, y) = (i % w, i / w);
+        g.set_material(x, y, Material::Wood);
+        g.set_temperature(x, y, properties(Material::Wood).ignition_temperature + 200.0);
+    }
+    let (m0, _, _) = grid_gas_totals(&g);
+    let mut burned = 0.0f64;
+    let mut burned_late = 0.0f64;
+    for k in 0..2400 {
+        let before: Vec<f32> = wood.iter().map(|&i| g.fuel_fraction[i]).collect();
+        g.step(1.0 / 60.0);
+        for (&i, &f0) in wood.iter().zip(&before) {
+            // Spalone = ubytek paliwa w komórce, która dalej jest drewnem
+            // albo wypaliła się na popiół (nie: rozbita na gruz).
+            if matches!(g.material[i], Material::Wood | Material::Ash) {
+                let d = (f0 - g.fuel_fraction[i]).max(0.0) as f64 * cell_kg;
+                burned += d;
+                if k >= 2100 {
+                    burned_late += d;
+                }
+            }
+        }
+    }
+    let (m1, _, _) = grid_gas_totals(&g);
+    println!("wood burned {burned:.6} kg (last 5 s {burned_late:.2e}), gas mass {m0:.6} → {m1:.6} kg");
+    assert!(burned > 1e-4, "drewno powinno się zapalić: {burned} kg");
+    assert!(((m1 - m0) - burned).abs() < 0.02 * burned, "przyrost masy gazu {} kg vs spalone paliwo {burned} kg", m1 - m0);
+    assert!(burned_late < 1e-3 * burned, "ogień powinien zgasnąć z braku tlenu: w ostatnich 5 s spłonęło {burned_late} kg");
+    let o2 = grid_species_kg(&g, Species::O2) / m1;
+    let o2_frac0 = species::AIR_MASS_FRACTION_O2;
+    assert!(o2 > 0.5 * o2_frac0 && o2 < 0.95 * o2_frac0, "udział O₂ po zgaśnięciu {o2:.4} (otoczenie {o2_frac0:.4})");
+}

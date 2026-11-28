@@ -164,6 +164,16 @@ pub struct Grid {
     /// a różnica φ − φ_prev wchodzi do równania ciśnienia jako źródło
     /// dywergencji — sprężanie rozkłada solver, a nie lokalne skoki.
     phi_prev: Vec<f32>,
+    /// Nadpisanie limitów podkroków brył (maks. podkroków, maks. przesunięcie
+    /// powierzchni na podkrok [komórki]) — do pomiarów wierności.
+    pub(crate) substep_override: Option<(usize, f32)>,
+    /// Przewodzenie następnego podkroku policzone już zaraz po transporcie
+    /// (w `step_pressure`, na karcie albo na CPU).
+    pub(crate) heat_done_ahead: bool,
+    /// `step_pressure` może policzyć przewodzenie następnego podkroku.
+    pub(crate) heat_ahead_allowed: bool,
+    /// Komórki, którym ostatnie `body_temps_to_grid` wpisało T bryły.
+    pub(crate) body_temp_cells: Vec<usize>,
     /// Ciśnienie cieczy sprowadzone do y = 0 dla zbiornika komórki (p =
     /// liquid_ref + ρ·g·y) i ciśnienie gazu nad nim; NaN — nieznane.
     /// Przejściowe (co tick w `step_liquid_pressure_flow`).
@@ -238,6 +248,10 @@ impl Grid {
             body_fraction: vec![0.0; width * height],
             body_owner: vec![-1; width * height],
             phi_prev: vec![1.0; width * height],
+            substep_override: None,
+            heat_done_ahead: false,
+            heat_ahead_allowed: false,
+            body_temp_cells: Vec::new(),
             liquid_ref: vec![f32::NAN; width * height],
             liquid_gas_p: vec![f32::NAN; width * height],
             body_liquid: Vec::new(),
@@ -511,18 +525,26 @@ impl Grid {
         let wet_bodies = !self.rotating_bodies.is_empty() && self.material.iter().any(|&m| is_liquid(m));
         lap(0);
 
-        for _ in 0..n {
+        for sub in 0..n {
             if wet_bodies {
                 self.fill_vacuum_cells();
             }
             let before = self.body_snapshots();
             lap(1);
             // Przewodzenie w każdym podkroku: raz na tick (z pełnym Δt)
-            // psuło zapłon rzędowej czwórki (accept_inline4_runs).
-            self.step_heat_conduction(h);
+            // psuło zapłon rzędowej czwórki (accept_inline4_runs). Zwykle
+            // policzone już zaraz po transporcie poprzedniego podkroku
+            // (`heat_done_ahead`; bez kroku gazu — tutaj).
+            if !std::mem::take(&mut self.heat_done_ahead) {
+                self.step_heat_conduction(h);
+            }
             self.step_all_combustion(h);
             lap(2);
+            // Przewodzenie następnego podkroku zaraz po transporcie — nie w
+            // ostatnim (stan nie przechodzi przez granicę ticku: zapis sceny).
+            self.heat_ahead_allowed = sub + 1 < n;
             self.step_pressure(h);
+            self.heat_ahead_allowed = false;
             lap(3);
             self.step_rotating_bodies(h);
             lap(4);
@@ -561,12 +583,17 @@ impl Grid {
     pub(crate) fn body_substeps_needed(&self, dt: f32) -> usize {
         // Limit podkroków (SBX_MAX_SUBSTEPS — do eksperymentów).
         static MAX_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-        let max_substeps = MAX_OVERRIDE.get_or_init(|| std::env::var("SBX_MAX_SUBSTEPS").ok().and_then(|v| v.parse().ok())).unwrap_or(8);
+        let mut max_substeps = MAX_OVERRIDE.get_or_init(|| std::env::var("SBX_MAX_SUBSTEPS").ok().and_then(|v| v.parse().ok())).unwrap_or(8);
         /// Limit dla brył bez kolizji: przy zbyt dużym kroku zamiatanie
         /// komórek przy ścianie rozsadza gaz (NaN w całym świecie).
         const MAX_SUBSTEPS_SLIDING: usize = 32;
         /// Maks. przesunięcie powierzchni (wzdłuż normalnej) na podkrok [komórki].
         const BODY_MAX_SHIFT_CELLS: f32 = 0.5;
+        let mut max_shift = BODY_MAX_SHIFT_CELLS;
+        if let Some((n, sh)) = self.substep_override {
+            max_substeps = n;
+            max_shift = sh;
+        }
         let cs = heat::CELL_SIZE_M;
         // Przewidywana prędkość kątowa i liniowa: silnik może w tym ticku
         // rozpędzić bryłę od zera do swojej prędkości, a przekładnie i listwy
@@ -621,7 +648,7 @@ impl Grid {
                 }
             }
         }
-        let n = |v: f32| (v * dt / (BODY_MAX_SHIFT_CELLS * cs)).ceil() as usize;
+        let n = |v: f32| (v * dt / (max_shift * cs)).ceil() as usize;
         n(v_max).clamp(1, max_substeps).max(n(v_slide).min(MAX_SUBSTEPS_SLIDING))
     }
 

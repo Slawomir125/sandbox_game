@@ -33,6 +33,12 @@ use crate::simulation::species::{self, GasState, NS};
 
 /// Liczba wielkości transportowanych: gatunki + energia wewnętrzna.
 const NQ: usize = NS + 1;
+
+/// Przewodzenie ciepła na karcie razem z transportem (SBX_GPU_HEAT=0 wyłącza).
+pub(crate) fn gpu_heat_enabled() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("SBX_GPU_HEAT").map(|v| v != "0").unwrap_or(true))
+}
 type Q = [f32; NQ];
 
 /// Stała Smagorinsky'ego (typowa wartość dla przepływów swobodnych).
@@ -557,6 +563,12 @@ impl Grid {
         lap(4);
         if !std::mem::take(&mut self.pressure_scratch.diffused_on_gpu) {
             self.diffuse_species(dt, y0, y1, ya, yb);
+        }
+        // Przewodzenie następnego podkroku zaraz po transporcie (na karcie
+        // liczy je transport, tu — ścieżka CPU), ta sama kolejność na obu.
+        if self.heat_ahead_allowed && !self.heat_done_ahead {
+            self.step_heat_conduction(dt);
+            self.heat_done_ahead = true;
         }
         lap(5);
         let _ = (w, h);
@@ -2013,6 +2025,14 @@ impl Grid {
         // Ścieżka GPU: podkroki, praca ciśnienia, powrót do (ρₖ, T) i dyfuzja
         // gatunków na karcie (ten sam schemat), wynik wprost do siatki.
         if gpu_path {
+            // Przewodzenie następnego podkroku na karcie, zaraz po transporcie
+            // (z wymianą z bryłami jak w `step_heat_conduction`).
+            let gpu_heat = gpu_heat_enabled() && self.heat_ahead_allowed;
+            let heat_check = gpu_heat && std::env::var_os("SBX_CHECK_HEAT").is_some();
+            if gpu_heat {
+                self.body_temps_to_grid();
+            }
+            let heat_rec = if gpu_heat { self.gpu_heat_records() } else { Vec::new() };
             let mut cell = std::mem::take(&mut self.pressure_scratch.gpu_cell);
             let ps = &self.pressure_scratch;
             let (gas, temperature, og, pm) = (&self.gas, &self.temperature, &self.open_gas_scratch, &self.process_mask);
@@ -2054,6 +2074,9 @@ impl Grid {
                 n_sub,
                 ratio,
                 present: present_mask,
+                heat: gpu_heat.then_some(&heat_rec[..]),
+                t_amb: AMBIENT_TEMPERATURE,
+                heat_check,
             };
             let mut t = std::time::Instant::now();
             // Ścianki poprawione na karcie wracają razem z wynikiem transportu
@@ -2082,7 +2105,9 @@ impl Grid {
             let (gas, temperature, pressure, phi_prev, peak, solved) = (&mut self.gas, &mut self.temperature, &mut self.pressure, &mut self.phi_prev, &mut self.pressure_peak, &mut self.pressure_solved);
             let faces_out = gpu_solved.then_some((&mut fu_new[..], &mut fv_new[..]));
             let nut_out = want_nut.then_some((&mut nu_t[..], y0, y1));
-            self.gpu.as_mut().unwrap().transport.finish(og, ys, ye, faces_out, nut_out, |out| {
+            let mut t_heat = if gpu_heat { vec![0.0f32; w * h] } else { Vec::new() };
+            let heat_out = gpu_heat.then_some(&mut t_heat[..]);
+            self.gpu.as_mut().unwrap().transport.finish(og, ys, ye, faces_out, nut_out, heat_out, |out| {
                 gas[rows.clone()]
                     .par_chunks_mut(w)
                     .zip(temperature[rows.clone()].par_chunks_mut(w))
@@ -2112,6 +2137,27 @@ impl Grid {
             self.pressure_scratch.nu_t = nu_t;
             self.face_u = fu_new;
             self.face_v = fv_new;
+            if gpu_heat {
+                if heat_check {
+                    // Kontrola: CPU liczy przewodzenie na tym samym stanie.
+                    self.step_heat_conduction(dt);
+                    let mut worst = (0.0f32, 0usize);
+                    for i in ys * w..ye * w {
+                        if self.process_mask[i] {
+                            let d = (self.temperature[i] - t_heat[i]).abs();
+                            if d > worst.0 {
+                                worst = (d, i);
+                            }
+                        }
+                    }
+                    let (d, i) = worst;
+                    eprintln!("heat check: max |ΔT| {d:.3e} K at ({},{}) T {:.2} gpu {:.2}", i % w, i / w, self.temperature[i], t_heat[i]);
+                } else {
+                    self.temperature[ys * w..ye * w].copy_from_slice(&t_heat[ys * w..ye * w]);
+                    self.grid_temps_to_bodies();
+                }
+                self.heat_done_ahead = true;
+            }
             stage_add(9, &mut t);
             self.pressure_scratch.diffused_on_gpu = true;
             self.pressure_scratch.gpu_cell = cell;
