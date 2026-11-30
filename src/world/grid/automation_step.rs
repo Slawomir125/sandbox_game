@@ -332,13 +332,13 @@ impl Grid {
     pub(super) fn open_valve_cell(&mut self, i: usize, open: Material) {
         let (cx, cy) = (i % self.width, i / self.width);
         self.material[i] = open;
-        if species::total_density(&self.gas[i]) <= 1e-9 {
-            // Zawór nigdy nieotwarty (np. świeżo postawiony): powietrze
-            // otoczenia w jego objętości.
-            let p = self.ambient_pressure_row(cy as isize);
-            self.gas[i] = species::air_state(p, self.temperature[i].max(1.0) as f64);
-        }
         self.phi_prev[i] = 1.0 - self.body_fraction[i];
+        if species::total_density(&self.gas[i]) <= 1e-9 {
+            // Opróżniona kieszeń zaworu (postawiony zawór ma powietrze
+            // otoczenia — `set_material`): gaz od sąsiadów, masa zachowana.
+            self.gas[i] = species::NO_GAS;
+            self.fill_to_neighbour_density(i);
+        }
         self.pressure[i] = self.cell_gas_pressure(i) as f32;
         self.pressure_solved[i] = self.pressure[i];
         self.wake_cell(cx, cy);

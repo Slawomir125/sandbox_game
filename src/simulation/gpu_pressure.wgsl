@@ -17,7 +17,7 @@ struct P {
     qr0: u32,  // zakres poprzedniego rozwiązania (rozgrzewka)
     qr1: u32,
     groups: u32,
-    pad: u32,
+    sealed: u32,  // 1 — brzeg świata jest ścianą (bez atmosfery)
 };
 
 @group(0) @binding(0) var<uniform> p: P;
@@ -42,7 +42,7 @@ struct P {
 @group(0) @binding(15) var<storage, read_write> e: array<f32>;      // prawa strona/wynik PCG (lokalnie)
 @group(0) @binding(16) var<storage, read_write> pcoef: array<vec4<f32>>; // poziom 0 PCG (kx, ky, diag, unk)
 // Wejście transportu na komórkę (p po rozwiązaniu, ν_t) i ν_t z etapu prędkości.
-@group(0) @binding(17) var<storage, read_write> aux: array<vec2<f32>>;
+@group(0) @binding(17) var<storage, read_write> aux: array<vec4<f32>>;
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
 // Mianownik członu konwekcyjnego ścianek (≥ 1): [ściany u | ściany v],
 // jak `PressureScratch::f_u/f_v` na CPU.
@@ -66,6 +66,8 @@ const NS: u32 = 12u;
 const PHI_MIN: f32 = 0.05;
 
 fn n_cells() -> u32 { return p.w * p.h; }
+// Brzeg świata przepuszcza gaz (otwarta atmosfera, nie `WorldBoundary::Sealed`).
+fn edge_open() -> bool { return p.sealed == 0u; }
 fn is_open(x: i32, y: i32) -> bool { return cell[u32(y) * p.w + u32(x)].z > 0.5; }
 fn unknown(x: i32, y: i32) -> bool {
     let i = u32(y) * p.w + u32(x);
@@ -123,6 +125,30 @@ fn gamma_of(i: u32) -> f64 {
     return gamma;
 }
 
+// Ściśliwość izentropowa z siecznej przez p* i p_g (`isentropic::compressibility`;
+// potęga w f32 — WGSL nie ma pow dla f64).
+fn compressibility(p_star: f64, p_guess: f64, gamma: f64) -> f64 {
+    let ps = max(p_star, f64(1.0));
+    let ratio = p_guess / ps;
+    // (NaN nie spełnia żadnego porównania — też styczna.)
+    if (!(ratio >= f64(0.05) && ratio <= f64(20.0)) || abs(ratio - f64(1.0)) <= f64(1e-3)) {
+        return f64(1.0) / (gamma * ps);
+    }
+    let v = pow(f32(f64(1.0) / ratio), f32(f64(1.0) / gamma));
+    return (f64(v) - f64(1.0)) / (ps - p_guess);
+}
+
+// Komórka bez bryły w tym kroku (φ = φ_old = 1) — `Grid::body_free`.
+fn body_free(i: u32) -> bool { return cell[i].x >= 1.0 && cell[i].y >= 1.0; }
+
+// Stan po izentropowym rozprężeniu od p* do p (`isentropic::Expansion`):
+// (czynnik gęstości, czynnik energii).
+fn expansion(i: u32) -> vec2<f32> {
+    if (!unk_i(i) || !body_free(i) || pstar[i] <= f64(0.0)) { return vec2<f32>(1.0, 1.0); }
+    let r = clamp(f32(p_new(i) / pstar[i]), 0.25, 4.0);
+    return vec2<f32>(pow(r, f32(f64(1.0) / gamma_of(i))), r);
+}
+
 fn face_rho2(oa: bool, ia: u32, ob: bool, ib: u32) -> f32 {
     if (oa && ob) { return 0.5 * (rho[ia] + rho[ib]); }
     if (oa) { return rho[ia]; }
@@ -152,7 +178,11 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p_c = pstar[i];
     let phi = cell[i].y;
     let gamma = gamma_of(i);
-    var diag = f64(phi) / (gamma * max(p_c, f64(1.0)) * dtd);
+    // Ściśliwość: sieczna przez p* i ciśnienie z poprzedniego rozwiązania
+    // (psol = `pressure_solved`, jak na CPU); przy bryle — styczna w p*.
+    var p_guess = p_c;
+    if (body_free(i)) { p_guess = f64(psol[i]); }
+    var diag = f64(phi) * compressibility(p_c, p_guess, gamma) / dtd;
     var ax = f64(0.0);
     var ay = f64(0.0);
     let al = min(phi_at(x - 1, y), phi_at(x, y));
@@ -178,7 +208,7 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
         let outside = nx < 0 || nx >= w || ny < 0 || ny >= h;
         // Ścianka otwarta: obie strony gazem (brzeg świata — strona wewnętrzna).
         var face_open = false;
-        if (outside) { face_open = true; } else { face_open = is_open(nx, ny); }
+        if (outside) { face_open = edge_open(); } else { face_open = is_open(nx, ny); }
         // (komórka i jest niewiadomą ⇒ otwarta)
         if (!face_open) { continue; }
         var rf = 1.0;
@@ -412,7 +442,7 @@ fn correct_faces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_i
         let y = i32(idx / (p.w + 1u));
         let act = (x > 0 && act_cell(x - 1, y)) || (x < w && act_cell(x, y));
         var op = false;
-        if (x == 0) { op = is_open(0, y); } else if (x == w) { op = is_open(w - 1, y); } else { op = is_open(x - 1, y) && is_open(x, y); }
+        if (x == 0) { op = edge_open() && is_open(0, y); } else if (x == w) { op = edge_open() && is_open(w - 1, y); } else { op = is_open(x - 1, y) && is_open(x, y); }
         if (u32(y) >= p.y0 && u32(y) < p.y1 && act && op) {
             var pl = f64(0.0);
             var pr = f64(0.0);
@@ -435,7 +465,7 @@ fn correct_faces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_i
         let y = i32(j / p.w);
         let act = (y > 0 && act_cell(x, y - 1)) || (y < h && act_cell(x, y));
         var op = false;
-        if (y == 0) { op = is_open(x, 0); } else if (y == h) { op = is_open(x, h - 1); } else { op = is_open(x, y - 1) && is_open(x, y); }
+        if (y == 0) { op = edge_open() && is_open(x, 0); } else if (y == h) { op = edge_open() && is_open(x, h - 1); } else { op = is_open(x, y - 1) && is_open(x, y); }
         if (u32(y) >= p.y0 && u32(y) <= min(p.y1, p.h) && act && op) {
             var pu = f64(0.0);
             var pd = f64(0.0);
@@ -470,12 +500,12 @@ fn fin6(@builtin(local_invocation_id) lid: vec3<u32>) {
     if (lid.x == 0u) { scal[6] = red[0]; }
 }
 
-// Wejście transportu: (p po rozwiązaniu, ν_t).
+// Wejście transportu: (p po rozwiązaniu, ν_t, czynniki rozprężenia).
 @compute @workgroup_size(256)
 fn fill_aux(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
     if (i >= n_cells()) { return; }
-    aux[i] = vec2<f32>(f32(p_new(i)), nut[i]);
+    aux[i] = vec4<f32>(f32(p_new(i)), nut[i], expansion(i));
 }
 
 
@@ -650,15 +680,15 @@ fn pm_at(x: i32, y: i32) -> bool {
 fn u_open(x: i32, y: i32) -> bool {
     let l = x > 0 && og_at(x - 1, y);
     let r = x < i32(p.w) && og_at(x, y);
-    if (x == 0) { return r; }
-    if (x == i32(p.w)) { return l; }
+    if (x == 0) { return edge_open() && r; }
+    if (x == i32(p.w)) { return edge_open() && l; }
     return l && r;
 }
 fn v_open(x: i32, y: i32) -> bool {
     let u = y > 0 && og_at(x, y - 1);
     let d = y < i32(p.h) && og_at(x, y);
-    if (y == 0) { return d; }
-    if (y == i32(p.h)) { return u; }
+    if (y == 0) { return edge_open() && d; }
+    if (y == i32(p.h)) { return edge_open() && u; }
     return u && d;
 }
 // Ciśnienie strony ścianki: komórka (indeks ≥ 0) albo atmosfera wiersza.

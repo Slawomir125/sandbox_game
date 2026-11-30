@@ -394,7 +394,7 @@ impl Grid {
     /// Gaz z komórki zalewanej cieczą do jednego sąsiada najlepiej
     /// połączonego z resztą gazu (najwięcej otwartych sąsiadów; remis — w
     /// górę). Zwraca false, gdy gaz nie ma ujścia (komórka nie może być celem).
-    fn push_gas_out(&mut self, t: usize) -> bool {
+    pub(super) fn push_gas_out(&mut self, t: usize) -> bool {
         if self.gas_outlet(t).is_none() {
             return false;
         }

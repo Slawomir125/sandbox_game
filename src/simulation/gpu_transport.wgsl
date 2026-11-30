@@ -26,6 +26,7 @@ struct P {
     n_dtemp: u32,  // komórki ze zmienioną tylko temperaturą (za pełnymi)
     n_dheat: u32,  // zmienione rekordy przewodzenia ciepła
     t_amb: f32,    // temperatura otoczenia poza światem [K]
+    sealed: u32,   // 1 — brzeg świata jest ścianą (bez atmosfery)
 };
 // Układ na GPU: składowa-główny (SoA) — src/dst/lim[k·NC + i],
 // flux[k·NF + f] — sąsiednie wątki czytają sąsiednie adresy.
@@ -42,8 +43,9 @@ struct P {
 @group(0) @binding(8) var<storage, read_write> lim: array<f32>;
 // Gatunki: (a = cp_a − R/M lub cp_a dla cząstek, b = cp_b/2, R/M lub 0, 0).
 @group(0) @binding(9) var<storage, read> spec: array<vec4<f32>, 12>;
-// Na komórkę: (p po rozwiązaniu, lepkość turbulentna ν_t).
-@group(0) @binding(10) var<storage, read> aux: array<vec2<f32>>;
+// Na komórkę: (p po rozwiązaniu, lepkość turbulentna ν_t, czynnik gęstości
+// i energii gazu rozprężonego do p — `isentropic::Expansion`).
+@group(0) @binding(10) var<storage, read> aux: array<vec4<f32>>;
 // Wynik AoS [i·15 + k]: 12 gatunków, T, p z EOS, p po rozwiązaniu.
 @group(0) @binding(11) var<storage, read_write> outb: array<f32>;
 // Gatunki po pracy ciśnienia (SoA), wejście dyfuzji.
@@ -74,10 +76,14 @@ const TURBULENT_SCHMIDT: f32 = 0.7;
 
 const CLOSED: i32 = -1000000;
 
+// Brzeg świata przepuszcza gaz (otwarta atmosfera, nie `WorldBoundary::Sealed`).
+fn edge_open() -> bool { return p.sealed == 0u; }
+
 // Kod strony: ≥ 0 komórka; CLOSED; inaczej −(wiersz+2) = atmosfera wiersza.
 fn side(x: i32, y: i32) -> i32 {
     let w = i32(p.w);
     let h = i32(p.h);
+    if (!edge_open() && (x < 0 || x >= w || y < 0 || y >= h)) { return CLOSED; }
     if (x < 0 || x >= w) {
         if (y >= 0 && y < h) { return -(y + 2); }
         return CLOSED;
@@ -91,8 +97,10 @@ fn side(x: i32, y: i32) -> i32 {
 
 fn value(code: i32, k: u32) -> f32 {
     if (code >= 0) {
+        // Stan rozprężony do ciśnienia z rozwiązania (w nim gaz wypływa).
         let c = u32(code);
-        return src[k * nc() + c] / max(cell[c].x, PHI_MIN);
+        let e = select(aux[c].z, aux[c].w, k == NS);
+        return src[k * nc() + c] * e / max(cell[c].x, PHI_MIN);
     }
     let row = u32(-code - 2 + 1); // indeks w tablicy amb: wiersz + 1
     return amb[row * NQ + k];
@@ -157,7 +165,7 @@ fn faces(@builtin(global_invocation_id) gid: vec3<u32>) {
         let base = idx;
         let is_active = (x > 0 && pm_at(x - 1, y)) || (x < w && pm_at(x, y));
         var open = false;
-        if (x == 0) { open = open_at(0, y); } else if (x == w) { open = open_at(w - 1, y); } else { open = open_at(x - 1, y) && open_at(x, y); }
+        if (x == 0) { open = edge_open() && open_at(0, y); } else if (x == w) { open = edge_open() && open_at(w - 1, y); } else { open = open_at(x - 1, y) && open_at(x, y); }
         if (!is_active || !open) {
             for (var k = 0u; k < NQ; k++) { flux[k * nf() + base] = 0.0; }
             return;
@@ -174,7 +182,7 @@ fn faces(@builtin(global_invocation_id) gid: vec3<u32>) {
     let base = idx;
     let is_active = (y > 0 && pm_at(x, y - 1)) || (y < h && pm_at(x, y));
     var open = false;
-    if (y == 0) { open = open_at(x, 0); } else if (y == h) { open = open_at(x, h - 1); } else { open = open_at(x, y - 1) && open_at(x, y); }
+    if (y == 0) { open = edge_open() && open_at(x, 0); } else if (y == h) { open = edge_open() && open_at(x, h - 1); } else { open = open_at(x, y - 1) && open_at(x, y); }
     if (!is_active || !open) {
         for (var k = 0u; k < NQ; k++) { flux[k * nf() + base] = 0.0; }
         return;
@@ -334,7 +342,7 @@ fn dflux(a: u32, b: u32, k: u32) -> f32 {
     let rb = rho_of(b);
     if (ra <= 0.0 || rb <= 0.0) { return 0.0; }
     let d = 0.5 * (diff_of(a) + diff_of(b)) * min(cell[a].y, cell[b].y);
-    let rho_f = 0.5 * (ra + rb);
+    let rho_f = min(ra, rb); // dodatniość bez obcinania (jak na CPU)
     return -rho_f * d * (gtmp[k * nc() + b] / rb - gtmp[k * nc() + a] / ra) / p.dx;
 }
 
@@ -411,15 +419,15 @@ fn ok_cell(x: i32, y: i32) -> bool { return cell[u32(y) * p.w + u32(x)].z > 0.5;
 
 fn u_open(x: i32, y: i32) -> bool {
     let w = i32(p.w);
-    if (x == 0) { return ok_cell(0, y); }
-    if (x == w) { return ok_cell(w - 1, y); }
+    if (x == 0) { return edge_open() && ok_cell(0, y); }
+    if (x == w) { return edge_open() && ok_cell(w - 1, y); }
     return ok_cell(x - 1, y) && ok_cell(x, y);
 }
 
 fn v_open(x: i32, y: i32) -> bool {
     let h = i32(p.h);
-    if (y == 0) { return ok_cell(x, 0); }
-    if (y == h) { return ok_cell(x, h - 1); }
+    if (y == 0) { return edge_open() && ok_cell(x, 0); }
+    if (y == h) { return edge_open() && ok_cell(x, h - 1); }
     return ok_cell(x, y - 1) && ok_cell(x, y);
 }
 
@@ -652,12 +660,14 @@ fn heat_diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (d == 1) { nx = x + 1; }
         if (d == 2) { ny = y - 1; }
         if (d == 3) { ny = y + 1; }
+        let inside = nx >= 0 && ny >= 0 && nx < i32(p.w) && ny < i32(p.h);
+        if (!inside && p.sealed != 0u) { continue; } // szczelny brzeg świata
         var tn = p.t_amb;
         var kn = air_conductivity(p.t_amb);
         var cn = 3.0e38;
         var bn = -1.0;
         var hn = 0.0;
-        if (nx >= 0 && ny >= 0 && nx < i32(p.w) && ny < i32(p.h)) {
+        if (inside) {
             let j = u32(ny) * p.w + u32(nx);
             let pj = heat_props(j);
             tn = heat_t(j);

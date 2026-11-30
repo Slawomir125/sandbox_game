@@ -36,7 +36,8 @@ struct Params {
     qr0: u32,
     qr1: u32,
     groups: u32,
-    pad: u32,
+    /// 1 — brzeg świata jest ścianą (`WorldBoundary::Sealed`).
+    sealed: u32,
 }
 
 /// Wynik rozwiązania na GPU.
@@ -105,6 +106,8 @@ pub struct GpuPressure {
     k: SolveKernels,
     spec: wgpu::Buffer,
     bufs: Option<Bufs>,
+    /// Warunek na brzegu świata z ostatniego `assemble` (do `solve`).
+    sealed: bool,
 }
 
 impl GpuPressure {
@@ -189,7 +192,7 @@ impl GpuPressure {
             cg_update_s: mk("cg_update_s"),
             convective: mk("convective"),
         };
-        Self { layout, thermo: mk("thermo"), assemble: mk("assemble"), k, spec, bufs: None }
+        Self { layout, thermo: mk("thermo"), assemble: mk("assemble"), k, spec, bufs: None, sealed: false }
     }
 
     fn ensure(&mut self, device: &wgpu::Device, n: usize, h: usize) {
@@ -258,33 +261,31 @@ impl GpuPressure {
 
     /// Równanie stanu (wiersze [ya, yb)) i składanie układu (niewiadome w
     /// wierszach [y0, y1)) na stanie leżącym w buforach transportu.
-    /// `conv` — ciśnienie rozwiązane w poprzednim kroku: człon konwekcyjny
-    /// liczony na karcie (ścianki u*' i mianowniki f w buforach); None —
-    /// f = 1, ścianki bez zmian.
+    /// `p_solved` — ciśnienie rozwiązane w poprzednim kroku (punkt
+    /// odniesienia ściśliwości i członu konwekcyjnego). `convective` — człon
+    /// konwekcyjny liczony na karcie (ścianki u*' i mianowniki f w buforach);
+    /// bez niego f = 1, ścianki bez zmian. `sealed` — brzeg świata jest ścianą.
     #[allow(clippy::too_many_arguments)]
-    pub fn assemble(&mut self, t: &GpuTransport, pcg: &mut super::gpu_pcg::GpuPcg, w: usize, h: usize, y0: usize, y1: usize, ya: usize, yb: usize, dt: f32, dx: f32, pamb: &[f64], conv: Option<&[f32]>) {
+    pub fn assemble(&mut self, t: &GpuTransport, pcg: &mut super::gpu_pcg::GpuPcg, w: usize, h: usize, y0: usize, y1: usize, ya: usize, yb: usize, dt: f32, dx: f32, pamb: &[f64], sealed: bool, p_solved: &[f32], convective: bool) {
+        self.sealed = sealed;
         let (device, queue) = t.device_queue();
         let n = w * h;
         self.ensure(device, n, h);
         {
             let b = self.bufs.as_mut().unwrap();
             let nu_f = (w + 1) * h;
-            match conv {
-                Some(psol) => {
-                    queue.write_buffer(&b.psol, 0, bytemuck::cast_slice(psol));
-                    b.ffac_ones = false;
-                }
-                None if !b.ffac_ones => {
-                    queue.write_buffer(&b.ffac, 0, bytemuck::cast_slice(&vec![1.0f32; nu_f + w * (h + 1)]));
-                    b.ffac_ones = true;
-                }
-                None => {}
+            queue.write_buffer(&b.psol, 0, bytemuck::cast_slice(p_solved));
+            if convective {
+                b.ffac_ones = false;
+            } else if !b.ffac_ones {
+                queue.write_buffer(&b.ffac, 0, bytemuck::cast_slice(&vec![1.0f32; nu_f + w * (h + 1)]));
+                b.ffac_ones = true;
             }
         }
         pcg.layout_fine(16, 16, 1.0); // bufory PCG muszą istnieć do wiązania
         let b = self.bufs.as_ref().unwrap();
         let groups = (n as u32).div_ceil(WG);
-        queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&Params { w: w as u32, h: h as u32, y0: y0 as u32, y1: y1 as u32, ya: ya as u32, yb: yb as u32, dt, dx, groups, ..Default::default() }));
+        queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&Params { w: w as u32, h: h as u32, y0: y0 as u32, y1: y1 as u32, ya: ya as u32, yb: yb as u32, dt, dx, groups, sealed: sealed as u32, ..Default::default() }));
         queue.write_buffer(&b.pamb, 0, bytemuck::cast_slice(pamb));
         let bind = self.bind(device, t, pcg);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("gpu_pressure") });
@@ -293,7 +294,7 @@ impl GpuPressure {
             pass.set_bind_group(0, &bind, &[]);
             pass.set_pipeline(&self.thermo);
             pass.dispatch_workgroups(groups, 1, 1);
-            if conv.is_some() {
+            if convective {
                 pass.set_pipeline(&self.k.convective);
                 pass.dispatch_workgroups((((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG), 1, 1);
             }
@@ -366,7 +367,7 @@ impl GpuPressure {
                 qr0: q_range.0 as u32,
                 qr1: q_range.1 as u32,
                 groups,
-                pad: 0,
+                sealed: self.sealed as u32,
             }),
         );
         queue.write_buffer(&b.scal, 24, bytemuck::cast_slice(&[tol_base]));

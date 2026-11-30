@@ -218,6 +218,31 @@ impl Grid {
         self.wake_cell(x as usize, y as usize);
     }
 
+    /// Komórka gazowa `i` (zwolniona przez bryłę, otwarty pusty zawór)
+    /// dostaje gaz od sąsiadów do ich gęstości. Masa zabrana z sąsiedztwa;
+    /// pustej komórki nie zostawiamy — solver linearyzuje ją przy p* ≈ 0 i
+    /// wciąga do niej dziesiątki bar. `phi_prev[i]` musi być już aktualne.
+    pub(super) fn fill_to_neighbour_density(&mut self, i: usize) {
+        let refs: Vec<usize> = self
+            .neighbors4(i)
+            .map(|(n, _, _)| n)
+            .filter(|&n| self.gas_open(n) && species::total_density(&self.gas[n]) > 0.0)
+            .collect();
+        if refs.is_empty() {
+            return; // brak gazu obok — wypełni się, gdy coś się otworzy
+        }
+        let have = species::total_density(&self.gas[i]);
+        if have <= 0.0 {
+            self.temperature[i] = self.temperature[refs[0]];
+        }
+        let rho_ref = refs.iter().map(|&n| self.cell_gas_density(n)).sum::<f64>() / refs.len() as f64;
+        let phi = self.cell_phi(i) as f64;
+        self.exchange_with_open_neighbors(i, rho_ref * phi - have);
+        self.pressure[i] = self.cell_gas_pressure(i) as f32;
+        self.pressure_solved[i] = self.pressure[i];
+        self.wake_cell(i % self.width, i / self.width);
+    }
+
     /// Dodaje masę `dm` [kg] gatunku `s` do komórki gazu, wnoszoną w
     /// temperaturze `t_src` (energia jawna dodawanej masy), plus `extra_j`
     /// dżuli ciepła.
@@ -243,7 +268,7 @@ impl Grid {
     }
 
     /// Wrzenie i parowanie/skraplanie na granicy ciecz–gaz.
-    fn step_liquid_surfaces(&mut self, _dt: f32) {
+    pub(super) fn step_liquid_surfaces(&mut self, _dt: f32) {
         let v_cell = combustion::CELL_VOLUME_M3 as f64;
         for i in 0..self.material.len() {
             if !self.process_mask[i] || !is_liquid(self.material[i]) {
@@ -414,8 +439,9 @@ impl Grid {
                     return;
                 }
                 let tk = *t as f64;
-                let mut e = species::internal_energy(g, tk);
-                let mut changed = false;
+                // Energia liczona dopiero przy pierwszej przemianie (zwykle
+                // żadnej — w większości komórek nie ma par ani mgieł).
+                let mut e: Option<f64> = None;
                 for v in ALL_VOLATILES {
                     let vp = volatile_props(v);
                     let Some(mist) = vp.mist else { continue };
@@ -434,12 +460,12 @@ impl Grid {
                     if d == 0.0 {
                         continue;
                     }
+                    let e0 = *e.get_or_insert_with(|| species::internal_energy(g, tk));
                     g[vp.vapor as usize] = (rho_v - d).max(0.0) as f32;
                     g[mist as usize] = (rho_m + d).max(0.0) as f32;
-                    e += d * vp.latent_heat;
-                    changed = true;
+                    e = Some(e0 + d * vp.latent_heat);
                 }
-                if changed {
+                if let Some(e) = e {
                     let tn = species::temperature_from_energy(g, e);
                     if tn > 0.0 {
                         *t = tn as f32;
@@ -449,7 +475,7 @@ impl Grid {
     }
 
     /// Opadanie kropel, osiadanie na cieczy, zlewanie się w nową ciecz.
-    fn step_mist_settling(&mut self, dt: f32) {
+    pub(super) fn step_mist_settling(&mut self, dt: f32) {
         let w = self.width;
         let h = self.height;
         let frac = (MIST_SETTLING_SPEED * dt / heat::CELL_SIZE_M).min(1.0);
@@ -461,12 +487,22 @@ impl Grid {
         ];
         // Od dołu do góry: komórka oddaje krople w dół, zanim sama dostanie
         // krople z góry (każda kropla przesuwa się najwyżej o 1 komórkę/tick).
-        for y in (0..h).rev() {
-            for x in 0..w {
-                let i = y * w + x;
-                if !self.process_mask[i] || !self.gas_open(i) {
-                    continue;
-                }
+        // Komórka dostaje krople dopiero od komórki nad nią — przetwarzanej
+        // później — więc wystarczy przejść po komórkach, które mają mgłę już
+        // na początku (zbieranych równolegle, w tej samej kolejności).
+        let with_mist: Vec<usize> = (0..h)
+            .into_par_iter()
+            .rev()
+            .flat_map_iter(|y| {
+                let me = &*self;
+                (0..w).map(move |x| y * w + x).filter(move |&i| {
+                    me.process_mask[i] && mists.iter().any(|&(ms, _)| me.gas[i][ms as usize] > 0.0) && me.gas_open(i)
+                })
+            })
+            .collect();
+        for i in with_mist {
+            let y = i / w;
+            {
                 for (ms, vol) in mists {
                     let m = self.gas[i][ms as usize];
                     if m <= 0.0 || y + 1 >= h {
@@ -575,7 +611,7 @@ impl Grid {
     }
 
     /// Lód topi się przy 273.15 K pobierając ciepło utajone (334 kJ/kg).
-    fn step_ice_melting(&mut self) {
+    pub(super) fn step_ice_melting(&mut self) {
         for i in 0..self.material.len() {
             if !self.process_mask[i] || self.material[i] != Material::Ice {
                 continue;

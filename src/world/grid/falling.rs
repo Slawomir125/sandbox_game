@@ -28,7 +28,7 @@ impl Grid {
         // Zapisujemy komórki do siatki OD RAZU (patrz architektura w
         // simulation::falling_body) — bez tego pierwszy tick zastałby bryłę
         // "niewidoczną" aż do własnego wywołania step_falling_bodies.
-        self.write_falling_body_cells(&body);
+        self.write_falling_body_cells(&body, &[]);
         self.falling_bodies.push(body);
         true
     }
@@ -39,40 +39,61 @@ impl Grid {
         self.falling_bodies.len()
     }
 
+    /// Bryła (albo wyparta przez nią ciecz) zajmuje komórkę: gaz z niej
+    /// wypychany do sąsiedniego gazu — nie znika.
     pub(super) fn falling_body_write_cell(&mut self, x: usize, y: usize, m: Material, temperature: f32, fuel_fraction: f32) {
         self.wake_cell(x, y);
         let i = self.idx(x, y);
+        let have = species::total_density(&self.gas[i]);
+        if have > 0.0 && !self.push_gas_out(i) {
+            self.exchange_with_open_neighbors(i, -have);
+        }
         self.material[i] = m;
         self.temperature[i] = temperature;
         self.fuel_fraction[i] = fuel_fraction;
-        // Komórka zwolniona przez bryłę dostaje powietrze o ciśnieniu
-        // otoczenia; zajęta — traci gaz.
-        let p = self.ambient_pressure_row(y as isize);
-        self.gas[i] = if properties(m).is_gas {
-            species::air_state(p, temperature as f64)
-        } else {
-            species::NO_GAS
-        };
+        self.gas[i] = species::NO_GAS;
     }
 
+    /// Bryła zwalnia komórkę: na razie pusta, bez gazu — po zapisie bryły na
+    /// nowym miejscu wypełnia ją gaz od sąsiadów (`write_falling_body_cells`).
     pub(super) fn falling_body_clear_cell(&mut self, x: usize, y: usize) {
-        self.falling_body_write_cell(x, y, Material::Empty, AMBIENT_TEMPERATURE, 0.0);
+        self.wake_cell(x, y);
+        let i = self.idx(x, y);
+        self.material[i] = Material::Empty;
+        self.temperature[i] = AMBIENT_TEMPERATURE;
+        self.fuel_fraction[i] = 0.0;
+        self.gas[i] = species::NO_GAS;
     }
 
-    /// Zapisuje WSZYSTKIE komórki bryły do siatki na jej BIEŻĄCEJ
-    /// (zaokrąglonej w dół) pozycji + budzi odpowiednie chunki. Nie
-    /// sprawdza kolizji — wołający (spawn/step) odpowiada za to, że
-    /// docelowe komórki są wolne.
-    pub(super) fn write_falling_body_cells(&mut self, body: &FallingBody) {
+    /// Indeksy komórek siatki zajmowanych przez bryłę na jej BIEŻĄCEJ
+    /// (zaokrąglonej w dół) pozycji, z parametrami komórki bryły.
+    fn falling_body_footprint<'a>(&self, body: &'a FallingBody) -> impl Iterator<Item = (usize, &'a FallingBodyCellSpec)> + 'a {
+        let (w, h) = (self.width as isize, self.height as isize);
         let ax = body.pos_x.floor() as isize;
         let ay = body.pos_y.floor() as isize;
-        for cell in &body.cells {
-            let wx = ax + cell.dx as isize;
-            let wy = ay + cell.dy as isize;
-            if wx < 0 || wy < 0 || wx as usize >= self.width || wy as usize >= self.height {
-                continue; // poza siatką — kolizja z Wall powinna to wykluczyć wcześniej
+        body.cells.iter().filter_map(move |cell| {
+            let (wx, wy) = (ax + cell.dx as isize, ay + cell.dy as isize);
+            // Poza siatką — kolizja z Wall powinna to wykluczyć wcześniej.
+            (wx >= 0 && wy >= 0 && wx < w && wy < h).then(|| ((wy * w + wx) as usize, cell))
+        })
+    }
+
+    /// Zapisuje WSZYSTKIE komórki bryły do siatki na jej BIEŻĄCEJ pozycji +
+    /// budzi odpowiednie chunki. `vacated` — komórki zwolnione w tym ruchu
+    /// (`clear_falling_body_cells`): te poza nowym odciskiem najpierw
+    /// wypełnia gaz od sąsiadów, potem bryła wypycha gaz z komórek, które
+    /// zajmuje (masa gazu zachowana). Nie sprawdza kolizji — wołający
+    /// (spawn/step) odpowiada za to, że docelowe komórki są wolne.
+    pub(super) fn write_falling_body_cells(&mut self, body: &FallingBody, vacated: &[usize]) {
+        let footprint: Vec<(usize, FallingBodyCellSpec)> = self.falling_body_footprint(body).map(|(i, c)| (i, *c)).collect();
+        for &i in vacated {
+            // (Wyparta ciecz mogła już zająć zwolnioną komórkę.)
+            if self.material[i] == Material::Empty && !footprint.iter().any(|&(j, _)| j == i) {
+                self.fill_to_neighbour_density(i);
             }
-            self.falling_body_write_cell(wx as usize, wy as usize, cell.material, cell.temperature, cell.fuel_fraction);
+        }
+        for (i, cell) in footprint {
+            self.falling_body_write_cell(i % self.width, i / self.width, cell.material, cell.temperature, cell.fuel_fraction);
         }
     }
 
@@ -80,17 +101,13 @@ impl Grid {
     /// BIEŻĄCEJ pozycji — wołane PRZED próbą ruchu, żeby test kolizji nie
     /// widział własnych, starych komórek bryły jako przeszkody (TODO:
     /// "pomijając komórki należące do tego samego obiektu").
-    pub(super) fn clear_falling_body_cells(&mut self, body: &FallingBody) {
-        let ax = body.pos_x.floor() as isize;
-        let ay = body.pos_y.floor() as isize;
-        for cell in &body.cells {
-            let wx = ax + cell.dx as isize;
-            let wy = ay + cell.dy as isize;
-            if wx < 0 || wy < 0 || wx as usize >= self.width || wy as usize >= self.height {
-                continue;
-            }
-            self.falling_body_clear_cell(wx as usize, wy as usize);
+    /// Zwraca zwolnione komórki (do wypełnienia gazem po zapisie bryły).
+    pub(super) fn clear_falling_body_cells(&mut self, body: &FallingBody) -> Vec<usize> {
+        let cells: Vec<usize> = self.falling_body_footprint(body).map(|(i, _)| i).collect();
+        for &i in &cells {
+            self.falling_body_clear_cell(i % self.width, i / self.width);
         }
+        cells
     }
 
     /// Czy WSZYSTKIE komórki bryły zmieściłyby się w świecie na kotwicy
@@ -201,7 +218,7 @@ impl Grid {
         let mut still_falling = Vec::with_capacity(bodies.len());
 
         for mut body in bodies.drain(..) {
-            self.clear_falling_body_cells(&body);
+            let vacated = self.clear_falling_body_cells(&body);
 
             body.vel_y += self.gravity_m_s2 * dt;
             if body.vel_y > TERMINAL_VELOCITY_M_S {
@@ -243,7 +260,7 @@ impl Grid {
             if blocked_y { body.vel_y = 0.0; }
 
             self.falling_body_displace_liquid(&body);
-            self.write_falling_body_cells(&body);
+            self.write_falling_body_cells(&body, &vacated);
 
             let ax = body.pos_x.floor() as isize;
             let ay = body.pos_y.floor() as isize;

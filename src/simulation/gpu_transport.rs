@@ -32,6 +32,7 @@ struct Params {
     n_dtemp: u32,
     n_dheat: u32,
     t_amb: f32,
+    sealed: u32,
 }
 
 /// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p z równania stanu,
@@ -120,9 +121,10 @@ pub struct TransportInput<'a> {
     /// Gatunki [kg/m³ objętości komórki] i T na komórkę (CPU).
     pub gas: &'a [[f32; 12]],
     pub temperature: &'a [f32],
-    /// Na komórkę: (ciśnienie po rozwiązaniu, ν_t). `None` — wypełnione już
+    /// Na komórkę: (ciśnienie po rozwiązaniu, ν_t, czynniki gęstości i
+    /// energii rozprężenia — `isentropic::Expansion`). `None` — wypełnione już
     /// na karcie przez moduł ciśnienia (wraz z poprawionymi ściankami).
-    pub aux: Option<&'a [[f32; 2]]>,
+    pub aux: Option<&'a [[f32; 4]]>,
     pub dt: f32,
     pub d_max: f32,
     pub dx: f32,
@@ -148,6 +150,8 @@ pub struct TransportInput<'a> {
     pub heat: Option<&'a [[f32; 5]]>,
     /// Temperatura otoczenia poza światem [K] (przewodzenie).
     pub t_amb: f32,
+    /// Brzeg świata jest ścianą (`WorldBoundary::Sealed`).
+    pub sealed: bool,
     /// Kontrola (SBX_CHECK_HEAT): przewodzenie policzone, ale nie zapisane
     /// do stanu na karcie (CPU liczy swoje i porównuje).
     pub heat_check: bool,
@@ -250,7 +254,7 @@ impl GpuTransport {
         let lim = mk("t lim", cells * NQ * 4, st);
         // Wynik + ścianki u, v (≈ 2 wartości na komórkę + brzegi).
         let staging = mk("t staging", (cells * (NO + 4) + w + h + 2) * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
-        let aux = mk("t aux", cells * 8, st);
+        let aux = mk("t aux", cells * 16, st);
         let outb = mk("t out", cells * NO * 4, st);
         let gtmp = mk("t gas tmp", cells * 12 * 4, st);
         let gres = mk("t gas resident", cells * NQ * 4, st);
@@ -461,7 +465,8 @@ impl GpuTransport {
     /// Etap prędkości na karcie (adwekcja, lepkość, ścianki) — bez odczytu:
     /// wynik zostaje w buforach (człon konwekcyjny i składanie układu też na
     /// karcie); `read_velocity`, gdy CPU go potrzebuje.
-    pub fn velocity(&mut self, w: usize, h: usize, gas: (&[[f32; 12]], &[f32], &[bool]), cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, fu: &[f32], fv: &[f32]) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn velocity(&mut self, w: usize, h: usize, gas: (&[[f32; 12]], &[f32], &[bool]), cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, sealed: bool, fu: &[f32], fv: &[f32]) {
         self.ensure(w, h);
         if self.mirror_cell.len() != w * h {
             self.mirror_gas = vec![f32::NAN; w * h * NQ];
@@ -495,6 +500,7 @@ impl GpuTransport {
             n_dtemp: n_dtemp as u32,
             n_dheat: 0,
             t_amb: 0.0,
+            sealed: sealed as u32,
         };
         self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
         if !dc.is_empty() {
@@ -605,6 +611,7 @@ impl GpuTransport {
             n_dtemp: n_dtemp as u32,
             n_dheat: n_dheat as u32,
             t_amb: inp.t_amb,
+            sealed: inp.sealed as u32,
         };
         self.queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&p));
         if !dh.is_empty() {
