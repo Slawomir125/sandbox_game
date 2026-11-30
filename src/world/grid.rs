@@ -17,6 +17,7 @@ use crate::simulation::rotating_body::{
 use crate::simulation::species::{self, GasState, Species};
 use crate::simulation::{combustion, heat, pressure};
 use rayon::prelude::*;
+use ledger::Stage;
 
 mod thermal;
 mod fluid;
@@ -31,6 +32,7 @@ mod liquid_flow;
 mod automation_step;
 mod render;
 mod sanitize;
+mod ledger;
 pub use render::ViewMode;
 mod scene_io;
 #[cfg(test)]
@@ -187,10 +189,24 @@ pub struct Grid {
     bubble_p: Vec<f32>,
     /// Ile razy strażnik naprawił wartości niefizyczne (NaN/∞) — diagnostyka.
     pub(crate) nan_repairs: u64,
+    /// Audyt bilansu gazu per etap ticku (diagnostyka; `None` — wyłączony).
+    pub(crate) audit: Option<Box<ledger::StageAudit>>,
+    /// Co jest za brzegiem świata (ustawienie sceny).
+    pub(crate) world_boundary: WorldBoundary,
     /// Bryła o największym udziale w komórce (−1 = brak).
     body_owner: Vec<i16>,
     /// Komórki zajęte w ostatniej rasteryzacji (do szybkiego czyszczenia).
     body_cells_touched: Vec<usize>,
+}
+
+/// Brzeg świata: otwarta atmosfera (gaz i ciepło wymieniane z nieskończonym
+/// otoczeniem o ciśnieniu i temperaturze otoczenia) albo szczelna ściana —
+/// wtedy ilość gazu w świecie zmieniają tylko gracz, reakcje i przemiany faz.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WorldBoundary {
+    #[default]
+    OpenAtmosphere,
+    Sealed,
 }
 
 /// Czas [ns] etapów `Grid::step` (profilowanie): przed podkrokami,
@@ -257,6 +273,8 @@ impl Grid {
             body_liquid: Vec::new(),
             bubble_p: Vec::new(),
             nan_repairs: 0,
+            audit: None,
+            world_boundary: WorldBoundary::default(),
             body_cells_touched: Vec::new(),
         };
         grid.rebuild_ambient_profile();
@@ -529,6 +547,7 @@ impl Grid {
             if wet_bodies {
                 self.fill_vacuum_cells();
             }
+            self.audit_stage(Stage::Vacuum);
             let before = self.body_snapshots();
             lap(1);
             // Przewodzenie w każdym podkroku: raz na tick (z pełnym Δt)
@@ -539,25 +558,32 @@ impl Grid {
                 self.step_heat_conduction(h);
             }
             self.step_all_combustion(h);
+            self.audit_stage(Stage::Combustion);
             lap(2);
             // Przewodzenie następnego podkroku zaraz po transporcie — nie w
             // ostatnim (stan nie przechodzi przez granicę ticku: zapis sceny).
             self.heat_ahead_allowed = sub + 1 < n;
             self.step_pressure(h);
             self.heat_ahead_allowed = false;
+            self.audit_stage(Stage::Diffusion);
             lap(3);
             self.step_rotating_bodies(h);
+            self.audit_stage(Stage::Bodies);
             lap(4);
             self.step_automation(h);
             self.step_check_valves();
+            self.audit_stage(Stage::Automation);
             lap(5);
             self.nan_repairs += self.sanitize_non_finite(&before) as u64;
+            self.audit_stage(Stage::Sanitize);
             lap(6);
         }
         self.step_radiation(dt);
         self.step_phase_transitions(dt);
         self.step_destruction();
+        self.audit_stage(Stage::Phase);
         self.step_falling_bodies(dt);
+        self.audit_stage(Stage::Falling);
         lap(7);
         for _ in 0..3 {
             self.step_gravity_liquid();
@@ -565,9 +591,11 @@ impl Grid {
         // Naczynia połączone i przepływ od różnicy ciśnień gazu (dawne
         // wyrównywanie samą grawitacją walczyło z ciśnieniem gazu).
         self.step_liquid_pressure_flow();
+        self.audit_stage(Stage::Liquid);
         lap(8);
         self.step_gravity_solid();
         self.step_pumps();
+        self.audit_stage(Stage::Solids);
         self.end_tick();
         lap(9);
     }
@@ -656,6 +684,19 @@ impl Grid {
     /// wszystkich chunków). Przydatne do wyświetlenia w UI/konsoli, żeby
     /// widzieć, jak bardzo dirty-chunk tracking realnie odciąża silnik przy
     /// konkretnej scenie gracza.
+    pub fn world_boundary(&self) -> WorldBoundary {
+        self.world_boundary
+    }
+
+    /// Zmienia brzeg świata (ustawienie sceny); budzi cały świat, żeby gaz
+    /// przy brzegu od razu poczuł nowy warunek.
+    pub fn set_world_boundary(&mut self, boundary: WorldBoundary) {
+        if self.world_boundary != boundary {
+            self.world_boundary = boundary;
+            self.wake_rect(0, 0, self.width as isize - 1, self.height as isize - 1);
+        }
+    }
+
     /// Podłącza (albo odłącza) solver ciśnienia na GPU.
     pub fn set_gpu_solver(&mut self, gpu: Option<Box<crate::simulation::gpu_fluid::GpuFluid>>) {
         self.gpu = gpu;
@@ -806,11 +847,13 @@ impl Grid {
             _ => EMPTY_COMPOSITION,
         };
         // Gaz: nowa komórka gazowa dostaje gaz o ciśnieniu otoczenia w tym
-        // wierszu (powietrze, a dla pary — czystą parę wodną); nie-gaz nie
-        // niesie gazu.
+        // wierszu (powietrze, a dla pary — czystą parę wodną), zamknięty zawór
+        // — kieszeń powietrza (otwarcie ją odsłania); inny nie-gaz nie niesie
+        // gazu.
         let p_amb = self.ambient_pressure_row(y as isize);
         let t = self.temperature[i] as f64;
-        self.gas[i] = if properties(m).is_gas { species::air_state(p_amb, t) } else { species::NO_GAS };
+        let holds_air = properties(m).is_gas || matches!(m, Material::Valve | Material::CheckValve);
+        self.gas[i] = if holds_air { species::air_state(p_amb, t) } else { species::NO_GAS };
         self.pressure[i] = if properties(m).is_gas { p_amb as f32 } else { 0.0 };
         self.pressure_peak[i] = self.pressure[i];
         self.pressure_solved[i] = self.pressure[i];

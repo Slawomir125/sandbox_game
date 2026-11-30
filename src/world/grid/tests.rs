@@ -477,8 +477,12 @@ fn hot_air_accelerates_upward_via_buoyancy() {
 
 #[test]
 fn cold_air_accelerates_downward_via_buoyancy() {
+    // Zimne powietrze o ciśnieniu otoczenia (dwa razy gęstsze). Sama zmiana
+    // temperatury bez gęstości dawałaby komórkę z połową ciśnienia — wtedy
+    // napływ z sąsiadów, a nie wypór, decyduje o znaku prędkości.
     let mut g = Grid::new(5, 5);
-    g.set_temperature(2, 2, 150.0); // dużo zimniejsze niż otoczenie
+    let p = g.ambient_pressure_row(2);
+    g.set_gas_state(2, 2, species::air_state(p, 150.0), 150.0);
 
     g.step_pressure(1.0 / 60.0);
 
@@ -2697,7 +2701,9 @@ fn accept_engine(diesel: bool, remove_spark: bool, ticks: usize, remove_starter_
 
 fn accept_engine_seeded(diesel: bool, remove_spark: bool, ticks: usize, remove_starter_at: Option<usize>, seed: u32) -> (Vec<f32>, usize) {
     let mut sc = if diesel { crate::scenes::engine_diesel() } else { otto_perturbed(seed) };
-    sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    if std::env::var_os("SBX_CPU").is_none() {
+        sc.grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    }
     let g = &mut sc.grid;
     if remove_spark {
         let k = g.automation_rules().iter().position(|r| matches!(r.actuator, crate::simulation::automation::Actuator::Spark { .. })).expect("spark rule");
@@ -4055,8 +4061,31 @@ fn demo_grid(key: &str) -> Grid {
         "pneumatic" => s::pneumatic_actuator_demo().0,
         "gears" => s::mechanisms_demo().0,
         "sandbox" => s::sandbox_world(),
+        "fire" => sandbox_fire(),
         _ => panic!("unknown demo {key}"),
     }
+}
+
+/// Obciążenie free play: piaskownica ze stosem drewna i kałużą benzyny,
+/// zapalonymi (płomień, dym, gorący pióropusz przez pół świata).
+fn sandbox_fire() -> Grid {
+    let mut g = crate::scenes::sandbox_world();
+    let floor = g.height - 2;
+    for x in 200..230 {
+        for y in floor - 8..=floor {
+            g.set_material(x, y, Material::Wood);
+        }
+        g.set_temperature(x, floor - 8, properties(Material::Wood).ignition_temperature + 200.0);
+    }
+    for x in 240..280 {
+        g.set_material(x, floor, Material::Gasoline);
+    }
+    g.set_material(239, floor, Material::Wall);
+    g.set_material(280, floor, Material::Wall);
+    for x in 240..280 {
+        g.set_temperature(x, floor - 1, 1400.0);
+    }
+    g
 }
 
 /// Ticki rozgrzewki (SBX_WARM, domyślnie 10 s — silniki są już na obrotach).
@@ -4064,8 +4093,8 @@ fn profile_warm() -> usize {
     std::env::var("SBX_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(600)
 }
 
-const PROFILE_DEMOS: [&str; 14] =
-    ["otto", "diesel", "inline4", "v2", "boxer", "wankel", "clutch", "compressor", "windmill", "pump", "wheel", "pneumatic", "gears", "sandbox"];
+const PROFILE_DEMOS: [&str; 15] =
+    ["otto", "diesel", "inline4", "v2", "boxer", "wankel", "clutch", "compressor", "windmill", "pump", "wheel", "pneumatic", "gears", "sandbox", "fire"];
 
 /// Wynik profilu jednej sceny: (ms/tick, średnie podkroki, ms/tick czekania na GPU, oczekiwań/tick).
 fn profile_demo(key: &str, warm: usize, n: usize, gpu: bool) -> (f64, f64, f64, f64) {
@@ -4302,46 +4331,13 @@ fn substep_fidelity() {
 
 // ── Bilans moli i mas molowych (spalanie, spaliny, detonacje) ──────────
 
-/// Atomy (C, H, O, N) w molach na jednostkę objętości dla każdego gatunku
-/// (opary i mgły paliw jak ich surogaty: C8H18, C12H26, C2H5OH).
-fn species_atoms(s: Species) -> [f64; 4] {
-    match s {
-        Species::N2 => [0.0, 0.0, 0.0, 2.0],
-        Species::O2 => [0.0, 0.0, 2.0, 0.0],
-        Species::H2O | Species::WaterMist => [0.0, 2.0, 1.0, 0.0],
-        Species::CO2 => [1.0, 0.0, 2.0, 0.0],
-        Species::Gasoline | Species::GasolineMist => [8.0, 18.0, 0.0, 0.0],
-        Species::Diesel | Species::DieselMist => [12.0, 26.0, 0.0, 0.0],
-        Species::Ethanol | Species::EthanolMist => [2.0, 6.0, 1.0, 0.0],
-        Species::Soot => [1.0, 0.0, 0.0, 0.0],
-    }
-}
-
-/// Mole atomów C, H, O, N w stanie gazu.
-fn element_moles(g: &GasState) -> [f64; 4] {
-    let mut out = [0.0f64; 4];
-    for s in species::ALL_SPECIES {
-        let n = g[s as usize] as f64 / species::props(s).molar_mass;
-        for (o, a) in out.iter_mut().zip(species_atoms(s)) {
-            *o += n * a;
-        }
-    }
-    out
-}
+use super::ledger::{element_moles, species_atoms};
 
 /// Suma po komórkach siatki: (masa gazu [kg], mole gazu bez cząstek,
-/// mole atomów C, H, O, N) — komórki bez brył, więc objętość komórki stała.
+/// mole atomów C, H, O, N).
 fn grid_gas_totals(g: &Grid) -> (f64, f64, [f64; 4]) {
-    let v = combustion::CELL_VOLUME_M3 as f64;
-    let (mut mass, mut moles, mut el) = (0.0f64, 0.0f64, [0.0f64; 4]);
-    for gs in &g.gas {
-        mass += species::total_density(gs) * v;
-        moles += species::molar_concentration(gs) * v;
-        for (e, a) in el.iter_mut().zip(element_moles(gs)) {
-            *e += a * v;
-        }
-    }
-    (mass, moles, el)
+    let l = g.matter_ledger();
+    (l.gas_kg, l.gas_mol, l.elements)
 }
 
 fn grid_species_kg(g: &Grid, s: Species) -> f64 {
@@ -4382,7 +4378,7 @@ fn gas_combustion_changes_mole_count_by_true_stoichiometry() {
         // dokładnie jak liczba moli.
         let (mm0, mm1) = (m0 / n0, species::mean_molar_mass(&g));
         assert!(mm1 < mm0, "{fuel:?}: masa molowa {mm0} → {mm1}");
-        let mut g0 = stoich_mixture(fuel, 1.5 * o2_per_kg, 101_325.0, 1200.0);
+        let g0 = stoich_mixture(fuel, 1.5 * o2_per_kg, 101_325.0, 1200.0);
         let ratio = species::pressure(&g, 1500.0) / species::pressure(&g0, 1500.0);
         assert!((ratio - n1 / n0).abs() < 1e-6, "{fuel:?}: p₁/p₀ = {ratio}, n₁/n₀ = {}", n1 / n0);
     }
@@ -4565,4 +4561,280 @@ fn wood_fire_in_a_sealed_room_conserves_mass_and_dies_out_for_lack_of_oxygen() {
     let o2 = grid_species_kg(&g, Species::O2) / m1;
     let o2_frac0 = species::AIR_MASS_FRACTION_O2;
     assert!(o2 > 0.5 * o2_frac0 && o2 < 0.95 * o2_frac0, "udział O₂ po zgaśnięciu {o2:.4} (otoczenie {o2_frac0:.4})");
+}
+
+/// Diagnostyka (objaw z free play: chmura ognia „zwija się”, puchnie, potem
+/// znika albo wybucha). Otwarty świat z podłogą, stos drewna i kałuża
+/// benzyny, zapalone; drukuje dryf bilansu gazu per etap ticku, najzimniejszą
+/// komórkę gazu i największe ciśnienie. SBX_GPU=1 — solver na karcie,
+/// SBX_TICKS — długość, SBX_SEALED=1 — świat w stalowym pudle.
+#[test]
+#[ignore]
+fn free_play_fire_matter_audit() {
+    let (w, h) = (160usize, 100usize);
+    let mut g = if std::env::var_os("SBX_SEALED").is_some() { steel_box(w, h) } else { crate::scenes::empty_world(w, h) };
+    if std::env::var_os("SBX_GPU").is_some() {
+        g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    }
+    let floor = h - 2;
+    for x in 60..72 {
+        for y in floor - 4..=floor {
+            g.set_material(x, y, Material::Wood);
+        }
+    }
+    for x in 74..90 {
+        g.set_material(x, floor + 1, Material::Wall);
+        g.set_material(x, floor, Material::Gasoline);
+    }
+    g.set_material(73, floor, Material::Wall);
+    g.set_material(90, floor, Material::Wall);
+    let t_wood = properties(Material::Wood).ignition_temperature + 200.0;
+    for x in 60..72 {
+        g.set_temperature(x, floor - 4, t_wood);
+    }
+    for x in 74..90 {
+        g.set_temperature(x, floor - 1, 1400.0);
+    }
+    let ticks: usize = std::env::var("SBX_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(1800);
+    g.enable_stage_audit();
+    let l0 = g.matter_ledger();
+    for k in 1..=ticks {
+        g.step(1.0 / 60.0);
+        if std::env::var_os("SBX_WATCH").is_some() {
+            let hot = (0..w * h).filter(|&i| g.gas_open(i)).max_by(|&a, &b| g.pressure[a].total_cmp(&g.pressure[b])).unwrap();
+            let cold = (0..w * h).filter(|&i| g.gas_open(i)).min_by(|&a, &b| g.temperature[a].total_cmp(&g.temperature[b])).unwrap();
+            let describe = |i: usize| {
+                let gs = &g.gas[i];
+                let top: Vec<String> = species::ALL_SPECIES
+                    .iter()
+                    .filter(|&&s| gs[s as usize] > 1e-4 * species::total_density(gs) as f32)
+                    .map(|&s| format!("{s:?}:{:.3}", gs[s as usize]))
+                    .collect();
+                format!("({},{}) {:?} pm {} og {} p {:.2} bar T {:.0} K ρ {:.3} φ {:.2} [{}]", i % w, i / w, g.material[i], g.process_mask[i] as u8, g.open_gas_scratch[i] as u8, g.pressure[i] / 1e5, g.temperature[i], species::total_density(gs), g.phi_prev[i], top.join(" "))
+            };
+            if g.pressure[hot] > 1.5e5 || g.temperature[cold] < 250.0 {
+                println!("{k}: max {} | min {}", describe(hot), describe(cold));
+            }
+        }
+        if k % 300 == 0 || k == ticks {
+            let (mut t_min, mut p_max, mut cold) = (f32::INFINITY, 0.0f32, 0usize);
+            for i in 0..w * h {
+                if g.gas_open(i) && species::total_density(&g.gas[i]) > 0.0 {
+                    t_min = t_min.min(g.temperature[i]);
+                    p_max = p_max.max(g.pressure[i]);
+                    cold += (g.temperature[i] < 200.0) as usize;
+                }
+            }
+            let l = g.matter_ledger();
+            println!(
+                "tick {k}: gas {:.6} kg (Δ {:+.3e}), T_min {t_min:.1} K ({cold} cells < 200 K), p_max {:.3} bar, nan {}",
+                l.gas_kg, l.gas_kg - l0.gas_kg, p_max / 1e5, g.nan_repairs
+            );
+        }
+    }
+    println!("{}", g.audit.as_ref().unwrap().report());
+}
+
+/// Diagnostyka: gorąca bańka powietrza (to samo ciśnienie, 5× mniejsza
+/// gęstość) unosi się w spokojnym powietrzu, bez spalania. Drukuje
+/// największą rozbieżność ciśnienia z równania stanu po transporcie i
+/// ciśnienia z solvera — przy zgodnym transporcie obie są równe.
+#[test]
+#[ignore]
+fn hot_bubble_pressure_consistency() {
+    let (w, h) = (96usize, 96usize);
+    let mut g = crate::scenes::empty_world(w, h);
+    let t_hot: f32 = std::env::var("SBX_THOT").ok().and_then(|v| v.parse().ok()).unwrap_or(1500.0);
+    for y in 50..70 {
+        for x in 38..58 {
+            let p = g.ambient_pressure_row(y as isize);
+            g.set_gas_state(x, y, species::air_state(p, t_hot as f64), t_hot);
+        }
+    }
+    for k in 1..=120 {
+        g.step(1.0 / 60.0);
+        if k % 10 == 0 {
+            let (mut worst, mut at) = (0.0f32, 0usize);
+            for i in 0..w * h {
+                if g.gas_open(i) {
+                    let d = (g.pressure[i] / g.pressure_solved[i] - 1.0).abs();
+                    if d > worst {
+                        worst = d;
+                        at = i;
+                    }
+                }
+            }
+            println!("tick {k}: max |p_eos/p_solved − 1| = {worst:.4} at ({},{}) T {:.0}", at % w, at / w, g.temperature[at]);
+        }
+    }
+}
+
+// ── Zachowanie materii: brzeg świata, bryły, zawory, płomień ────────────
+
+/// Względna zmiana każdej z wielkości bilansu (masa, atomy C, H, O, N).
+fn ledger_drift(a: &super::ledger::MatterLedger, b: &super::ledger::MatterLedger) -> f64 {
+    let rel = |x: f64, y: f64| if x.abs() > 1e-12 { (y - x).abs() / x.abs() } else { (y - x).abs() };
+    let mut worst = rel(a.gas_kg, b.gas_kg);
+    for k in 0..4 {
+        worst = worst.max(rel(a.elements[k], b.elements[k]));
+    }
+    worst
+}
+
+#[test]
+fn sealed_world_keeps_every_atom_through_a_gas_fire() {
+    // Bez ścian: tylko szczelny brzeg świata. Obłok benzyny z powietrzem
+    // płonie, gorące spaliny unoszą się do górnej krawędzi — masa i atomy
+    // zostają (spalanie zmienia tylko liczbę moli cząsteczek).
+    let (w, h) = (40, 30);
+    let mut g = Grid::new(w, h);
+    g.set_world_boundary(WorldBoundary::Sealed);
+    let mix = stoich_mixture(Species::Gasoline, 1.5 * 3.501, g.ambient_pressure_row(20), 293.15);
+    for y in 16..24 {
+        for x in 14..26 {
+            g.set_gas_state(x, y, mix, 293.15);
+        }
+    }
+    g.set_temperature(20, 20, 1600.0);
+    let l0 = g.matter_ledger();
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+    }
+    let l1 = g.matter_ledger();
+    let burned = grid_species_kg(&g, Species::CO2) > 1e-6;
+    assert!(burned, "obłok powinien się zapalić");
+    assert!(l1.gas_mol > l0.gas_mol, "spalanie benzyny dodaje moli: {} → {}", l0.gas_mol, l1.gas_mol);
+    // Masa — dokładnie (zaokrąglenia f32); atomy — z dokładnością
+    // współczynników stechiometrii spalania (jak w teście naczynia zamkniętego).
+    let mass_drift = (l1.gas_kg - l0.gas_kg).abs() / l0.gas_kg;
+    assert!(mass_drift < 1e-5, "masa w szczelnym świecie: dryf {mass_drift:.2e} ({l0:?} → {l1:?})");
+    let drift = ledger_drift(&l0, &l1);
+    assert!(drift < 2e-3, "atomy w szczelnym świecie: dryf {drift:.2e} ({l0:?} → {l1:?})");
+}
+
+#[test]
+fn open_world_flame_keeps_gas_pressure_consistent_with_the_solver() {
+    // Objaw z free play: przy ognisku powstawała para komórek — kilka bar
+    // obok próżni — wędrująca po świecie (gaz „zwijał się i namnażał”, potem
+    // znikał albo wybuchał). Komórka nagrzana spalaniem w stałej objętości
+    // oddawała gaz w stanie sprężonym: ciśnienie z równania stanu po
+    // transporcie odbiegało od rozwiązania solvera (2 bar obok 1 bar), a w
+    // następnym kroku ta różnica napędzała przepływ. Teraz obie są zgodne.
+    let (w, h) = (64, 48);
+    let mut g = crate::scenes::empty_world(w, h);
+    let floor = h - 2;
+    for x in 26..38 {
+        for y in floor - 3..=floor {
+            g.set_material(x, y, Material::Wood);
+        }
+        g.set_temperature(x, floor - 3, properties(Material::Wood).ignition_temperature + 200.0);
+    }
+    let (mut worst, mut t_min, mut off) = (0.0f32, f32::INFINITY, 0usize);
+    for k in 0..360 {
+        g.step(1.0 / 60.0);
+        if k < 30 {
+            continue; // zapłon
+        }
+        for i in 0..w * h {
+            if g.gas_open(i) && g.pressure_solved[i] > 0.0 {
+                let d = (g.pressure[i] / g.pressure_solved[i] - 1.0).abs();
+                worst = worst.max(d);
+                off += (d > 0.2) as usize;
+                t_min = t_min.min(g.temperature[i]);
+            }
+        }
+    }
+    println!("max |p_eos/p_solved − 1| = {worst:.3}, cell-ticks off by > 20%: {off}, T_min {t_min:.1} K");
+    assert!(grid_species_kg(&g, Species::CO2) > 1e-4, "drewno powinno płonąć");
+    // (Przed poprawką: 97% i ~2200 komórko-ticków; ciepło spalania dodane w
+    // stałej objętości w tym samym kroku daje jeszcze ~60% w pojedynczych
+    // komórkach płomienia.)
+    assert!(worst < 0.8, "ciśnienie gazu po transporcie odbiega od solvera o {:.0}%", worst * 100.0);
+    assert!(off < 1500, "zbyt wiele komórek z ciśnieniem niezgodnym z solverem: {off}");
+    assert!(t_min > 250.0, "gaz wychłodzony poniżej otoczenia (próżnia za kieszenią): {t_min:.0} K");
+}
+
+#[test]
+fn falling_body_moves_air_aside_without_creating_any() {
+    let mut g = Grid::new(24, 40);
+    g.set_world_boundary(WorldBoundary::Sealed);
+    for x in 0..24 {
+        g.set_material(x, 39, Material::SteelPipe);
+    }
+    let cells: Vec<FallingBodyCellSpec> = (0..4)
+        .flat_map(|dx| (0..3).map(move |dy| FallingBodyCellSpec { dx, dy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 }))
+        .collect();
+    assert!(g.spawn_falling_body(10.0, 2.0, cells));
+    let l0 = g.matter_ledger();
+    for _ in 0..240 {
+        g.step(1.0 / 60.0);
+    }
+    assert_eq!(g.falling_body_count(), 0, "bryła powinna spaść i spocząć");
+    let drift = ledger_drift(&l0, &g.matter_ledger());
+    assert!(drift < 1e-5, "spadająca bryła zmieniła ilość powietrza: dryf {drift:.2e}");
+}
+
+#[test]
+fn opening_a_valve_never_creates_gas() {
+    let mut g = Grid::new(12, 12);
+    g.set_world_boundary(WorldBoundary::Sealed);
+    g.set_material(6, 6, Material::Valve);
+    let i = g.idx(6, 6);
+    // Postawiony zawór trzyma kieszeń powietrza (postawienie = akcja gracza).
+    assert!(species::total_density(&g.gas[i]) > 1.0);
+    let l0 = g.matter_ledger();
+    g.open_valve_cell(i, Material::ValveOpen);
+    g.close_valve_cell(i, Material::Valve);
+    assert!(ledger_drift(&l0, &g.matter_ledger()) < 1e-7, "otwarcie zaworu z kieszenią zmieniło ilość gazu");
+    // Opróżniona kieszeń: gaz od sąsiadów, do ich gęstości (bez próżni).
+    g.gas[i] = species::NO_GAS;
+    let l1 = g.matter_ledger();
+    g.open_valve_cell(i, Material::ValveOpen);
+    let rho = g.cell_gas_density(i);
+    assert!(rho > 0.5 * species::air_density(g.ambient_pressure_row(6), 293.15), "pusty zawór po otwarciu: {rho} kg/m³");
+    let drift = ledger_drift(&l1, &g.matter_ledger());
+    assert!(drift < 1e-6, "otwarcie pustego zaworu stworzyło gaz: dryf {drift:.2e}");
+}
+
+#[test]
+fn world_boundary_survives_a_scene_roundtrip() {
+    let mut g = Grid::new(8, 8);
+    g.set_world_boundary(WorldBoundary::Sealed);
+    let (copy, _) = Grid::load_scene_bytes(&g.save_scene_bytes((0, 0))).unwrap();
+    assert_eq!(copy.world_boundary(), WorldBoundary::Sealed);
+}
+
+/// Mikrobenchmark etapów po podkrokach na scenie ognia (free play pod
+/// obciążeniem): `cargo test --release bench_fire_stages -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn bench_fire_stages() {
+    let mut g = sandbox_fire();
+    g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
+    for _ in 0..300 {
+        g.step(1.0 / 60.0);
+    }
+    let n = 30;
+    let time = |g: &mut Grid, f: &dyn Fn(&mut Grid)| {
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            f(g);
+        }
+        t.elapsed().as_secs_f64() * 1000.0 / n as f64
+    };
+    let hot = (0..g.width * g.height).filter(|&i| g.process_mask[i] && g.temperature[i] >= heat::RADIATION_THRESHOLD_K).count();
+    println!("hot cells {hot}");
+    let mut speeds: Vec<f32> = g.face_u.iter().chain(g.face_v.iter()).map(|v| v.abs()).filter(|v| *v > 0.5).collect();
+    speeds.sort_by(|a, b| b.total_cmp(a));
+    let at = |q: usize| speeds.get(q).copied().unwrap_or(0.0);
+    println!("face speeds: max {:.1}, 10th {:.1}, 100th {:.1}, 1000th {:.1} m/s; faces > 5 m/s: {}", at(0), at(9), at(99), at(999), speeds.iter().filter(|v| **v > 5.0).count());
+    println!("step_radiation: {:.3} ms", time(&mut g, &|g| g.step_radiation(1.0 / 60.0)));
+    println!("step_phase_transitions: {:.3} ms", time(&mut g, &|g| g.step_phase_transitions(1.0 / 60.0)));
+    println!("  liquid_surfaces: {:.3} ms", time(&mut g, &|g| g.step_liquid_surfaces(1.0 / 60.0)));
+    println!("  vapor_mist: {:.3} ms", time(&mut g, &|g| g.step_vapor_mist(1.0 / 60.0)));
+    println!("  mist_settling: {:.3} ms", time(&mut g, &|g| g.step_mist_settling(1.0 / 60.0)));
+    println!("  ice_melting: {:.3} ms", time(&mut g, &|g| g.step_ice_melting()));
+    println!("step_destruction: {:.3} ms", time(&mut g, &|g| g.step_destruction()));
+    println!("step_gravity_liquid: {:.3} ms", time(&mut g, &|g| g.step_gravity_liquid()));
+    println!("step_liquid_pressure_flow: {:.3} ms", time(&mut g, &|g| g.step_liquid_pressure_flow()));
 }

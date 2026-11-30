@@ -211,8 +211,12 @@ impl Grid {
                 let boil_i = (!boil_raw.is_nan()).then_some(boil_raw);
                 let mut flux = 0.0f64;
                 for (nx, ny) in [(x as isize - 1, y as isize), (x as isize + 1, y as isize), (x as isize, y as isize - 1), (x as isize, y as isize + 1)] {
+                    let outside = nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h;
+                    if outside && this.world_boundary == WorldBoundary::Sealed {
+                        continue; // szczelny brzeg świata nie przewodzi ciepła
+                    }
                     let (t_n, k_n, c_n, boil_n, m_n) =
-                        if nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h {
+                        if outside {
                             // Poza światem: powietrze otoczenia (rezerwuar).
                             (AMBIENT_TEMPERATURE as f64, air_conductivity(AMBIENT_TEMPERATURE as f64), f64::INFINITY, None, Material::Empty)
                         } else {
@@ -495,6 +499,17 @@ impl Grid {
         let range = heat::RADIATION_MAX_RANGE_CELLS;
         let dtd = dt as f64;
         self.body_temps_to_grid();
+        // Raz na krok: które komórki są gazem (przezroczyste) i przesunięcia
+        // w zasięgu ze spadkiem 1/r² — w pętli po sąsiadach gorącej komórki.
+        let gas_open: Vec<bool> = (0..self.width * self.height).into_par_iter().map(|i| self.gas_open(i)).collect();
+        let offsets: Vec<(isize, isize, f64)> = (-range..=range)
+            .flat_map(|dy| (-range..=range).map(move |dx| (dx, dy)))
+            .filter(|&(dx, dy)| (dx, dy) != (0, 0) && dx * dx + dy * dy <= range * range)
+            .map(|(dx, dy)| {
+                let d2 = (dx * dx + dy * dy) as f64;
+                (dx as isize, dy as isize, if d2 > 1.0 { 1.0 / d2 } else { 1.0 })
+            })
+            .collect();
 
         for y in 0..self.height {
             for x in 0..self.width {
@@ -502,7 +517,7 @@ impl Grid {
                 if !self.process_mask[i] || self.temperature[i] < thresh {
                     continue;
                 }
-                let eps_hot = if self.gas_open(i) {
+                let eps_hot = if gas_open[i] {
                     let g = &self.gas[i];
                     let products = g[Species::CO2 as usize] + g[Species::H2O as usize];
                     let base = if products > 0.01 { 0.05 } else { 0.0 };
@@ -515,38 +530,28 @@ impl Grid {
                 }
                 let c_hot = self.cell_heat_capacity(i);
                 let (xi, yi) = (x as isize, y as isize);
-                for dy in -range..=range {
-                    for dx_off in -range..=range {
-                        if dx_off == 0 && dy == 0 {
-                            continue;
-                        }
-                        let dist_sq = (dx_off * dx_off + dy * dy) as f64;
-                        if dist_sq > (range * range) as f64 {
-                            continue;
-                        }
-                        let (nx, ny) = (xi + dx_off as isize, yi + dy as isize);
-                        if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
-                            continue;
-                        }
-                        let n_i = self.idx(nx as usize, ny as usize);
-                        if self.gas_open(n_i) {
-                            continue; // gaz nie pochłania
-                        }
-                        let t_hot = self.temperature[i] as f64;
-                        let t_cold = self.temperature[n_i] as f64;
-                        if t_cold >= t_hot {
-                            continue;
-                        }
-                        let q = eps_hot * heat::RADIATION_EMISSIVITY as f64 * sigma * (t_hot.powi(4) - t_cold.powi(4));
-                        let falloff = if dist_sq > 1.0 { 1.0 / dist_sq } else { 1.0 };
-                        let energy = q * dx * dx * dtd * falloff;
-                        let c_cold = self.cell_heat_capacity(n_i);
-                        // Nie przekraczamy wyrównania temperatur.
-                        let max_e = (t_hot - t_cold) * c_hot * c_cold / (c_hot + c_cold);
-                        let e = energy.min(max_e);
-                        self.temperature[n_i] += (e / c_cold) as f32;
-                        self.temperature[i] -= (e / c_hot) as f32;
+                for &(dx_off, dy, falloff) in &offsets {
+                    let (nx, ny) = (xi + dx_off, yi + dy);
+                    if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height {
+                        continue;
                     }
+                    let n_i = self.idx(nx as usize, ny as usize);
+                    if gas_open[n_i] {
+                        continue; // gaz nie pochłania
+                    }
+                    let t_hot = self.temperature[i] as f64;
+                    let t_cold = self.temperature[n_i] as f64;
+                    if t_cold >= t_hot {
+                        continue;
+                    }
+                    let q = eps_hot * heat::RADIATION_EMISSIVITY as f64 * sigma * (t_hot.powi(4) - t_cold.powi(4));
+                    let energy = q * dx * dx * dtd * falloff;
+                    let c_cold = self.cell_heat_capacity(n_i);
+                    // Nie przekraczamy wyrównania temperatur.
+                    let max_e = (t_hot - t_cold) * c_hot * c_cold / (c_hot + c_cold);
+                    let e = energy.min(max_e);
+                    self.temperature[n_i] += (e / c_cold) as f32;
+                    self.temperature[i] -= (e / c_hot) as f32;
                 }
             }
         }

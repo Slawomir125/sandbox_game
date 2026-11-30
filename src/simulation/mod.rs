@@ -2,6 +2,7 @@ pub mod automation;
 pub mod combustion;
 pub mod falling_body;
 pub mod heat;
+pub mod isentropic;
 pub mod joints;
 pub mod gpu_fluid;
 pub mod gpu_pcg;

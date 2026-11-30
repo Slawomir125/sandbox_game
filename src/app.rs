@@ -15,7 +15,7 @@ use crate::simulation::joints::{JointKind, Motor};
 use crate::tools::*;
 use crate::ui::*;
 use crate::simulation::species::{self, Species};
-use crate::world::grid::{Grid, ViewMode};
+use crate::world::grid::{Grid, ViewMode, WorldBoundary};
 
 mod popups;
 mod program_win;
@@ -2145,6 +2145,11 @@ impl App {
         if ui.slider("Ambient pressure", &mut p, 0.05, 3.0, true, &pt) {
             self.grid.set_ambient_pressure(p * 1e5);
         }
+        let mut sealed = self.grid.world_boundary() == WorldBoundary::Sealed;
+        if ui.checkbox("Sealed world edges", &mut sealed) {
+            self.grid.set_world_boundary(if sealed { WorldBoundary::Sealed } else { WorldBoundary::OpenAtmosphere });
+        }
+        ui.text(if sealed { "No gas or heat crosses the map edge." } else { "Map edge is open atmosphere." }, COL_DIM);
         ui.heading(&format!("Interface size {:.0}%", self.ui_zoom * 100.0));
         match ui.choice(&["Smaller", "Default", "Larger"], None, 3) {
             Some(0) => self.zoom_ui(-1),

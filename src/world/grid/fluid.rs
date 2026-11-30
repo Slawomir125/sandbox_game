@@ -29,6 +29,7 @@
 //! brzegowym Dirichleta o swoim bieżącym ciśnieniu.
 
 use super::*;
+use crate::simulation::isentropic::{self, Expansion};
 use crate::simulation::species::{self, GasState, NS};
 
 /// Liczba wielkości transportowanych: gatunki + energia wewnętrzna.
@@ -132,6 +133,9 @@ pub(crate) struct PressureScratch {
     state_new: Vec<Q>,
     /// Stan fizyczny (na objętość otwartą) = stan / φ — do strumieni.
     phys: Vec<Q>,
+    /// Stan gazu komórki po izentropowym rozprężeniu od p* do ciśnienia
+    /// z rozwiązania (gaz wypływa w tym stanie; transport na CPU).
+    expansion: Vec<Expansion>,
     /// Ogranicznik wypływu per komórka i składnik (≤ 1): strumienie
     /// wypływające z komórki skalowane tak, żeby nie oddała więcej, niż ma.
     lim: Vec<Q>,
@@ -190,6 +194,7 @@ impl PressureScratch {
             state: vec![[0.0; NQ]; n],
             state_new: vec![[0.0; NQ]; n],
             phys: vec![[0.0; NQ]; n],
+            expansion: vec![Expansion::NONE; n],
             lim: vec![[1.0; NQ]; n],
             phi: vec![1.0; n],
             phi_old: vec![1.0; n],
@@ -203,6 +208,31 @@ impl PressureScratch {
             f_u: Vec::new(),
             f_v: Vec::new(),
         }
+    }
+}
+
+/// Komórki przepuszczające gaz (`open_gas_scratch`) i warunek brzegowy
+/// świata — klasyfikacja ścianek w jednym miejscu (`u_face_open`).
+#[derive(Clone, Copy)]
+pub(super) struct GasMask<'a> {
+    cells: &'a [bool],
+    /// Brzeg świata jest ścianą (inaczej — atmosferą).
+    pub sealed: bool,
+}
+
+impl<'a> GasMask<'a> {
+    /// `cells` — `open_gas_scratch` (pożycza tylko to pole, nie całą siatkę).
+    #[inline]
+    pub(super) fn new(cells: &'a [bool], boundary: WorldBoundary) -> Self {
+        Self { cells, sealed: boundary == WorldBoundary::Sealed }
+    }
+}
+
+impl std::ops::Index<usize> for GasMask<'_> {
+    type Output = bool;
+    #[inline]
+    fn index(&self, i: usize) -> &bool {
+        &self.cells[i]
     }
 }
 
@@ -397,27 +427,29 @@ impl Grid {
 
     // ── Klasyfikacja ścianek ─────────────────────────────────────────────
 
+    /// Ścianka u przepuszcza gaz: gaz po obu stronach, a na brzegu świata —
+    /// po stronie wewnętrznej, gdy świat jest otwarty na atmosferę.
     #[inline]
-    fn u_face_open(open: &[bool], w: usize, x: usize, y: usize) -> bool {
+    fn u_face_open(open: GasMask, w: usize, x: usize, y: usize) -> bool {
         let l = x > 0 && open[y * w + x - 1];
         let r = x < w && open[y * w + x];
         if x == 0 {
-            r
+            r && !open.sealed
         } else if x == w {
-            l
+            l && !open.sealed
         } else {
             l && r
         }
     }
 
     #[inline]
-    fn v_face_open(open: &[bool], w: usize, h: usize, x: usize, y: usize) -> bool {
+    fn v_face_open(open: GasMask, w: usize, h: usize, x: usize, y: usize) -> bool {
         let u = y > 0 && open[(y - 1) * w + x];
         let d = y < h && open[y * w + x];
         if y == 0 {
-            d
+            d && !open.sealed
         } else if y == h {
-            u
+            u && !open.sealed
         } else {
             u && d
         }
@@ -536,7 +568,8 @@ impl Grid {
                 cell.par_iter_mut().enumerate().for_each(|(i, c)| *c = [phi_old[i], phi[i], og[i] as u8 as f32, pm[i] as u8 as f32]);
             }
             let g = self.gravity_m_s2;
-            gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, &self.face_u, &self.face_v);
+            let sealed = self.world_boundary == WorldBoundary::Sealed;
+            gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, sealed, &self.face_u, &self.face_v);
             self.pressure_scratch.gpu_cell = cell;
             // Człon konwekcyjny liczy karta przy składaniu układu (bez
             // odczytu ścianek); CPU doczytuje je tylko, gdy solve wraca na CPU.
@@ -560,6 +593,9 @@ impl Grid {
         }
         self.transport_conserved(dt, y0, y1, ya, yb);
         self.pressure_scratch.gpu_corrected = None;
+        // Na karcie dyfuzja liczy się razem z transportem (etap `Diffusion`
+        // obejmuje wtedy oba).
+        self.audit_stage(Stage::Transport);
         lap(4);
         if !std::mem::take(&mut self.pressure_scratch.diffused_on_gpu) {
             self.diffuse_species(dt, y0, y1, ya, yb);
@@ -634,6 +670,33 @@ impl Grid {
             });
     }
 
+    /// Komórka bez bryły w tym kroku (φ = φ_old = 1): tylko w niej liniowe
+    /// rozwiązanie jest dość pewne, żeby z niego wyznaczać stan rozprężony i
+    /// sieczną ściśliwości. W komórkach przeciętych przez ruchome bryły
+    /// (szczeliny przy tłoku) p z rozwiązania potrafi być bliskie zera albo
+    /// kilkukrotnie za duże — tam zostaje styczna i stan sprzed rozprężenia.
+    #[inline]
+    fn body_free(phi: f32, phi_old: f32) -> bool {
+        phi >= 1.0 && phi_old >= 1.0
+    }
+
+    /// Stan po rozprężeniu do ciśnienia z rozwiązania dla wierszy [ya, yb)
+    /// (transport na CPU; na GPU liczy go `fill_aux`).
+    fn compute_expansion(&mut self, ya: usize, yb: usize) {
+        let w = self.width;
+        let (gas, temperature) = (&self.gas, &self.temperature);
+        let ps = &mut self.pressure_scratch;
+        let (unknown, p_star, q, phi, phi_old) = (&ps.unknown, &ps.p_star, &ps.q, &ps.phi, &ps.phi_old);
+        ps.expansion[ya * w..yb * w].par_iter_mut().enumerate().for_each(|(k, e)| {
+            let i = ya * w + k;
+            *e = if unknown[i] && Self::body_free(phi[i], phi_old[i]) {
+                Expansion::new(p_star[i], p_star[i] + q[i], species::gamma(&gas[i], temperature[i] as f64))
+            } else {
+                Expansion::NONE
+            };
+        });
+    }
+
     /// Gęstość na ściance u (x, y) — średnia przepuszczających sąsiadów.
     #[inline]
     fn u_face_rho(&self, x: usize, y: usize) -> f32 {
@@ -688,7 +751,7 @@ impl Grid {
         let fu = &self.face_u;
         let fv = &self.face_v;
         let pm = &self.process_mask;
-        let open = &self.open_gas_scratch;
+        let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
 
         // Próbkowanie biliniowe pól ścianek w układzie "środek komórki = (x,y)".
         let sample_u = |px: f32, py: f32| -> f32 {
@@ -810,7 +873,7 @@ impl Grid {
 
         let nu_max = 0.2 * dx * dx / dt;
         let nu_cell = &self.pressure_scratch.nu_t;
-        let open = &self.open_gas_scratch;
+        let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
         let pm = &self.process_mask;
         let fu = &self.face_u;
         let fv = &self.face_v;
@@ -895,7 +958,7 @@ impl Grid {
     fn enforce_wall_faces(&mut self, y0: usize, y1: usize) {
         let w = self.width;
         let h = self.height;
-        let open = &self.open_gas_scratch;
+        let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
         let pm = &self.process_mask;
         let (u0, u1) = (y0 * (w + 1), y1 * (w + 1));
         self.face_u[u0..u1]
@@ -981,7 +1044,7 @@ impl Grid {
         let mut fv = std::mem::take(&mut self.face_v);
         {
             let this = &*self;
-            let open = &self.open_gas_scratch;
+            let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
             let pm = &self.process_mask;
             let (up, vp) = (&self.pressure_scratch.u_prev, &self.pressure_scratch.v_prev);
             let (u0, u1) = (y0 * (w + 1), y1 * (w + 1));
@@ -1125,10 +1188,6 @@ impl Grid {
         }
         let p_c = ps.p_star[i];
         let phi = &ps.phi;
-        let gamma = species::gamma(&self.gas[i], self.temperature[i] as f64);
-        // Wiersz pomnożony przez φ (objętość gazu w komórce) — macierz
-        // zostaje symetryczna: φ·(p−p*)/(γp*Δt) + Σ aₛ·u*ₛ/Δx + Σ aₛ·kₛ·(p−pₙ) = 0.
-        let mut diag = phi[i] as f64 / (gamma * p_c.max(1.0) * dtd);
         let mut ax = 0.0;
         let mut ay = 0.0;
         let (al, ar) = (Self::u_aperture(phi, w, x, y), Self::u_aperture(phi, w, x + 1, y));
@@ -1141,7 +1200,7 @@ impl Grid {
         // Ruch brył zmienił objętość gazu w komórce: źródło dywergencji.
         let mut b = -div - (phi[i] - ps.phi_old[i]) as f64 / dtd;
         let apertures = [al, ar, au, ad];
-        let open = &self.open_gas_scratch;
+        let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
         let faces: [(bool, f32, Side, u8); 4] = [
             (
                 Self::u_face_open(open, w, x, y),
@@ -1168,6 +1227,14 @@ impl Grid {
                 3,
             ),
         ];
+        // Wiersz pomnożony przez φ (objętość gazu w komórce) — macierz
+        // zostaje symetryczna: φ·κ·(p−p*)/Δt + Σ aₛ·u*ₛ/Δx + Σ aₛ·kₛ·(p−pₙ) = 0,
+        // κ — ściśliwość izentropowa z siecznej przez p* i ciśnienie komórki
+        // z poprzedniego rozwiązania (`isentropic::compressibility`); przy
+        // bryle — styczna w p* (`body_free`).
+        let gamma = species::gamma(&self.gas[i], self.temperature[i] as f64);
+        let p_guess = if Self::body_free(phi[i], ps.phi_old[i]) { self.pressure_solved[i] as f64 } else { p_c };
+        let mut diag = phi[i] as f64 * isentropic::compressibility(p_c, p_guess, gamma) / dtd;
         let fconv = [self.conv_f_u(x, y), self.conv_f_u(x + 1, y), self.conv_f_v(x, y), self.conv_f_v(x, y + 1)];
         for (is_open, rho_f, side, dir) in faces {
             if !is_open {
@@ -1642,9 +1709,8 @@ impl Grid {
         let pr = pressure.as_mut().unwrap();
         let ps = &self.pressure_scratch;
         let _ = ps;
-        let conv = conv_enabled().then_some(&self.pressure_solved[..]);
         stage_add(7, &mut tt);
-        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, self.world_boundary == WorldBoundary::Sealed, &self.pressure_solved, conv_enabled());
         stage_add(6, &mut tt);
         // Tempo zbieżności MG-PCG na karcie ≈ 0,3/iterację; runda f32 nie
         // zejdzie poniżej ~3e-7 względnie (precyzja) — dalsze iteracje w tej
@@ -1717,7 +1783,7 @@ impl Grid {
         let gf = self.gpu.as_mut().unwrap();
         let crate::simulation::gpu_fluid::GpuFluid { transport, pressure, pcg, .. } = &mut **gf;
         let pr = pressure.as_mut().unwrap();
-        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, Some(&self.pressure_solved[..]));
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, self.world_boundary == WorldBoundary::Sealed, &self.pressure_solved, true);
         let nf = (w + 1) * h + w * (h + 1);
         let gff = pr.download_ffac(transport, nf);
         let (mut gu, mut gv, mut gn) = (vec![0.0f32; (w + 1) * h], vec![0.0f32; w * (h + 1)], vec![0.0f32; w * h]);
@@ -1756,8 +1822,7 @@ impl Grid {
         let Some(pr) = pressure.as_mut() else { return };
         let ps = &self.pressure_scratch;
         let _ = ps;
-        let conv = conv_enabled().then_some(&self.pressure_solved[..]);
-        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, conv);
+        pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, self.world_boundary == WorldBoundary::Sealed, &self.pressure_solved, conv_enabled());
         let (pst, rho, a) = pr.download(transport);
         let n = w * h;
         let ps = &self.pressure_scratch;
@@ -1838,7 +1903,7 @@ impl Grid {
             .into_par_iter()
             .flat_map_iter(|y| {
                 (0..=w).filter_map(move |x| {
-                    if !Self::u_face_active(&this.process_mask, w, x, y) || !Self::u_face_open(&this.open_gas_scratch, w, x, y) {
+                    if !Self::u_face_active(&this.process_mask, w, x, y) || !Self::u_face_open(GasMask::new(&this.open_gas_scratch, this.world_boundary), w, x, y) {
                         return None;
                     }
                     let left = if x == 0 { Side::Outside(y as isize) } else { Side::Cell(y * w + x - 1) };
@@ -1854,7 +1919,7 @@ impl Grid {
             .into_par_iter()
             .flat_map_iter(|y| {
                 (0..w).filter_map(move |x| {
-                    if !Self::v_face_active(&this.process_mask, w, h, x, y) || !Self::v_face_open(&this.open_gas_scratch, w, h, x, y) {
+                    if !Self::v_face_active(&this.process_mask, w, h, x, y) || !Self::v_face_open(GasMask::new(&this.open_gas_scratch, this.world_boundary), w, h, x, y) {
                         return None;
                     }
                     let up = if y == 0 { Side::Outside(-1) } else { Side::Cell((y - 1) * w + x) };
@@ -1951,7 +2016,7 @@ impl Grid {
             .collect();
 
         // Podkroki wg CFL.
-        let (pm, og, fu_all, fv_all) = (&self.process_mask, &self.open_gas_scratch, &self.face_u, &self.face_v);
+        let (pm, og, fu_all, fv_all) = (&self.process_mask, GasMask::new(&self.open_gas_scratch, self.world_boundary), &self.face_u, &self.face_v);
         let cpu_max = || {
         let max_u = (y0..y1)
             .into_par_iter()
@@ -2033,6 +2098,10 @@ impl Grid {
                 self.body_temps_to_grid();
             }
             let heat_rec = if gpu_heat { self.gpu_heat_records() } else { Vec::new() };
+            let gpu_solved = self.pressure_scratch.gpu_corrected.is_some();
+            if !gpu_solved {
+                self.compute_expansion(ys, ye);
+            }
             let mut cell = std::mem::take(&mut self.pressure_scratch.gpu_cell);
             let ps = &self.pressure_scratch;
             let (gas, temperature, og, pm) = (&self.gas, &self.temperature, &self.open_gas_scratch, &self.process_mask);
@@ -2041,15 +2110,15 @@ impl Grid {
                 cell.resize(w * h, [0.0; 4]);
                 cell.par_iter_mut().enumerate().for_each(|(i, c)| *c = [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32]);
             }
-            let gpu_solved = ps.gpu_corrected.is_some();
-            let aux: Vec<[f32; 2]> = if gpu_solved {
+            let aux: Vec<[f32; 4]> = if gpu_solved {
                 Vec::new()
             } else {
                 (0..w * h)
                     .into_par_iter()
                     .map(|i| {
                         let p_new = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
-                        [p_new as f32, ps.nu_t[i]]
+                        let e = ps.expansion[i];
+                        [p_new as f32, ps.nu_t[i], e.density, e.energy]
                     })
                     .collect()
             };
@@ -2076,6 +2145,7 @@ impl Grid {
                 present: present_mask,
                 heat: gpu_heat.then_some(&heat_rec[..]),
                 t_amb: AMBIENT_TEMPERATURE,
+                sealed: self.world_boundary == WorldBoundary::Sealed,
                 heat_check,
             };
             let mut t = std::time::Instant::now();
@@ -2163,6 +2233,7 @@ impl Grid {
             self.pressure_scratch.gpu_cell = cell;
             return;
         }
+        self.compute_expansion(ys, ye);
         let mut flux_u = std::mem::take(&mut self.pressure_scratch.flux_u);
         let mut flux_v = std::mem::take(&mut self.pressure_scratch.flux_v);
         flux_u.resize((w + 1) * h, [0.0; NQ]);
@@ -2174,8 +2245,9 @@ impl Grid {
             {
                 let ps = &mut self.pressure_scratch;
                 // Gęstość fizyczna w objętości zajmowanej na początku kroku
-                // (φ sprzed ruchu brył) — spójnie z linearyzacją solvera.
-                let (state_ref, phi_ref) = (&ps.state, &ps.phi_old);
+                // (φ sprzed ruchu brył), w stanie rozprężonym do ciśnienia z
+                // rozwiązania — w tym stanie gaz przechodzi przez ściankę.
+                let (state_ref, phi_ref, expansion) = (&ps.state, &ps.phi_old, &ps.expansion);
                 ps.phys[rs * w..re * w].par_iter_mut().enumerate().for_each(|(k, out)| {
                     let i = rs * w + k;
                     let x = i % w;
@@ -2183,22 +2255,27 @@ impl Grid {
                         return;
                     }
                     let f = phi_ref[i].max(PHI_MIN);
-                    for q in 0..NQ {
-                        out[q] = state_ref[i][q] / f;
+                    let e = expansion[i];
+                    for q in 0..NS {
+                        out[q] = state_ref[i][q] * e.density / f;
                     }
+                    out[NS] = state_ref[i][NS] * e.energy / f;
                 });
             }
             let state = &self.pressure_scratch.state;
             let phys = &self.pressure_scratch.phys;
             let phi = &self.pressure_scratch.phi;
-            let open = &self.open_gas_scratch;
+            let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
             let pm = &self.process_mask;
             let fu = &self.face_u;
             let fv = &self.face_v;
             let amb_ref = &amb;
             let present_ref = &present;
             let cell = |x: isize, y: isize| -> Side {
-                if x < 0 || x >= w as isize {
+                let outside = x < 0 || x >= w as isize || y < 0 || y >= h as isize;
+                if outside && open.sealed {
+                    Side::Closed
+                } else if x < 0 || x >= w as isize {
                     if y >= 0 && y < h as isize { Side::Outside(y) } else { Side::Closed }
                 } else if y < 0 {
                     Side::Outside(-1)
@@ -2453,7 +2530,12 @@ impl Grid {
                 return f;
             }
             let d = 0.5 * (diff(a) + diff(b)) * phi[a].min(phi[b]);
-            let rho_f = 0.5 * (ra + rb);
+            // Gęstość ścianki = mniejsza ze stron: wypływ gatunku przez
+            // ściankę ≤ D·Δt/Δx² · φ·ρ·Y dawcy ≤ 0,2 jego zawartości (D ≤ d_max),
+            // więc przez 4 ścianki komórka nie oddaje więcej, niż ma. Średnia
+            // przy skoku gęstości (front płomienia) dawała ujemne gęstości, a
+            // obcięcie do zera — masę z niczego.
+            let rho_f = ra.min(rb);
             for k in 0..NS {
                 let ya_ = gas[a][k] / ra;
                 let yb_ = gas[b][k] / rb;

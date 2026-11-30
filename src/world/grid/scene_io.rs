@@ -9,12 +9,21 @@ const MAGIC: &[u8; 8] = b"SBXSCENE";
 /// v4: wtryskiwacz z dawką na cykl (`dose_g`).
 /// v6: za `SceneData` dopisane `SceneExt` (bryły bez kolizji). Numer 5
 /// zajęła gałąź liquid-solve (stan cieczy) — tu nieobsługiwany.
-const VERSION: u32 = 6;
+/// v7: `SceneExt::world_boundary`.
+const VERSION: u32 = 7;
 
-/// Dane dopisane w v6 za payloadem `SceneData` (stare wersje ich nie mają).
+/// Dane dopisane od v6 za payloadem `SceneData` (stare wersje ich nie mają).
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct SceneExt {
     /// Na bryłę: true = bez kolizji (`RotatingBody::no_collide`).
+    body_no_collide: Vec<bool>,
+    /// v7: brzeg świata (v6 — otwarta atmosfera).
+    world_boundary: WorldBoundary,
+}
+
+/// `SceneExt` w v6.
+#[derive(serde::Deserialize)]
+struct SceneExtV6 {
     body_no_collide: Vec<bool>,
 }
 
@@ -223,7 +232,7 @@ impl Grid {
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend(bincode::serialize(&data).expect("serializacja sceny"));
-        let ext = SceneExt { body_no_collide: self.rotating_bodies.iter().map(|b| b.no_collide).collect() };
+        let ext = SceneExt { body_no_collide: self.rotating_bodies.iter().map(|b| b.no_collide).collect(), world_boundary: self.world_boundary };
         out.extend(bincode::serialize(&ext).expect("serializacja sceny"));
         out
     }
@@ -236,10 +245,16 @@ impl Grid {
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let mut ext = SceneExt::default();
         let d: SceneData<AutomationRule> = match version {
-            VERSION => {
+            6 | VERSION => {
                 let d: SceneData<AutomationRule> = bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
                 let used = bincode::serialized_size(&d).map_err(|e| format!("uszkodzona scena: {e}"))? as usize;
-                ext = bincode::deserialize(bytes.get(12 + used..).unwrap_or(&[])).map_err(|e| format!("uszkodzona scena: {e}"))?;
+                let tail = bytes.get(12 + used..).unwrap_or(&[]);
+                ext = if version == 6 {
+                    let v6: SceneExtV6 = bincode::deserialize(tail).map_err(|e| format!("uszkodzona scena: {e}"))?;
+                    SceneExt { body_no_collide: v6.body_no_collide, ..Default::default() }
+                } else {
+                    bincode::deserialize(tail).map_err(|e| format!("uszkodzona scena: {e}"))?
+                };
                 d
             }
             4 => bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?,
@@ -290,6 +305,7 @@ impl Grid {
             b.no_collide = nc;
         }
         g.joints = d.joints;
+        g.world_boundary = ext.world_boundary;
         g.rebuild_ambient_profile();
         // Odcisk brył w siatce jest funkcją ich położenia — odtwarzamy go
         // bez reakcji gazu (zapisany gaz już mu odpowiada).
