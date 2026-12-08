@@ -1,7 +1,7 @@
-//! Okno PROGRAM: reguły automatyki jako tekst (jedna linia = jedna
-//! reguła) i makra CYL/STARTER — skrótowe programowanie silnika zamiast
-//! klikania każdego czujnika. Okno nie blokuje świata: gdy edytowana jest
-//! linia, klik w świat dopisuje współrzędne komórki (albo #numer bryły).
+//! PROGRAM window: automation rules as text (one line = one rule) plus the
+//! CYL/STARTER macros, a shorthand for programming an engine instead of clicking
+//! every sensor. The window does not block the world: while a line is being
+//! edited, a click in the world appends the cell coordinates (or #body number).
 
 use super::*;
 use crate::simulation::program::{format_rule, parse_line};
@@ -11,16 +11,16 @@ const PROGRAM_ID_BASE: u32 = 30_000;
 #[derive(Default)]
 pub(crate) struct ProgramWin {
     pub(crate) open: bool,
-    /// Edytowana linia (indeks reguły); None — nowa linia na końcu.
+    /// Line being edited (rule index); None: a new line at the end.
     pub(crate) sel: Option<usize>,
-    /// Pole edycji ma dostać fokus z tekstem wybranej linii w tej klatce.
+    /// The edit field should get focus with the selected line's text this frame.
     focus: bool,
-    /// Ostatni komunikat (tekst, błąd?).
+    /// Last message (text, is error?).
     msg: Option<(String, bool)>,
     help: bool,
     /// Pierwsza pokazywana linia listy.
     scroll: usize,
-    /// Tekst z błędem składni — wraca do pola edycji do poprawienia.
+    /// Text with a syntax error: goes back to the edit field to be fixed.
     retry: Option<String>,
 }
 
@@ -50,7 +50,7 @@ impl App {
         self.program.scroll = n.saturating_sub(12);
     }
 
-    /// Kółko myszy nad oknem programu: przewija listę linii.
+    /// Mouse wheel over the program window: scrolls the line list.
     pub(crate) fn program_wheel(&mut self, lines: f32, cx: f32, cy: f32, ww: f32, wh: f32) -> bool {
         if !self.program.open {
             return false;
@@ -64,7 +64,7 @@ impl App {
         true
     }
 
-    /// Klik w okno programu (true — zużyty).
+    /// Click in the program window (true: consumed).
     pub(crate) fn program_press(&mut self, cx: f32, cy: f32, ww: f32, wh: f32) -> bool {
         if !self.program.open {
             return false;
@@ -84,8 +84,8 @@ impl App {
         }
     }
 
-    /// Klik w świat podczas edycji linii: dopisz "X,Y" komórki albo "#B"
-    /// bryły pod kursorem. Zwraca true, gdy klik został użyty.
+    /// Click in the world while editing a line: append "X,Y" of the cell or "#B"
+    /// of the body under the cursor. Returns true when the click was used.
     pub(crate) fn program_pick(&mut self, fx: f32, fy: f32) -> bool {
         if !self.program.open {
             return false;
@@ -134,7 +134,7 @@ impl App {
             }
             ui.space(4.0);
         }
-        // Lista linii z przewijaniem kółkiem (miejsce na pole edycji i przyciski na dole).
+        // Line list scrolled with the wheel (room for the edit field and buttons at the bottom).
         let footer = line_height(TXT) * 2.0 + ROW_H * 2.0 + 24.0;
         let rows = (((bottom - ui.y - footer) / 17.0).max(1.0)) as usize;
         self.program.scroll = self.program.scroll.min(n.saturating_sub(rows));
@@ -197,7 +197,7 @@ impl App {
         }
     }
 
-    /// Test: jak przycisk NEW LINE (fokus na pustym polu nowej linii).
+    /// Test helper: like the NEW LINE button (focus on an empty new-line field).
     #[cfg(test)]
     pub(crate) fn program_press_new_line_for_test(&mut self) {
         self.program.sel = None;
@@ -237,7 +237,7 @@ impl App {
                 self.program.sel = None;
             }
             Err(e) => {
-                // Tekst wraca do pola do poprawienia (ta sama linia).
+                // Text goes back to the field to be fixed (same line).
                 self.program.msg = Some((format!("Error: {e}"), true));
                 self.program.retry = Some(text.to_string());
             }

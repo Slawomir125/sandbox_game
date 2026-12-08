@@ -1,43 +1,42 @@
-//! Wzory fizyczne dla dyfuzji ciepła i uproszczonego spalania, oddzielone od
-//! struktury danych (world::grid::Grid) — zgodnie z sugerowaną strukturą
-//! projektu (specyfikacja, sekcja 12).
+//! Physical formulas for heat diffusion and simplified combustion, separated
+//! from the data structure (world::grid::Grid), following the suggested project
+//! structure (specification, section 12).
 
-/// Rozmiar komórki w metrach, przyjęty do przeliczeń dyfuzji cieplnej.
-/// 5 cm: sensowna skala dla urządzenia stołowego (np. bimbrownia). Przy tej
-/// wartości jawny (explicit) schemat dyfuzji jest stabilny dla dt=1/60s dla
-/// wszystkich materiałów z bazy z dużym zapasem (nawet dla powietrza, które ma
-/// największą dyfuzyjność cieplną spośród obecnych materiałów) — sprawdzone
-/// osobno przez kryterium stabilności dt ≤ dx²/(4α); zapas jest rzędu 1000×,
-/// więc na razie nie potrzeba sub-krokowania (patrz SIM_HZ / accumulator w main.rs,
-/// gotowe do włączenia, gdyby to się zmieniło przy sprzężeniu z resztą fizyki).
+/// Cell size in metres, used for heat diffusion conversions.
+/// 5 cm: a sensible scale for a tabletop device (e.g. a still). At this value
+/// the explicit diffusion scheme is stable for dt=1/60s for all materials in the
+/// database with a large margin (even for air, which has the highest thermal
+/// diffusivity of the current materials), checked separately with the stability
+/// criterion dt ≤ dx²/(4α); the margin is about 1000×, so no substepping is
+/// needed for now (see SIM_HZ / accumulator in main.rs, ready to enable if this
+/// changes when coupled with the rest of the physics).
 pub const CELL_SIZE_M: f32 = 0.05;
 
 
-/// Zasięg promieniowania w komórkach (poprzednio: tylko 1 — bezpośredni
-/// sąsiad). Realne promieniowanie działa na odległość, z natężeniem
-/// spadającym jak 1/r² (prawo odwrotnych kwadratów) — bez tego ogień nigdy
-/// nie mógł "przeskoczyć" nawet małej przerwy powietrznej, bo gorące
-/// powietrze unosi się (buoyancy) szybciej niż zdąży przewodzić ciepło do
-/// kolejnej komórki. 8 komórek × 5cm = 40cm, sensowny zasięg dla
-/// urządzenia stołowego. Nie modelujemy przesłaniania (line-of-sight) —
-/// uproszczenie świadome, żeby uniknąć drogiego raycastingu; ściana
-/// bezpośrednio między źródłem a celem nie blokuje ciepła.
+/// Radiation range in cells (previously only 1: the direct neighbour). Real
+/// radiation acts at a distance, with intensity falling as 1/r² (inverse square
+/// law); without it fire could never "jump" even a small air gap, because hot
+/// air rises (buoyancy) faster than it can conduct heat to the next cell.
+/// 8 cells × 5cm = 40cm, a sensible range for a tabletop device. We do not
+/// model occlusion (line of sight): a deliberate simplification to avoid
+/// expensive raycasting; a wall directly between source and target does not
+/// block the heat.
 pub const RADIATION_MAX_RANGE_CELLS: i32 = 8;
 
-/// Próg temperatury powyżej którego aktywuje się model promieniowania.
+/// Temperature threshold above which the radiation model activates.
 pub const RADIATION_THRESHOLD_K: f32 = 900.0;
 pub const RADIATION_EMISSIVITY: f32 = 0.9;
 pub const SIGMA: f32 = 5.67e-8;
 
 
-/// Orientacyjna adiabatyczna temperatura płomienia drewna (realny rząd
-/// wielkości: dyfuzyjny płomień drewna to ok. 1000-1500K, stan ustalony w
-/// którym tempo wydzielania ciepła równoważy tempo strat). To NIE jest
-/// dowolna "sztuczka gry" — w rzeczywistości większość energii spalania i tak
-/// ucieka jako promieniowanie/unoszące się gorące spaliny (tego jeszcze nie
-/// modelujemy osobno), więc realna temperatura płomienia i tak nie przekracza
-/// tego rzędu wielkości nawet przy w pełni policzonym bilansie energii.
-/// Średnia harmoniczna przewodności cieplnej dwóch sąsiadujących komórek.
+/// Approximate adiabatic flame temperature of wood (real order of magnitude: a
+/// diffusion flame of wood is about 1000-1500K, the steady state where the heat
+/// release rate balances the loss rate). This is NOT an arbitrary "game trick":
+/// in reality most of the combustion energy escapes as radiation/rising hot
+/// exhaust anyway (not yet modelled separately), so the real flame temperature
+/// does not exceed this order of magnitude even with a fully computed energy
+/// balance.
+/// Harmonic mean of the thermal conductivity of two neighbouring cells.
 pub fn harmonic_mean(k1: f32, k2: f32) -> f32 {
     if k1 + k2 <= f32::EPSILON {
         0.0
@@ -46,8 +45,8 @@ pub fn harmonic_mean(k1: f32, k2: f32) -> f32 {
     }
 }
 
-/// Domyślna temperatura płomienia — gracz może ją zmienić suwakiem.
-/// Realny zakres płomieni: 600K (tlące drewno) do ~3500K (acetylen).
+/// Default flame temperature; the player can change it with a slider.
+/// Real range of flames: 600K (smouldering wood) to ~3500K (acetylene).
 pub const DEFAULT_FLAME_TARGET_TEMP_K: f32 = 1200.0;
 
 pub fn apply_combustion_heating(current: f32, delta_t_from_energy: f32, flame_target: f32) -> f32 {
@@ -65,8 +64,8 @@ mod tests {
 
     #[test]
     fn harmonic_mean_is_dominated_by_the_smaller_conductivity() {
-        // Granica dobry_przewodnik/izolator: wynik bliższy izolatorowi niż
-        // średniej arytmetycznej — tak zachowuje się prawdziwy opór cieplny w szeregu.
+        // Good conductor/insulator boundary: the result is closer to the insulator than
+        // the arithmetic mean, which is how real thermal resistance in series behaves.
         let hm = harmonic_mean(0.026, 2.8); // powietrze vs granit
         assert!(hm < (0.026 + 2.8) / 2.0);
         assert!(hm < 0.1);

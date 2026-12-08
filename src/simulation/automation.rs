@@ -1,73 +1,73 @@
-//! Automatyzacja (krok 8, spec. sekcja 8): czujniki + siłowniki + prosty
-//! system sygnałowy (wartości ciągłe, próg czujnika przełącza siłownik).
-//! Świadomie NIE pełny język skryptowy — spec. wprost mówi, że na start
-//! wystarczy prosty graf węzłów ("czujnik -> próg -> siłownik").
+//! Automation (step 8, spec section 8): sensors + actuators + a simple signal
+//! system (continuous values; a sensor threshold switches an actuator).
+//! Deliberately NOT a full scripting language: the spec says outright that a
+//! simple node graph ("sensor -> threshold -> actuator") is enough to start.
 //!
-//! Ten moduł trzyma definicje (Sensor/Actuator/AutomationRule); odczyt
-//! czujników i zastosowanie efektu siłownika żyje w world::grid::Grid, bo
-//! potrzebuje bezpośredniego dostępu do pól SoA (temperature/pressure/
-//! material/velocity) — ten sam podział odpowiedzialności co
-//! simulation::heat / simulation::combustion (wzory tutaj, dane tam).
+//! This module holds the definitions (Sensor/Actuator/AutomationRule); reading
+//! sensors and applying an actuator's effect lives in world::grid::Grid, because
+//! it needs direct access to the SoA fields (temperature/pressure/material/
+//! velocity); the same split of responsibility as simulation::heat /
+//! simulation::combustion (formulas here, data there).
 
-/// Odczytuje ciągłą wartość ze świata. Jednostki zależą od typu: K dla
-/// temperatury, Pa dla ciśnienia, 0..1 dla poziomu cieczy, stopnie [0, 360)
-/// dla kąta bryły, obr/min dla prędkości obrotowej, komórki dla położenia.
+/// Reads a continuous value from the world. Units depend on the type: K for
+/// temperature, Pa for pressure, 0..1 for liquid level, degrees [0, 360) for a
+/// body angle, rpm for rotational speed, cells for position.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Sensor {
     Temperature { x: usize, y: usize },
     Pressure { x: usize, y: usize },
-    /// Ułamek komórek cieczy w pionowej kolumnie [y_top, y_bottom] pod x.
+    /// Fraction of liquid cells in the vertical column [y_top, y_bottom] under x.
     LiquidLevel { x: usize, y_top: usize, y_bottom: usize },
-    /// Kąt bryły w stopniach [0, okres) — "czujnik położenia wału"; okres
-    /// 720° = czujnik wałka rozrządu (cykl czterosuwowy to dwa obroty).
+    /// Body angle in degrees [0, period): a "crankshaft position sensor"; a period
+    /// of 720° = a camshaft sensor (a four-stroke cycle is two revolutions).
     BodyAngle { body: usize, period_deg: f32 },
-    /// Prędkość obrotowa bryły [obr/min].
+    /// Body rotational speed [rpm].
     BodyRpm { body: usize },
-    /// Położenie środka masy bryły [komórki].
+    /// Position of the body's centre of mass [cells].
     BodyPositionX { body: usize },
     BodyPositionY { body: usize },
-    /// Czas symulacji od startu sceny [s] (sekwencje, np. rozrusznik tylko
-    /// przez pierwsze sekundy).
+    /// Simulation time since the scene started [s] (sequences, e.g. a starter only
+    /// for the first seconds).
     Time,
-    /// Długość przegubu [komórki]: odległość między jego punktami
-    /// zaczepienia — wysuw prowadnicy, długość sprężyny (np. położenie
-    /// ciężarków regulatora odśrodkowego na ich prowadnicach).
+    /// Joint length [cells]: the distance between its attachment points; guide
+    /// extension, spring length (e.g. the position of centrifugal governor weights
+    /// on their guides).
     JointLength { joint: usize },
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Actuator {
-    /// Zawór gazowy: aktywny = OTWARTY. Działa na całą spójną grupę komórek
-    /// zaworu (Valve/ValveOpen) zawierającą (x, y).
+    /// Gas valve: active = OPEN. Acts on the whole connected group of valve cells
+    /// (Valve/ValveOpen) containing (x, y).
     Valve { x: usize, y: usize },
-    /// Grzałka: energia rozłożona wg rzeczywistej pojemności cieplnej komórek.
+    /// Heater: energy distributed by the cells' actual heat capacity.
     Heater { x: usize, y: usize, radius: isize, power_watts: f32 },
-    /// Wymusza prędkość gazu w promieniu (wentylator).
+    /// Forces gas velocity within a radius (fan).
     Pump { x: usize, y: usize, radius: isize, vx: f32, vy: f32 },
-    /// Świeca zapłonowa: przy włączeniu sygnału (zbocze) gorące jądro
-    /// zapłonu w gazie przy świecy.
+    /// Spark plug: when the signal switches on (edge), a hot ignition kernel in the
+    /// gas by the plug.
     Spark { x: usize, y: usize },
-    /// Wtryskiwacz: póki aktywny, rozpyla ciekłe paliwo z sąsiedniej
-    /// komórki; wydatek z równania kryzy ṁ = C_d·A·√(2ρ·Δp).
-    /// `dose_g` > 0 (reguła na oknie kąta wału): dawka na cykl [g] —
-    /// rozłożona na okno proporcjonalnie do obrotu wału, więc nie zależy od
-    /// obrotów (jak pompa wtryskowa); dysza nadal ogranicza wydatek. 0 —
-    /// wtrysk ciągły przez całe okno (dawka maleje z obrotami).
+    /// Injector: while active, sprays liquid fuel from the adjacent cell; flow from
+    /// the orifice equation ṁ = C_d·A·√(2ρ·Δp).
+    /// `dose_g` > 0 (rule on a crank angle window): dose per cycle [g], spread over
+    /// the window in proportion to shaft rotation, so it does not depend on rpm
+    /// (like an injection pump); the nozzle still limits the flow. 0: continuous
+    /// injection over the whole window (the dose falls with rpm).
     Injector { x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32, dose_g: f32 },
-    /// Silnik przegubu (np. rozrusznik): aktywny = włączony.
+    /// Joint motor (e.g. a starter): active = on.
     JointMotor { joint: usize, speed_rad_s: f32, max_torque: f32 },
-    /// Sprzęgło przekładni (zębatej, pasowej, listwowej): aktywne = sprzęgnięte.
+    /// Clutch of a transmission (gear, belt, rack): active = engaged.
     Clutch { joint: usize },
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ThresholdMode {
-    /// Siłownik aktywny, gdy wartość czujnika > próg.
+    /// Actuator active when the sensor value > threshold.
     ActivateAbove,
-    /// Siłownik aktywny, gdy wartość czujnika < próg.
+    /// Actuator active when the sensor value < threshold.
     ActivateBelow,
-    /// Aktywny w oknie [from, to]; gdy from > to — okno przez zero
-    /// (np. kąt 340°…20°).
+    /// Active in the window [from, to]; when from > to the window wraps through zero
+    /// (e.g. angle 340°…20°).
     Window { from: f32, to: f32 },
 }
 
@@ -87,8 +87,8 @@ impl ThresholdMode {
     }
 }
 
-/// Dodatkowy warunek reguły (AND): np. "wtrysk w oknie kątowym, ale tylko
-/// poniżej 120 obr/min" (regulator obrotów).
+/// Extra rule condition (AND): e.g. "inject in the angle window, but only below
+/// 120 rpm" (speed governor).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Gate {
     pub sensor: Sensor,
@@ -102,15 +102,15 @@ pub struct AutomationRule {
     pub threshold: f32,
     pub mode: ThresholdMode,
     pub actuator: Actuator,
-    /// Opcjonalny drugi warunek (oba muszą być spełnione).
+    /// Optional second condition (both must hold).
     #[serde(default)]
     pub gate: Option<Gate>,
-    /// Reguła włączona (gracz może ją wyłączyć — np. ręczny rozrusznik).
+    /// Rule enabled (the player can disable it, e.g. a manual starter).
     pub enabled: bool,
 }
 
-/// Siłownik w formacie scen v2/v3 (wtryskiwacz bez dawki) — kolejność
-/// wariantów jak w `Actuator` (bincode koduje numer wariantu).
+/// Actuator in the v2/v3 scene format (injector without a dose); variant order
+/// as in `Actuator` (bincode encodes the variant number).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ActuatorV3 {
     Valve { x: usize, y: usize },
@@ -136,7 +136,7 @@ impl From<ActuatorV3> for Actuator {
     }
 }
 
-/// Reguła w formacie sceny v3 (siłownik bez dawki wtrysku).
+/// Rule in the v3 scene format (actuator without an injection dose).
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AutomationRuleV3 {
     pub sensor: Sensor,
@@ -153,7 +153,7 @@ impl From<AutomationRuleV3> for AutomationRule {
     }
 }
 
-/// Reguła w formacie sceny v2 (bez `enabled`) — wczytywanie starych zapisów.
+/// Rule in the v2 scene format (no `enabled`), for loading old saves.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AutomationRuleV2 {
     pub sensor: Sensor,

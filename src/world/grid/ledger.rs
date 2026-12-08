@@ -1,16 +1,16 @@
-//! Bilans materii gazu: masa, mole cząsteczek i mole atomów (C, H, O, N).
+//! Gas matter ledger: mass, moles of molecules and moles of atoms (C, H, O, N).
 //!
-//! W piaskownicy ilość materii zmienia tylko gracz; reakcje zachowują
-//! pierwiastki (liczba moli cząsteczek zmienia się wg stechiometrii), a
-//! ciecze i ciała stałe stają się gazem wyłącznie kosztem własnej masy.
-//! `StageAudit` (diagnostyka, domyślnie wyłączony) przypisuje każdą zmianę
-//! bilansu gazu do etapu ticku — etap bez reakcji i przemian faz o
-//! niezerowym dryfie to przeciek.
+//! In the sandbox only the player changes the amount of matter; reactions
+//! conserve elements (moles of molecules change by stoichiometry), and liquids
+//! and solids become gas only at the cost of their own mass.
+//! `StageAudit` (diagnostics, off by default) attributes every change of the gas
+//! ledger to a tick stage; a stage with no reactions or phase changes and a
+//! non-zero drift is a leak.
 
 use super::*;
 
-/// Atomy (C, H, O, N) w cząsteczce gatunku (opary i mgły paliw jak ich
-/// surogaty: C₈H₁₈, C₁₂H₂₆, C₂H₅OH; sadza jako C).
+/// Atoms (C, H, O, N) in a molecule of the species (fuel vapours and mists as
+/// their surrogates: C₈H₁₈, C₁₂H₂₆, C₂H₅OH; soot as C).
 pub(crate) fn species_atoms(s: Species) -> [f64; 4] {
     match s {
         Species::N2 => [0.0, 0.0, 0.0, 2.0],
@@ -24,7 +24,7 @@ pub(crate) fn species_atoms(s: Species) -> [f64; 4] {
     }
 }
 
-/// Mole atomów C, H, O, N na m³ w stanie gazu.
+/// Moles of C, H, O, N atoms per m³ in the gas state.
 pub(crate) fn element_moles(g: &GasState) -> [f64; 4] {
     let mut out = [0.0f64; 4];
     for s in species::ALL_SPECIES {
@@ -36,15 +36,15 @@ pub(crate) fn element_moles(g: &GasState) -> [f64; 4] {
     out
 }
 
-/// Zawartość gazu w całym świecie (`gas` to masa na pełną objętość
-/// komórki, więc suma nie zależy od zajęcia przez bryły).
+/// Gas content of the whole world (`gas` is mass per full cell volume, so the
+/// sum does not depend on occupancy by bodies).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct MatterLedger {
     /// Masa gazu [kg].
     pub gas_kg: f64,
-    /// Mole cząsteczek gazu (bez cząstek: mgieł i sadzy).
+    /// Moles of gas molecules (excluding particles: mists and soot).
     pub gas_mol: f64,
-    /// Mole atomów C, H, O, N.
+    /// Moles of C, H, O, N atoms.
     pub elements: [f64; 4],
 }
 
@@ -71,7 +71,7 @@ impl MatterLedger {
     }
 }
 
-/// Etapy ticku rozróżniane przez audyt (kolejność jak w `Grid::step`).
+/// Tick stages told apart by the audit (in the order of `Grid::step`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
     Vacuum,
@@ -87,12 +87,12 @@ pub(crate) enum Stage {
     Solids,
 }
 
-/// Skumulowana zmiana bilansu gazu per etap (diagnostyka; kosztuje pełny
-/// przegląd świata po każdym etapie, więc tylko w testach i pomiarach).
+/// Accumulated gas ledger change per stage (diagnostics; costs a full world
+/// scan after every stage, so only in tests and measurements).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StageAudit {
     last: MatterLedger,
-    /// Na etap: suma zmian ze znakiem i suma wartości bezwzględnych masy [kg].
+    /// Per stage: signed sum of changes and sum of absolute values of mass [kg].
     drift: Vec<(Stage, MatterLedger, f64)>,
 }
 
@@ -112,19 +112,19 @@ impl StageAudit {
 }
 
 impl Grid {
-    /// Bilans gazu w całym świecie.
+    /// Gas ledger of the whole world.
     pub(crate) fn matter_ledger(&self) -> MatterLedger {
         self.gas.par_iter().map(MatterLedger::of_cell).reduce(MatterLedger::default, MatterLedger::plus)
     }
 
-    /// Włącza audyt etapów (od bieżącego stanu).
+    /// Turns on the stage audit (from the current state).
     #[allow(dead_code)]
     pub(crate) fn enable_stage_audit(&mut self) {
         self.audit = Some(Box::new(StageAudit { last: self.matter_ledger(), drift: Vec::new() }));
     }
 
-    /// Przypisuje zmianę bilansu od poprzedniego wywołania etapowi `stage`.
-    /// Bez audytu — nic (jeden test `Option`).
+    /// Attributes the ledger change since the previous call to stage `stage`.
+    /// Without the audit, nothing (a single `Option` test).
     #[inline]
     pub(super) fn audit_stage(&mut self, stage: Stage) {
         if self.audit.is_none() {

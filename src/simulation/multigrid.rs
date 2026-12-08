@@ -1,32 +1,32 @@
-//! Prekondycjoner wielosiatkowy (V-cykl) dla solvera ciśnienia gazu.
+//! Multigrid preconditioner (V-cycle) for the gas pressure solver.
 //!
-//! Układ na siatce: (A x)ᵢ = dᵢ·xᵢ + Σ_f k_f·(xᵢ − xⱼ), gdzie dᵢ to człon
-//! "własny" (ściśliwość + ścianki Dirichleta), k_f ≥ 0 to współczynnik
-//! ścianki między sąsiednimi niewiadomymi. Symetryczny, dodatnio określony.
+//! System on the grid: (A x)ᵢ = dᵢ·xᵢ + Σ_f k_f·(xᵢ − xⱼ), where dᵢ is the "self"
+//! term (compressibility + Dirichlet faces) and k_f ≥ 0 is the face coefficient
+//! between neighbouring unknowns. Symmetric, positive definite.
 //!
-//! Hierarchia: agregacja 2×2 z operatorem Galerkina A_c = R·A·P dla
-//! przedłużenia przez wstrzyknięcie (P) i restrykcji przez sumę (R = Pᵀ):
-//! współczynnik grubej ścianki = suma drobnych ścianek przecinających
-//! granicę dwóch bloków, d_c = suma d dzieci. Dokładnie obsługuje zmienne
-//! współczynniki (1/ρ) i dowolny kształt obszaru (ściany) — bez żadnych
-//! heurystyk geometrycznych. Agregowane operatory są "za słabe" (~2×), co
-//! kompensuje mnożnik korekty grubej siatki.
+//! Hierarchy: 2×2 aggregation with the Galerkin operator A_c = R·A·P for
+//! prolongation by injection (P) and restriction by sum (R = Pᵀ): a coarse face
+//! coefficient = sum of the fine faces crossing the boundary of two blocks,
+//! d_c = sum of the children's d. Handles variable coefficients (1/ρ) and any
+//! domain shape (walls) exactly, with no geometric heuristics. Aggregated
+//! operators are "too weak" (~2×), which the coarse grid correction multiplier
+//! compensates.
 //!
-//! Wygładzanie: red-black Gauss-Seidel (równoległy w obrębie koloru),
-//! przed korektą w kolejności czerwony→czarny, po niej odwrotnie — V-cykl
-//! jest symetryczny, więc nadaje się na prekondycjoner dla CG.
+//! Smoothing: red-black Gauss-Seidel (parallel within a colour), red→black
+//! before the correction and the reverse after it; the V-cycle is symmetric, so
+//! it works as a preconditioner for CG.
 
 use rayon::prelude::*;
 
-/// Poziomy mniejsze od tego liczone sekwencyjnie (narzut rayon > zysk).
+/// Levels smaller than this run sequentially (rayon overhead > gain).
 const PARALLEL_MIN_CELLS: usize = 16_384;
-/// Wierszy na zadanie rayon w równoległych przejściach.
+/// Rows per rayon task in parallel passes.
 const ROWS_PER_TASK: usize = 8;
 
-/// Surowy wskaźnik do zapisu w miejscu z wielu wątków w półkroku red-black.
-/// Bezpieczeństwo: w półkroku koloru c każda komórka koloru c jest pisana
-/// przez dokładnie jedno zadanie (swój wiersz), a czytane są wyłącznie
-/// komórki drugiego koloru, których w tym półkroku nikt nie pisze.
+/// Raw pointer for in-place writes from many threads in a red-black half-step.
+/// Safety: in the half-step of colour c every cell of colour c is written by
+/// exactly one task (its row), and only cells of the other colour are read,
+/// which nobody writes in that half-step.
 #[derive(Clone, Copy)]
 struct SyncPtr(*mut f32);
 unsafe impl Send for SyncPtr {}
@@ -36,9 +36,9 @@ const PRE_SWEEPS: usize = 2;
 const POST_SWEEPS: usize = 2;
 const COARSEST_SWEEPS: usize = 40;
 const COARSEST_MAX_CELLS: usize = 64;
-/// Mnożnik korekty z grubej siatki (kompensacja agregacji stałej po kawałkach).
+/// Coarse grid correction multiplier (compensates piecewise-constant aggregation).
 pub const COARSE_CORRECTION_SCALE: f32 = 1.6;
-/// Liczba wywołań grubszego poziomu na poziom (1 = V-cykl, 2 = W-cykl).
+/// Number of coarser-level calls per level (1 = V-cycle, 2 = W-cycle).
 const CYCLE_GAMMA: usize = 2;
 
 #[derive(Default)]
@@ -46,13 +46,13 @@ struct Level {
     w: usize,
     h: usize,
     unk: Vec<bool>,
-    /// Człon własny dᵢ.
+    /// Self term dᵢ.
     extra: Vec<f32>,
-    /// Współczynnik ścianki do sąsiada (x+1, y).
+    /// Face coefficient to the neighbour (x+1, y).
     kx: Vec<f32>,
-    /// Współczynnik ścianki do sąsiada (x, y+1).
+    /// Face coefficient to the neighbour (x, y+1).
     ky: Vec<f32>,
-    /// Pełna diagonala: d + Σ k przyległych ścianek.
+    /// Full diagonal: d + Σ k of adjacent faces.
     diag: Vec<f32>,
     x: Vec<f32>,
     b: Vec<f32>,
@@ -97,7 +97,7 @@ impl Level {
         let _ = h;
     }
 
-    /// Σ k·x sąsiadów komórki i = (x, y) (bez dzielenia — x, y podane).
+    /// Σ k·x of the neighbours of cell i = (x, y) (no division: x, y are given).
     #[inline(always)]
     fn neighbor_sum(&self, xs: &[f32], i: usize, x: usize, y: usize) -> f32 {
         let (w, h) = (self.w, self.h);
@@ -117,9 +117,9 @@ impl Level {
         s
     }
 
-    /// Półkrok Gaussa-Seidla dla jednego koloru, w miejscu (komórki danego
-    /// koloru zależą tylko od sąsiadów drugiego koloru → równolegle, bloki
-    /// po ROWS_PER_TASK wierszy, żeby narzut rayon nie dominował).
+    /// Gauss-Seidel half-step for one colour, in place (cells of a colour depend
+    /// only on neighbours of the other colour → parallel, in blocks of
+    /// ROWS_PER_TASK rows so rayon overhead does not dominate).
     fn gs_color(&mut self, color: usize) {
         let (w, h) = (self.w, self.h);
         let row = |this: &Level, xs: *mut f32, y: usize| {
@@ -127,7 +127,7 @@ impl Level {
             while x < w {
                 let i = y * w + x;
                 if this.unk[i] {
-                    // SAFETY: patrz `SyncPtr` — sąsiedzi są innego koloru.
+                    // SAFETY: see `SyncPtr`; neighbours are of the other colour.
                     let xr = unsafe { std::slice::from_raw_parts(xs, w * h) };
                     let v = (this.b[i] + this.neighbor_sum(xr, i, x, y)) / this.diag[i];
                     unsafe { *xs.add(i) = v };
@@ -183,7 +183,7 @@ pub struct Multigrid {
     levels: Vec<Level>,
 }
 
-/// Widok poziomu hierarchii (do przesłania na GPU).
+/// View of a hierarchy level (for upload to the GPU).
 pub struct LevelView<'a> {
     pub w: usize,
     pub h: usize,
@@ -194,7 +194,7 @@ pub struct LevelView<'a> {
 }
 
 impl Multigrid {
-    #[allow(dead_code)] // przesyłanie hierarchii z CPU (testy GPU)
+    #[allow(dead_code)] // uploading the hierarchy from the CPU (GPU tests)
     pub fn levels(&self) -> Vec<LevelView<'_>> {
         self.levels
             .iter()
@@ -202,9 +202,9 @@ impl Multigrid {
             .collect()
     }
 
-    /// Buduje hierarchię dla prostokątnego obszaru `w`×`h` (indeksy lokalne
-    /// y·w+x). `kx[i]`/`ky[i]` — współczynniki ścianek do sąsiada +x/+y
-    /// (0, gdy któraś strona nie jest niewiadomą), `extra[i]` — człon własny.
+    /// Builds the hierarchy for a rectangular `w`×`h` domain (local indices
+    /// y·w+x). `kx[i]`/`ky[i]`: face coefficients to the +x/+y neighbour (0 when
+    /// either side is not an unknown), `extra[i]`: the self term.
     pub fn build(&mut self, w: usize, h: usize, unk: &[bool], extra: &[f64], kx: &[f64], ky: &[f64]) {
         let mut lw = w;
         let mut lh = h;
@@ -222,9 +222,8 @@ impl Multigrid {
                 l.kx.par_iter_mut().zip(&kx[..n]).for_each(|(o, &v)| *o = v as f32);
                 l.ky.par_iter_mut().zip(&ky[..n]).for_each(|(o, &v)| *o = v as f32);
             } else {
-                // Zbieranie od dzieci (równolegle po wierszach grubych) w tej
-                // samej kolejności sumowania co dawne rozpraszanie — wynik
-                // identyczny bit w bit.
+                // Gathering from the children (parallel over coarse rows) in the same summation
+                // order as the old scattering, so the result is bit-for-bit identical.
                 let (fine, coarse) = self.levels.split_at_mut(li);
                 let f = &fine[li - 1];
                 let c = &mut coarse[0];
@@ -293,8 +292,8 @@ impl Multigrid {
         }
     }
 
-    /// Cykl wielosiatkowy na poziomie `li` (γ=1: V, γ=2: W). `zero`: start
-    /// od x=0 (inaczej kontynuacja od bieżącego x — drugi przebieg W-cyklu).
+    /// Multigrid cycle at level `li` (γ=1: V, γ=2: W). `zero`: start from x=0
+    /// (otherwise continue from the current x: the second pass of a W-cycle).
     fn cycle(&mut self, li: usize, zero: bool, gamma: usize, scale: f32) {
         let last = self.levels.len() - 1;
         if zero {
@@ -353,7 +352,7 @@ impl Multigrid {
         for k in 0..g {
             self.cycle(li + 1, k == 0, gamma, scale);
         }
-        // Przedłużenie (wstrzyknięcie) + korekta.
+        // Prolongation (injection) + correction.
         {
             let (fine, coarse) = self.levels.split_at_mut(li + 1);
             let f = &mut fine[li];
@@ -391,7 +390,7 @@ mod tests {
     fn bench_pcg_cycles() {
         let (w, h) = (480usize, 146usize);
         let n = w * h;
-        // Ściany: kilka prostokątów (jak cylinder) — dziury w obszarze.
+        // Walls: a few rectangles (like a cylinder), holes in the domain.
         let unk: Vec<bool> = (0..n).map(|i| { let (x, y) = (i % w, i / w); !((100..104).contains(&x) && (20..120).contains(&y)) && !((130..134).contains(&x) && (20..120).contains(&y)) }).collect();
         let extra: Vec<f64> = (0..n).map(|i| if unk[i] { 0.0046 } else { 0.0 } + if i / w == 0 { 1.0 } else { 0.0 }).collect();
         let kx: Vec<f64> = (0..n).map(|i| if i % w + 1 < w && unk[i] && unk[i + 1] { 1.0 } else { 0.0 }).collect();

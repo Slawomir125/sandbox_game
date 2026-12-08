@@ -1,15 +1,15 @@
-//! Strażnik przed NaN: gdy symulacja w jakiejś komórce albo bryle
-//! wygeneruje wartość niefizyczną (NaN, ±∞), naprawiamy ją od razu po
-//! podkroku — zanim rozleje się przez solver ciśnienia na cały świat
-//! (wtedy wszystkie bryły dostają NaN, a pętle liczone z położeń i
-//! prędkości potrafią zawiesić grę). Naprawa jest lokalna i zgrubna:
-//! komórka wraca do powietrza otoczenia, bryła do położenia sprzed
-//! podkroku, bez prędkości. W poprawnie działającej scenie nic nie robi.
+//! NaN guard: when the simulation produces a non-physical value (NaN, ±∞) in
+//! some cell or body, we repair it right after the substep, before it spreads
+//! through the pressure solver to the whole world (then every body gets NaN,
+//! and loops computed from positions and velocities can hang the game). The
+//! repair is local and coarse: the cell returns to ambient air, the body to its
+//! position before the substep, with no velocity. In a correctly working scene
+//! it does nothing.
 
 use super::*;
 use crate::simulation::species;
 
-/// Stan bryły sprzed podkroku (do cofnięcia, gdy podkrok da NaN).
+/// Body state before the substep (to roll back when the substep yields NaN).
 #[derive(Clone, Copy)]
 pub(super) struct BodySnapshot {
     pos: (f32, f32),
@@ -21,16 +21,16 @@ impl Grid {
         self.rotating_bodies.iter().map(|b| BodySnapshot { pos: (b.pos_x, b.pos_y), angle: b.angle }).collect()
     }
 
-    /// Naprawia wartości niefizyczne; zwraca liczbę naprawionych komórek i brył.
+    /// Repairs non-physical values; returns the number of repaired cells and bodies.
     pub(super) fn sanitize_non_finite(&mut self, before: &[BodySnapshot]) -> usize {
         let mut fixed = 0;
         let w = self.width;
-        // Przegląd równoległy (w poprawnej scenie nic nie znajduje).
+        // Parallel scan (finds nothing in a correct scene).
         let bad: Vec<usize> = (0..w * self.height)
             .into_par_iter()
             .filter(|&i| {
-                // Szybki test: suma jest skończona, gdy wszystkie składniki są
-                // (NaN/∞ się propagują); przepełnienie sumy → dokładny test.
+                // Quick test: the sum is finite when all terms are (NaN/∞ propagate);
+                // an overflowing sum → exact test.
                 let sum = self.gas[i].iter().sum::<f32>() + self.temperature[i] + self.pressure[i] + self.pressure_solved[i];
                 if sum.is_finite() {
                     return false;
@@ -75,7 +75,7 @@ impl Grid {
             })
             .sum::<usize>();
         if fixed > 0 {
-            // Rozgrzewka solvera mogła złapać NaN — od zera.
+            // The solver warm start may have caught NaN: start from zero.
             for q in self.pressure_scratch.q.iter_mut() {
                 *q = 0.0;
             }

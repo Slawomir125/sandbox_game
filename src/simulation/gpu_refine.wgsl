@@ -1,7 +1,7 @@
-// Iteracyjne poprawianie rozwiązania ciśnienia w f64 na GPU: reszta r i
-// poprawka q w f64, PCG (f32, osobny moduł) rozwiązuje A·e = r w buforze e.
-// Operator jak `fluid.rs::matvec`: (A x)_i = a0_i x_i + ax_i x_{i+1}
-// + ax_{i-1} x_{i-1} + ay_i x_{i+w} + ay_{i-w} x_{i-w} (tylko niewiadome).
+// Iterative refinement of the pressure solution in f64 on the GPU: residual r
+// and correction q in f64; PCG (f32, separate module) solves A·e = r in buffer e.
+// Operator as in `fluid.rs::matvec`: (A x)_i = a0_i x_i + ax_i x_{i+1}
+// + ax_{i-1} x_{i-1} + ay_i x_{i+w} + ay_{i-w} x_{i-w} (unknowns only).
 
 struct P {
     n: u32,
@@ -47,7 +47,7 @@ fn update_rq(@builtin(global_invocation_id) gid: vec3<u32>) {
     r[i] = r[i] - v;
 }
 
-// Ważona max-norma reszty: max |r_i|·wt_i (kryterium stopu, w f32).
+// Weighted max-norm of the residual: max |r_i|·wt_i (stopping criterion, in f32).
 @compute @workgroup_size(256)
 fn wmax_partial(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let i = gid.x;

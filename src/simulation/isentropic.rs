@@ -1,38 +1,38 @@
-//! Izentropowe rozprężenie gazu w komórce w jednym kroku ciśnienia.
+//! Isentropic expansion of the gas in a cell within one pressure step.
 //!
-//! Solver liczy ciśnienie końcowe p z bilansu objętości: gaz komórki
-//! rozprężony od p* do p zajmuje V·(p*/p)^{1/γ}, nadmiar wypływa ściankami.
-//! Linearyzacja w p* (styczna, −V/(γp*)) zaniża rozprężanie, gdy p*/p jest
-//! duże (komórka nagrzana spalaniem w stałej objętości, sprężona kieszeń):
-//! gaz wypływał wtedy w stanie sprężonym, sąsiad dostawał nadciśnienie i
-//! sprężenie wędrowało po świecie jako para komórek (kilka bar obok próżni),
-//! zamiast się rozejść. Dlatego:
-//! - ściśliwość z siecznej przez p* i ciśnienie komórki z poprzedniego
-//!   rozwiązania (dokładna w obu skrajnościach: zamknięta komórka zostaje
-//!   przy p*, a komórka nagrzana w stałej objętości wraca do ciśnienia
-//!   sprzed nagrzania; przy płynnych zmianach — styczna jak dotąd),
-//! - gaz opuszcza komórkę w stanie rozprężonym do p (gęstość × r^{1/γ},
-//!   energia × r, r = p/p*),
+//! The solver computes the final pressure p from a volume balance: the cell's
+//! gas expanded from p* to p occupies V·(p*/p)^{1/γ}, and the excess flows out
+//! through the faces. Linearising at p* (tangent, −V/(γp*)) underestimates the
+//! expansion when p*/p is large (a cell heated by constant-volume combustion,
+//! a compressed pocket): the gas then left in its compressed state, the neighbour
+//! got overpressure, and the compression wandered around the world as a pair of
+//! cells (several bar next to vacuum) instead of dispersing. Therefore:
+//! - compressibility comes from the secant through p* and the cell pressure from
+//!   the previous solution (exact at both extremes: a closed cell stays at p*,
+//!   and a cell heated at constant volume returns to its pre-heating pressure;
+//!   for smooth changes it is the tangent as before),
+//! - gas leaves the cell expanded to p (density × r^{1/γ}, energy × r,
+//!   r = p/p*),
 //!
-//! Praca rozprężania zostaje p·ΔV przy ciśnieniu z rozwiązania: ciepło
-//! spalania dodane w kroku naprawdę uwalnia się w trakcie rozprężania (przy
-//! ~stałym ciśnieniu); praca izentropowa od p* wychładzała jądro iskry poniżej
-//! temperatury reakcji i płomień nie ruszał.
+//! The expansion work stays p·ΔV at the solution pressure: combustion heat added
+//! in the step really is released during expansion (at ~constant pressure);
+//! isentropic work from p* cooled the spark core below the reaction temperature
+//! and the flame did not take off.
 
-/// Zakres r = p/p* (ochrona przed p ≤ 0 z rozwiązania liniowego).
+/// Range of r = p/p* (guard against p ≤ 0 from the linear solution).
 const MIN_RATIO: f64 = 1e-3;
 const MAX_RATIO: f64 = 1e3;
 
-/// Względna różnica ciśnień, poniżej której sieczna = styczna w p*.
+/// Relative pressure difference below which the secant = the tangent at p*.
 const SECANT_EPS: f64 = 1e-3;
 
-/// Zakres p_g/p*, w którym punkt odniesienia siecznej jest wiarygodny
-/// (poza nim — np. komórka dopiero otwarta, bez poprzedniego rozwiązania —
-/// styczna).
+/// Range of p_g/p* in which the secant reference point is trustworthy
+/// (outside it, e.g. a freshly opened cell with no previous solution: the
+/// tangent).
 const MAX_GUESS_RATIO: f64 = 20.0;
 
-/// −d(V/V*)/dp: ściśliwość na jednostkę objętości gazu [1/Pa], z siecznej
-/// przez p* i `p_guess` krzywej V/V* = (p*/p)^{1/γ}.
+/// −d(V/V*)/dp: compressibility per unit gas volume [1/Pa], from the secant
+/// through p* and `p_guess` of the curve V/V* = (p*/p)^{1/γ}.
 pub fn compressibility(p_star: f64, p_guess: f64, gamma: f64) -> f64 {
     let ps = p_star.max(1.0);
     let ratio = p_guess / ps;
@@ -42,8 +42,8 @@ pub fn compressibility(p_star: f64, p_guess: f64, gamma: f64) -> f64 {
     ((1.0 / ratio).powf(1.0 / gamma) - 1.0) / (ps - p_guess)
 }
 
-/// Czynniki stanu gazu po rozprężeniu od p* do p: gęstość (r^{1/γ}) i
-/// energia wewnętrzna na objętość (r), r = p/p*. Dla p = p* oba równe 1.
+/// Gas state factors after expansion from p* to p: density (r^{1/γ}) and
+/// internal energy per volume (r), r = p/p*. For p = p* both equal 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Expansion {
     pub density: f32,
@@ -75,7 +75,7 @@ mod tests {
         for pg in [0.0, f64::NAN, 1.0, 1e9] {
             assert_eq!(compressibility(2e5, pg, g), tangent);
         }
-        // Sieczna przez p* i p_g: objętość w p_g dokładna.
+        // Secant through p* and p_g: the volume at p_g is exact.
         for (ps, pg) in [(8e5, 1e5), (1e5, 3e5), (5e5, 1.013e5)] {
             let c = compressibility(ps, pg, g);
             let exact = (ps / pg).powf(1.0 / g) - 1.0;

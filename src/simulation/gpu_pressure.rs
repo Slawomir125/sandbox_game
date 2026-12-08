@@ -1,6 +1,6 @@
-//! Ciśnienie na GPU (f64, wymaga `SHADER_F64`): równanie stanu i składanie
-//! układu. Korzysta z buforów `GpuTransport` (geometria, ścianki, stan gazu
-//! mieszkający na karcie).
+//! Pressure on the GPU (f64, needs `SHADER_F64`): equation of state and system
+//! assembly. Uses the `GpuTransport` buffers (geometry, faces, gas state living
+//! on the card).
 
 use std::num::NonZeroU64;
 
@@ -8,11 +8,11 @@ use super::gpu_transport::GpuTransport;
 
 const WG: u32 = 256;
 
-/// Profil: czas nagrywania komend PCG na CPU [ns] (bez czekania).
+/// Profile: CPU time spent recording PCG commands [ns] (without waiting).
 pub(crate) static ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Restart CG w każdej rundzie kontynuacji (SBX_CG_RESTART — porównania;
-/// elastyczny CG z β Polaka–Ribière'a nie potrzebuje restartów).
+/// Restart CG in every continuation round (SBX_CG_RESTART, for comparisons;
+/// flexible CG with the Polak–Ribière β does not need restarts).
 fn restart_rounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SBX_CG_RESTART").is_some())
@@ -36,15 +36,15 @@ struct Params {
     qr0: u32,
     qr1: u32,
     groups: u32,
-    /// 1 — brzeg świata jest ścianą (`WorldBoundary::Sealed`).
+    /// 1: the world boundary is a wall (`WorldBoundary::Sealed`).
     sealed: u32,
 }
 
-/// Wynik rozwiązania na GPU.
+/// Result of the solve on the GPU.
 pub struct SolveOut {
     pub iterations: usize,
     pub rounds: usize,
-    /// Największa prędkość ścianki po korekcie [m/s] (CFL transportu).
+    /// Largest face velocity after the correction [m/s] (transport CFL).
     pub max_vel: f32,
 }
 
@@ -62,13 +62,13 @@ struct Bufs {
     part: wgpu::Buffer,
     scal: wgpu::Buffer,
     read: wgpu::Buffer,
-    /// Mianowniki członu konwekcyjnego ścianek [u | v].
+    /// Denominators of the faces' convective term [u | v].
     ffac: wgpu::Buffer,
     /// Wektory PCG w f64: [s | a | z poprzednie].
     cgv: wgpu::Buffer,
-    /// Ciśnienie rozwiązane w poprzednim kroku (z CPU, człon konwekcyjny).
+    /// Pressure solved in the previous step (from the CPU, convective term).
     psol: wgpu::Buffer,
-    /// `ffac` zawiera same jedynki (nie trzeba ponownie wysyłać).
+    /// `ffac` holds only ones (no need to upload again).
     ffac_ones: bool,
 }
 
@@ -106,7 +106,7 @@ pub struct GpuPressure {
     k: SolveKernels,
     spec: wgpu::Buffer,
     bufs: Option<Bufs>,
-    /// Warunek na brzegu świata z ostatniego `assemble` (do `solve`).
+    /// World boundary condition from the last `assemble` (for `solve`).
     sealed: bool,
 }
 
@@ -212,7 +212,7 @@ impl GpuPressure {
             q: mk("p q", n * 8, st),
             r: mk("p r", n * 8, st),
             wt: mk("p wt", n * 8, st),
-            // Sumy częściowe redukcji po komórkach i po ściankach (≈2n).
+            // Partial reduction sums over cells and over faces (≈2n).
             part: mk("p part", ((4 * n as u32).div_ceil(WG) as usize + 8) * 8, st),
             scal: mk("p scal", 128, st),
             cgv: mk("p cgv", 3 * n * 8, st),
@@ -259,12 +259,12 @@ impl GpuPressure {
         })
     }
 
-    /// Równanie stanu (wiersze [ya, yb)) i składanie układu (niewiadome w
-    /// wierszach [y0, y1)) na stanie leżącym w buforach transportu.
-    /// `p_solved` — ciśnienie rozwiązane w poprzednim kroku (punkt
-    /// odniesienia ściśliwości i członu konwekcyjnego). `convective` — człon
-    /// konwekcyjny liczony na karcie (ścianki u*' i mianowniki f w buforach);
-    /// bez niego f = 1, ścianki bez zmian. `sealed` — brzeg świata jest ścianą.
+    /// Equation of state (rows [ya, yb)) and system assembly (unknowns in rows
+    /// [y0, y1)) on the state held in the transport buffers.
+    /// `p_solved`: pressure solved in the previous step (reference point for the
+    /// compressibility and the convective term). `convective`: convective term
+    /// computed on the card (faces u*' and denominators f in buffers); without it
+    /// f = 1 and faces are unchanged. `sealed`: the world boundary is a wall.
     #[allow(clippy::too_many_arguments)]
     pub fn assemble(&mut self, t: &GpuTransport, pcg: &mut super::gpu_pcg::GpuPcg, w: usize, h: usize, y0: usize, y1: usize, ya: usize, yb: usize, dt: f32, dx: f32, pamb: &[f64], sealed: bool, p_solved: &[f32], convective: bool) {
         self.sealed = sealed;
@@ -282,7 +282,7 @@ impl GpuPressure {
                 b.ffac_ones = true;
             }
         }
-        pcg.layout_fine(16, 16, 1.0); // bufory PCG muszą istnieć do wiązania
+        pcg.layout_fine(16, 16, 1.0); // PCG buffers must exist for binding
         let b = self.bufs.as_ref().unwrap();
         let groups = (n as u32).div_ceil(WG);
         queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&Params { w: w as u32, h: h as u32, y0: y0 as u32, y1: y1 as u32, ya: ya as u32, yb: yb as u32, dt, dx, groups, sealed: sealed as u32, ..Default::default() }));
@@ -317,11 +317,11 @@ impl GpuPressure {
         out
     }
 
-    /// Rozwiązanie układu złożonego przez `assemble` (wywołane wcześniej w
-    /// tym kroku): rozgrzewka z poprzedniej poprawki (zakres `q_range`, skala
-    /// `scale`; 0 — bez rozgrzewki), tolerancje, poziom 0 PCG w prostokącie
-    /// `bbox` (x0, y0, szer., wys.) i rundy poprawiania w f64. `rounds_plan`
-    /// dobiera liczbę iteracji rundy z ważonej normy reszty (jak na CPU).
+    /// Solves the system assembled by `assemble` (called earlier this step): warm
+    /// start from the previous correction (range `q_range`, scale `scale`; 0: no
+    /// warm start), tolerances, PCG level 0 in the rectangle `bbox` (x0, y0, width,
+    /// height) and f64 refinement rounds. `rounds_plan` picks the round's iteration
+    /// count from the weighted residual norm (as on the CPU).
     #[allow(clippy::too_many_arguments)]
     pub fn solve(
         &mut self,
@@ -406,18 +406,17 @@ impl GpuPressure {
         let bind = self.bind(device, t, pcg);
         let use_cg = std::env::var_os("SBX_GPU_ROUNDS").is_none();
         if use_cg && max_r > 1e-9 {
-            // Ciągły PCG w f64 (V-cykl f32 jako prekondycjoner); partie
-            // iteracji wysyłane od razu, max |r|·wt czytane na końcu partii
-            // planu — przy braku zbieżności CG leci dalej bez restartu.
+            // Continuous PCG in f64 (f32 V-cycle as the preconditioner); iteration batches
+            // are submitted at once, max |r|·wt is read at the end of a planned batch;
+            // without convergence CG carries on without a restart.
             const BATCH: usize = 4;
             let lg = (nl as u32).div_ceil(WG).max(1);
             let mut started = false;
             let mut round = 0;
             while let Some(inner) = inner_for(round, wmax) {
-                // Zwykły CG (β Fletchera–Reevesa) z prekondycjonerem w f32 (nie
-                // całkiem symetrycznym) utykał na długie rundy bez postępu
-                // (demo kół zębatych) — stąd β Polaka–Ribière'a w shaderze;
-                // restart rund tylko do porównań.
+                // Plain CG (Fletcher–Reeves β) with an f32 preconditioner (not quite
+                // symmetric) got stuck for long rounds without progress (gear demo), hence
+                // the Polak–Ribière β in the shader; round restarts only for comparisons.
                 if restart_rounds() {
                     started = false;
                 }
@@ -480,8 +479,8 @@ impl GpuPressure {
                 break;
             }
             let Some(inner) = inner_for(round, wmax) else { break };
-            // Partie iteracji wysyłane od razu: karta liczy partię, a CPU
-            // w tym czasie nagrywa następną (nagrywanie ~2 µs/dyspozycję).
+            // Iteration batches are submitted at once: the card computes a batch while
+            // the CPU records the next one (recording ~2 µs/dispatch).
             const BATCH: usize = 4;
             let first = inner.min(BATCH);
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p round start") });
@@ -521,7 +520,7 @@ impl GpuPressure {
             out.iterations += inner;
             out.rounds += 1;
         }
-        // Korekcja prędkości, wejście transportu, max |u| (CFL).
+        // Velocity correction, transport input, max |u| (CFL).
         let gf = (((w + 1) * h + w * (h + 1)) as u32).div_ceil(WG);
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("p correct") });
         {
@@ -563,7 +562,7 @@ impl GpuPressure {
         out
     }
 
-    /// Diagnostyka: mianowniki członu konwekcyjnego [u | v] z karty.
+    /// Diagnostics: denominators of the convective term [u | v] from the card.
     pub fn download_ffac(&mut self, t: &GpuTransport, nfaces: usize) -> Vec<f32> {
         let (device, queue) = t.device_queue();
         let b = self.bufs.as_ref().unwrap();

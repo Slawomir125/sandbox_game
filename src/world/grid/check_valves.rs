@@ -1,13 +1,13 @@
-//! Zawory zwrotne: otwierają się same, gdy ciśnienie przed zaworem
-//! przewyższa ciśnienie za nim o próg otwarcia, zamykają się, gdy przepływ
-//! przez zawór się odwraca (jak zawór kulowy/klapowy ze sprężynką).
+//! Check valves: they open by themselves when the pressure before the valve
+//! exceeds the pressure after it by the cracking threshold, and close when the
+//! flow through the valve reverses (like a spring-loaded ball or flap valve).
 
 use super::*;
 
-/// Próg otwarcia (różnica ciśnień wlot − wylot) [Pa].
+/// Cracking threshold (pressure difference inlet − outlet) [Pa].
 pub const CHECK_VALVE_CRACK_PA: f32 = 1000.0;
 
-/// Przesunięcie (dx, dy) kierunku przepływu: 0=prawo 1=lewo 2=dół 3=góra.
+/// Offset (dx, dy) of the flow direction: 0=right 1=left 2=down 3=up.
 pub fn direction_offset(dir: u8) -> (isize, isize) {
     match dir {
         0 => (1, 0),
@@ -23,7 +23,7 @@ pub struct CheckValveState {
     pub dir: u8,
     pub p_in: f32,
     pub p_out: f32,
-    /// Średnia prędkość przez ścianki wylotowe w kierunku przepływu [m/s].
+    /// Mean velocity through the outlet faces in the flow direction [m/s].
     pub flow: f32,
     pub cells: Vec<usize>,
 }
@@ -33,7 +33,7 @@ impl Grid {
         matches!(self.material[i], Material::CheckValve | Material::CheckValveOpen)
     }
 
-    /// Spójna grupa komórek zaworu zwrotnego zawierająca `start`.
+    /// Connected group of check valve cells containing `start`.
     fn check_valve_group(&self, start: usize, seen: &mut [bool]) -> Vec<usize> {
         let mut group = vec![start];
         seen[start] = true;
@@ -56,7 +56,7 @@ impl Grid {
         group
     }
 
-    /// Ciśnienia po obu stronach grupy i przepływ przez ścianki wylotowe.
+    /// Pressures on both sides of the group and the flow through the outlet faces.
     fn check_valve_measure(&self, group: &[usize]) -> CheckValveState {
         let dir = self.fuel_fraction[group[0]].round().clamp(0.0, 3.0) as u8;
         let (dx, dy) = direction_offset(dir);
@@ -99,7 +99,7 @@ impl Grid {
         }
     }
 
-    /// Stan zaworu zwrotnego, do którego należy (x, y).
+    /// State of the check valve that (x, y) belongs to.
     pub fn check_valve_state(&self, x: usize, y: usize) -> Option<CheckValveState> {
         let i = self.idx(x, y);
         if !self.is_check_valve(i) {
@@ -110,7 +110,7 @@ impl Grid {
         Some(self.check_valve_measure(&group))
     }
 
-    /// Wołane w każdym podkroku: otwiera/zamyka zawory zwrotne.
+    /// Called every substep: opens/closes check valves.
     pub fn step_check_valves(&mut self) {
         if !self.material.iter().any(|&m| matches!(m, Material::CheckValve | Material::CheckValveOpen)) {
             return;
@@ -123,7 +123,7 @@ impl Grid {
             let group = self.check_valve_group(start, &mut seen);
             let st = self.check_valve_measure(&group);
             if st.p_in <= 0.0 || st.p_out <= 0.0 {
-                // Bez gazu po którejś stronie zawór zostaje zamknięty.
+                // With no gas on either side the valve stays closed.
                 if st.open {
                     for &i in &group {
                         self.close_valve_cell(i, Material::CheckValve);
@@ -133,8 +133,8 @@ impl Grid {
             }
             let dp = st.p_in - st.p_out;
             let open_now = if st.open {
-                // Otwarty: zostaje, póki gaz płynie do przodu albo wlot
-                // wciąż przewyższa wylot; zamyka się przy przepływie wstecz.
+                // Open: stays open while gas flows forward or the inlet still exceeds the
+                // outlet; closes on backflow.
                 !(dp < 0.0 && st.flow <= 0.0) && dp > -CHECK_VALVE_CRACK_PA
             } else {
                 dp > CHECK_VALVE_CRACK_PA

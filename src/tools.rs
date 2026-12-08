@@ -1,4 +1,4 @@
-//! Pędzel, paleta materiałów i nakładki rysowane na bufor świata.
+//! Brush, material palette and overlays drawn onto the world buffer.
 
 use crate::app::{VIEWPORT_H, VIEWPORT_W};
 use crate::materials::{self, Material, SubstanceId};
@@ -6,7 +6,7 @@ use crate::simulation;
 use crate::simulation::falling_body::FallingBodyCellSpec;
 use crate::world::grid::Grid;
 
-/// Co stawia pędzel.
+/// What the brush places.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum PaintKind {
     Material(Material),
@@ -100,19 +100,19 @@ pub(crate) const PAINT_OPTIONS: [PaintKind; 27] = [
     PaintKind::Material(Material::Gunpowder),
 ];
 
-/// Liczba opcji faktycznie pokazywanych w palecie (ostatnia pozycja tablicy
-/// to wypełniacz do równej liczby) — liczona z tablicy, żeby nowa opcja nie
-/// wypychała ostatnich (gumki) poza paletę.
+/// Number of options actually shown in the palette (the last array entry is
+/// filler to an even count). Counted from the array so that a new option does
+/// not push the last ones (the erasers) out of the palette.
 pub(crate) const PAINT_OPTION_COUNT: usize = PAINT_OPTIONS.len() - 1;
 
 pub(crate) struct Brush {
     pub(crate) paint: PaintKind,
     pub(crate) radius: isize,
-    /// Kierunek wentylatora: 0=prawo 1=lewo 2=dół 3=góra.
+    /// Fan direction: 0=right 1=left 2=down 3=up.
     pub(crate) pump_dir: u8,
 }
 
-/// Komórki brył na wyrenderowanym terenie (bryły nie trafiają do
+/// Body cells on the rendered terrain (bodies do not go into
 /// `grid.material`).
 pub(crate) fn overlay_rotating_bodies(rgba_buf: &mut [u8], grid: &Grid, cam_x: isize, cam_y: isize, highlight: Option<usize>) {
     grid.render_bodies_viewport(rgba_buf, (cam_x, cam_y), VIEWPORT_W, VIEWPORT_H, |bi, mut color| {
@@ -125,7 +125,7 @@ pub(crate) fn overlay_rotating_bodies(rgba_buf: &mut [u8], grid: &Grid, cam_x: i
     });
 }
 
-/// Podgląd kształtu rysowanej bryły (bursztynowe podświetlenie).
+/// Preview of the shape of the body being drawn (amber highlight).
 pub(crate) fn overlay_body_buffer_preview(
     rgba_buf: &mut [u8],
     buffer: &std::collections::HashMap<(i32, i32), (Material, f32, f32)>,
@@ -147,8 +147,8 @@ pub(crate) fn overlay_body_buffer_preview(
     }
 }
 
-/// Zamienia narysowany kształt w bryłę: obracającą się (`spin`) albo tylko
-/// spadającą. Zwraca komunikat dla paska stanu.
+/// Turns the drawn shape into a body: a rotating one (`spin`) or one that only
+/// falls. Returns a message for the status bar.
 pub(crate) fn commit_body_buffer(
     grid: &mut Grid,
     buffer: &mut std::collections::HashMap<(i32, i32), (Material, f32, f32)>,
@@ -206,8 +206,8 @@ pub(crate) fn commit_body_buffer(
 mod tests {
     use super::*;
 
-    /// Każda opcja z tablicy (poza wypełniaczem) jest widoczna w palecie —
-    /// nowa pozycja nie może wypchnąć gumki poza paletę.
+    /// Every option in the array (except the filler) is visible in the palette:
+    /// a new entry must not push the eraser out of the palette.
     #[test]
     fn palette_shows_every_option_including_eraser() {
         let shown = &PAINT_OPTIONS[..PAINT_OPTION_COUNT];

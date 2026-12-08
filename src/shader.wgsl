@@ -1,5 +1,5 @@
-// Blit pełnoekranowego trójkąta próbkującego teksturę świata.
-// Trzy wierzchołki generowane proceduralnie z vertex_index — bez bufora wierzchołków.
+// Full-screen triangle blit that samples the world texture.
+// The three vertices are generated procedurally from vertex_index, with no vertex buffer.
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,

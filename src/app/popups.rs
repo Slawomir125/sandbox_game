@@ -1,7 +1,7 @@
-//! Okienka podglądu (narzędzie INSPECT): klik w element świata otwiera
-//! osobne, przeciągane okienko z jego bieżącym stanem — świeca (czy iskrzy,
-//! ile razy, temperatura obok), wtryskiwacz, zawór, czujnik, gaz, bryła,
-//! przegub — z wykresem i przyciskami do edycji sterujących nim reguł.
+//! Preview windows (INSPECT tool): clicking a world element opens a separate,
+//! draggable window with its current state (spark plug: is it sparking, how many
+//! times, temperature nearby; injector, valve, sensor, gas, body, joint), with a
+//! chart and buttons to edit the rules that drive it.
 
 use std::collections::VecDeque;
 
@@ -23,17 +23,17 @@ pub(crate) struct Popup {
     pub(crate) target: PopupTarget,
     pub(crate) x: f32,
     pub(crate) y: f32,
-    /// Wysokość z poprzedniej klatki (układ mierzy się sam).
+    /// Height from the previous frame (the layout measures itself).
     pub(crate) h: f32,
     hist: VecDeque<f32>,
-    /// Poprzedni stan reguł sterujących (zbocza: liczenie iskier/wtrysków).
+    /// Previous state of the driving rules (edges: counting sparks/injections).
     prev_active: Vec<bool>,
     events: u32,
     last_event_s: Option<f64>,
 }
 
-/// Reguły, których siłownik działa na komórkę (x, y) — dla zaworu cała
-/// spójna grupa komórek zaworu.
+/// Rules whose actuator acts on cell (x, y); for a valve, the whole connected
+/// group of valve cells.
 fn actuator_rules(grid: &Grid, x: usize, y: usize) -> Vec<usize> {
     let m = grid.material_at(x, y);
     let valve_group: Vec<(usize, usize)> = if matches!(m, Material::Valve | Material::ValveOpen) {
@@ -67,7 +67,7 @@ fn actuator_rules(grid: &Grid, x: usize, y: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Reguły, których czujnik (lub warunek) czyta komórkę (x, y).
+/// Rules whose sensor (or condition) reads cell (x, y).
 fn sensor_rules(grid: &Grid, x: usize, y: usize) -> Vec<usize> {
     let reads = |s: &Sensor| match *s {
         Sensor::Temperature { x: sx, y: sy } | Sensor::Pressure { x: sx, y: sy } => (sx, sy) == (x, y),
@@ -82,7 +82,7 @@ fn sensor_rules(grid: &Grid, x: usize, y: usize) -> Vec<usize> {
         .collect()
 }
 
-/// Reguły dotyczące bryły (czujnik lub warunek na niej, silnik jej przegubu).
+/// Rules about a body (sensor or condition on it, motor of its joint).
 fn body_rules(grid: &Grid, b: usize) -> Vec<usize> {
     let on = |s: &Sensor| matches!(*s, Sensor::BodyAngle { body, .. } | Sensor::BodyRpm { body } | Sensor::BodyPositionX { body } | Sensor::BodyPositionY { body } if body == b);
     grid.automation_rules()
@@ -138,7 +138,7 @@ impl Popup {
         }
     }
 
-    /// Główna wielkość okienka (wykres) i jej opis.
+    /// The window's main quantity (chart) and its label.
     fn metric(&self, grid: &Grid) -> (f32, &'static str) {
         match self.target {
             PopupTarget::Cell(x, y) => {
@@ -173,7 +173,7 @@ impl Popup {
         }
     }
 
-    /// Próbka po ticku fizyki: wykres i zbocza reguł (iskry, wtryski, otwarcia).
+    /// Sample after a physics tick: chart and rule edges (sparks, injections, openings).
     pub(crate) fn sample(&mut self, grid: &Grid) {
         let (v, _) = self.metric(grid);
         self.hist.push_back(v);
@@ -197,7 +197,7 @@ impl Popup {
         self.events
     }
 
-    /// Czy element jeszcze istnieje (bryła/przegub mogły zostać usunięte).
+    /// Whether the element still exists (the body/joint may have been removed).
     pub(crate) fn valid(&self, grid: &Grid) -> bool {
         match self.target {
             PopupTarget::Cell(x, y) => x < grid.width && y < grid.height,
@@ -208,7 +208,7 @@ impl Popup {
 }
 
 impl App {
-    /// Klik narzędziem INSPECT: bryła > przegub > komórka.
+    /// INSPECT tool click: body > joint > cell.
     pub(crate) fn inspect_at(&mut self, fx: f32, fy: f32, ww: f32, wh: f32) {
         let target = if let Some(j) = self.grid.joint_near(fx, fy, 1.5) {
             PopupTarget::Joint(j)
@@ -219,7 +219,7 @@ impl App {
             PopupTarget::Cell(x.min(self.grid.width - 1), y.min(self.grid.height - 1))
         };
         if let Some(k) = self.popups.iter().position(|p| p.target == target) {
-            // Już otwarte — na wierzch.
+            // Already open: bring to front.
             let p = self.popups.remove(k);
             self.popups.push(p);
             return;
@@ -249,8 +249,8 @@ impl App {
         }
     }
 
-    /// Klik LPM: czy trafił w któreś okienko (od wierzchu). Obsługuje
-    /// zamknięcie, początek przeciągania i przyciski w treści.
+    /// Left click: did it hit a window (from the top)? Handles closing, start of
+    /// dragging and buttons in the content.
     pub(crate) fn popup_press(&mut self, cx: f32, cy: f32, ww: f32, wh: f32) -> bool {
         for k in (0..self.popups.len()).rev() {
             let (x, y, h) = (self.popups[k].x, self.popups[k].y, self.popups[k].h);
@@ -284,9 +284,9 @@ impl App {
         }
     }
 
-    /// Rysuje wszystkie okienka (z liniami do elementów).
+    /// Draws all windows (with lines to their elements).
     pub(crate) fn draw_popups(&mut self, v: &mut Vec<UiVertex>, ww: f32, wh: f32) {
-        // Kursor podświetla tylko okienko leżące najwyżej pod nim.
+        // The cursor highlights only the topmost window under it.
         let cursor = self.ui.cursor;
         let top = cursor.and_then(|(cx, cy)| self.popups.iter().rposition(|p| cx >= p.x && cx < p.x + POPUP_W && cy >= p.y && cy < p.y + p.h));
         for k in 0..self.popups.len() {
@@ -308,7 +308,7 @@ impl App {
             push_line(v, ax, ay, sx, sy, 1.5, [1.0, 1.0, 1.0, 0.45], ww, wh);
             push_frame(v, sx - 3.0, sy - 3.0, 6.0, 6.0, [1.0, 1.0, 1.0, 0.85], [0.0, 0.0, 0.0, 0.7], ww, wh);
         }
-        // Ramka, tło, pasek tytułu z "×".
+        // Frame, background, title bar with "×".
         let title = self.popup_title(target);
         let close_hov = self.ui.cursor.is_some_and(|(cx, cy)| cx >= x + POPUP_W - TITLE_H && cx < x + POPUP_W && cy >= y && cy < y + TITLE_H);
         if close_hov {
@@ -386,7 +386,7 @@ impl App {
                     Material::Valve | Material::ValveOpen => {
                         let open = m == Material::ValveOpen;
                         lines.push((if open { "Open".into() } else { "Closed".into() }, if open { COL_OK } else { COL_DIM }));
-                        // Ciśnienie po obu stronach grupy zaworu (pion).
+                        // Pressure on both sides of the valve group (vertical).
                         let (mut top, mut bot) = (y, y);
                         while top > 0 && matches!(g.material_at(x, top - 1), Material::Valve | Material::ValveOpen) {
                             top -= 1;
@@ -481,11 +481,11 @@ impl App {
         for (l, c) in &lines {
             ui.text(l, *c);
         }
-        // Wykres głównej wielkości.
+        // Chart of the main quantity.
         let (_, label) = self.popups[k].metric(&self.grid);
         let hist: Vec<f32> = self.popups[k].hist.iter().copied().collect();
         ui.graph(label, &hist);
-        // Reguły sterujące / czytające — przycisk edycji.
+        // Driving / reading rules, with an edit button.
         let rules = self.popups[k].rules(&self.grid);
         let mut edit = None;
         for r in rules.iter().take(4) {

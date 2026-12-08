@@ -10,66 +10,66 @@ pub enum Material {
     Rubble = 6,
     Iron = 7,
     Copper = 8,
-    /// Aluminium — najlepszy stosunek k/ρ (α = 9.7e-5 m²/s vs żelazo 2.3e-5),
-    /// lżejsze. Idealny do lekkich wymienników ciepła.
+    /// Aluminium: the best k/ρ ratio (α = 9.7e-5 m²/s vs iron 2.3e-5), lighter.
+    /// Ideal for light heat exchangers.
     Aluminium = 9,
-    /// Stalowa rura — ciągnik dla gorących płynów/gazów. k=50, silna, niepalny.
+    /// Steel pipe: a conduit for hot fluids/gases. k=50, strong, non-flammable.
     SteelPipe = 10,
-    /// Plastikowa rura — termoizolacja. k=0.2, topi się przy 420K.
+    /// Plastic pipe: thermal insulation. k=0.2, melts at 420K.
     PlasticPipe = 11,
-    /// Lód — plateau 273K, topi się pobierając ciepło utajone (334 kJ/kg).
+    /// Ice: plateau at 273K, melts absorbing latent heat (334 kJ/kg).
     Ice = 12,
-    /// Ciekły azot — 77K, wrze przy kontakcie z ciepłem, paruje do N₂.
+    /// Liquid nitrogen: 77K, boils on contact with heat, evaporates to N₂.
     LiquidNitrogen = 13,
-    /// Pompa — przetłacza gaz i ciecz w kierunku pracy.
-    /// Kierunek w fuel_fraction: 0=prawo 1=lewo 2=dół 3=góra.
+    /// Pump: moves gas and liquid in its working direction.
+    /// Direction in fuel_fraction: 0=right 1=left 2=down 3=up.
     Pump = 14,
-    /// Proch strzelniczy — zawiera własny utleniacz, detonuje przy 430K,
-    /// uwalniając gorące gazy (fala ciśnienia).
+    /// Gunpowder: contains its own oxidiser, detonates at 430K, releasing hot
+    /// gases (a pressure wave).
     Gunpowder = 15,
-    /// Benzyna — lotna ciecz (surogat: izooktan), paruje łatwo; spala się
-    /// jako opary w gazie.
+    /// Gasoline: a volatile liquid (surrogate: isooctane), evaporates easily;
+    /// burns as vapour in the gas.
     Gasoline = 16,
-    /// Węgiel — paliwo stałe, trudniejszy do zapalenia niż drewno.
+    /// Coal: solid fuel, harder to ignite than wood.
     Coal = 17,
-    /// Olej napędowy — mało lotna ciecz (surogat: n-dodekan), łatwy
-    /// samozapłon oparów (wysoka liczba cetanowa).
+    /// Diesel fuel: a low-volatility liquid (surrogate: n-dodecane), its vapour
+    /// auto-ignites easily (high cetane number).
     Diesel = 18,
-    /// Zawór gazowy — zamknięty (stalowy grzybek, nieprzepuszczalny).
-    /// Otwierany sygnałem automatyki (siłownik Valve) → `ValveOpen`.
+    /// Gas valve, closed (steel poppet, impermeable).
+    /// Opened by an automation signal (Valve actuator) → `ValveOpen`.
     Valve = 19,
-    /// Zawór gazowy otwarty — komórka przepuszcza gaz (zachowuje się jak
-    /// gaz), ale pamięta, że jest zaworem i może się z powrotem zamknąć.
+    /// Gas valve, open: the cell lets gas through (behaves like gas), but remembers
+    /// it is a valve and can close again.
     ValveOpen = 20,
-    /// Świeca zapłonowa — na sygnał tworzy gorące jądro zapłonu w gazie obok.
+    /// Spark plug: on signal creates a hot ignition kernel in the adjacent gas.
     SparkPlug = 21,
-    /// Wtryskiwacz (pompowtryskiwacz) — na sygnał rozpyla ciekłe paliwo z
-    /// sąsiedniej komórki do gazu po drugiej stronie.
+    /// Injector (unit injector): on signal sprays liquid fuel from the adjacent cell
+    /// into the gas on the other side.
     Injector = 22,
-    /// Zawór zwrotny — zamknięty. Otwiera się sam, gdy ciśnienie przed nim
-    /// przewyższa ciśnienie za nim (kierunek przepływu w fuel_fraction:
-    /// 0=prawo 1=lewo 2=dół 3=góra), zamyka przy odwróceniu przepływu.
+    /// Check valve, closed. Opens by itself when the pressure before it exceeds the
+    /// pressure after it (flow direction in fuel_fraction: 0=right 1=left 2=down
+    /// 3=up), closes when the flow reverses.
     CheckValve = 23,
-    /// Zawór zwrotny otwarty — przepuszcza gaz w kierunku przepływu.
+    /// Check valve, open: lets gas through in the flow direction.
     CheckValveOpen = 24,
-    /// Pustka po cieczy wypartej przez bryłę (objętość bryły zanurzonej w
-    /// cieczy). Dla gazu ścianka; poza bryłą — "dziura", którą zalewa ciecz.
-    /// Nie do postawienia przez gracza.
+    /// Void left by liquid displaced by a body (the volume of a body submerged in
+    /// liquid). A wall for gas; outside the body, a "hole" that liquid fills.
+    /// Not placeable by the player.
     BodyVoid = 25,
 }
 
-/// Pustka po cieczy wypartej przez bryłę.
+/// Void left by liquid displaced by a body.
 pub fn is_body_void(m: Material) -> bool {
     m == Material::BodyVoid
 }
 
-/// Zawór dowolnego rodzaju w stanie otwartym (komórka gazowa, która pamięta,
-/// że jest zaworem).
+/// A valve of any kind in the open state (a gas cell that remembers it is a
+/// valve).
 pub fn is_open_valve(m: Material) -> bool {
     matches!(m, Material::ValveOpen | Material::CheckValveOpen)
 }
 
-/// Ciecze: poruszają się automatem cieczy, parują, mogą wrzeć.
+/// Liquids: move by the liquid automaton, evaporate, can boil.
 pub fn is_liquid(m: Material) -> bool {
     matches!(m, Material::Water | Material::Gasoline | Material::Diesel | Material::LiquidNitrogen)
 }

@@ -1,23 +1,23 @@
-//! Zapis i odczyt scen (krok 6, M6): plik = `SBXSCENE` + wersja (u32 LE) +
-//! payload bincode z pełnym stanem siatki, brył, więzów i automatyki.
-//! Wczytana scena kontynuuje symulację bit w bit tak samo jak oryginał.
+//! Scene save and load (step 6, M6): file = `SBXSCENE` + version (u32 LE) +
+//! bincode payload with the full state of the grid, bodies, constraints and
+//! automation. A loaded scene continues the simulation bit for bit like the original.
 
 use super::*;
 use crate::simulation::falling_body::FallingBody;
 
 const MAGIC: &[u8; 8] = b"SBXSCENE";
-/// v4: wtryskiwacz z dawką na cykl (`dose_g`).
-/// v6: za `SceneData` dopisane `SceneExt` (bryły bez kolizji). Numer 5
-/// zajęła gałąź liquid-solve (stan cieczy) — tu nieobsługiwany.
+/// v4: injector with a dose per cycle (`dose_g`).
+/// v6: `SceneExt` appended after `SceneData` (bodies without collision). Number 5
+/// was taken by the liquid-solve branch (liquid state) and is not handled here.
 /// v7: `SceneExt::world_boundary`.
 const VERSION: u32 = 7;
 
-/// Dane dopisane od v6 za payloadem `SceneData` (stare wersje ich nie mają).
+/// Data appended since v6 after the `SceneData` payload (old versions lack it).
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct SceneExt {
-    /// Na bryłę: true = bez kolizji (`RotatingBody::no_collide`).
+    /// Per body: true = no collision (`RotatingBody::no_collide`).
     body_no_collide: Vec<bool>,
-    /// v7: brzeg świata (v6 — otwarta atmosfera).
+    /// v7: world boundary (v6: open atmosphere).
     world_boundary: WorldBoundary,
 }
 
@@ -54,23 +54,23 @@ struct SceneData<R> {
     falling_bodies: Vec<FallingBody>,
     rotating_bodies: Vec<RotatingBody>,
     joints: Vec<Joint>,
-    /// Objętość gazu z poprzedniego kroku gazu (bryły mogły się od tego
-    /// czasu przesunąć — źródło dywergencji następnego kroku).
+    /// Gas volume from the previous gas step (bodies may have moved since then,
+    /// the source of the next step's divergence).
     phi_prev: Vec<f32>,
-    /// Rozgrzewka solvera ciśnienia (ostatnia korekta q) — bez niej
-    /// wczytana scena liczyłaby inne iteracje i rozjechała się z oryginałem.
+    /// Pressure solver warm start (last correction q); without it a loaded scene
+    /// would run different iterations and drift away from the original.
     pcg_q: Vec<f64>,
     pcg_q_range: (u64, u64),
     pcg_q_dt: f64,
-    /// Lepkość turbulentna z ostatniego kroku gazu (przewodzenie ciepła na
-    /// początku następnego ticku z niej korzysta).
+    /// Turbulent viscosity from the last gas step (heat conduction at the start of
+    /// the next tick uses it).
     nu_t: Vec<f32>,
     camera: (i64, i64),
     /// v3: czas symulacji.
     sim_time_s: f64,
 }
 
-/// Format v2 (bez `enabled` w regułach i bez czasu symulacji).
+/// Format v2 (no `enabled` in rules and no simulation time).
 #[derive(serde::Deserialize)]
 struct SceneDataV2 {
     width: usize,
@@ -98,16 +98,16 @@ struct SceneDataV2 {
     falling_bodies: Vec<FallingBody>,
     rotating_bodies: Vec<RotatingBody>,
     joints: Vec<Joint>,
-    /// Objętość gazu z poprzedniego kroku gazu (bryły mogły się od tego
-    /// czasu przesunąć — źródło dywergencji następnego kroku).
+    /// Gas volume from the previous gas step (bodies may have moved since then,
+    /// the source of the next step's divergence).
     phi_prev: Vec<f32>,
-    /// Rozgrzewka solvera ciśnienia (ostatnia korekta q) — bez niej
-    /// wczytana scena liczyłaby inne iteracje i rozjechała się z oryginałem.
+    /// Pressure solver warm start (last correction q); without it a loaded scene
+    /// would run different iterations and drift away from the original.
     pcg_q: Vec<f64>,
     pcg_q_range: (u64, u64),
     pcg_q_dt: f64,
-    /// Lepkość turbulentna z ostatniego kroku gazu (przewodzenie ciepła na
-    /// początku następnego ticku z niej korzysta).
+    /// Turbulent viscosity from the last gas step (heat conduction at the start of
+    /// the next tick uses it).
     nu_t: Vec<f32>,
     camera: (i64, i64),
 }
@@ -152,7 +152,7 @@ impl SceneDataV2 {
 }
 
 impl<R> SceneData<R> {
-    /// Ta sama scena z regułami przekonwertowanymi do bieżącego formatu.
+    /// The same scene with rules converted to the current format.
     fn map_rules<T>(self, f: impl Fn(R) -> T) -> SceneData<T> {
         SceneData {
             width: self.width,
@@ -192,7 +192,7 @@ impl<R> SceneData<R> {
 }
 
 impl Grid {
-    /// Serializuje scenę (z położeniem kamery) do bajtów.
+    /// Serialises the scene (with the camera position) to bytes.
     pub fn save_scene_bytes(&self, camera: (isize, isize)) -> Vec<u8> {
         let data: SceneData<AutomationRule> = SceneData {
             width: self.width,
@@ -237,7 +237,7 @@ impl Grid {
         out
     }
 
-    /// Odtwarza scenę z bajtów; zwraca siatkę i położenie kamery.
+    /// Restores a scene from bytes; returns the grid and the camera position.
     pub fn load_scene_bytes(bytes: &[u8]) -> Result<(Grid, (isize, isize)), String> {
         if bytes.len() < 12 || &bytes[..8] != MAGIC {
             return Err("to nie jest plik sceny (brak nagłówka SBXSCENE)".into());
@@ -259,13 +259,13 @@ impl Grid {
             }
             4 => bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?,
             3 => {
-                // v3: wtryskiwacz bez dawki.
+                // v3: injector without a dose.
                 let old: SceneData<crate::simulation::automation::AutomationRuleV3> =
                     bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
                 old.map_rules(Into::into)
             }
             2 => {
-                // v2: reguły bez `enabled`, brak czasu symulacji na końcu.
+                // v2: rules without `enabled`, no simulation time at the end.
                 let old: SceneDataV2 = bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
                 old.upgrade()
             }
@@ -307,8 +307,8 @@ impl Grid {
         g.joints = d.joints;
         g.world_boundary = ext.world_boundary;
         g.rebuild_ambient_profile();
-        // Odcisk brył w siatce jest funkcją ich położenia — odtwarzamy go
-        // bez reakcji gazu (zapisany gaz już mu odpowiada).
+        // The bodies' imprint in the grid is a function of their position: we rebuild
+        // it without a gas reaction (the saved gas already matches it).
         g.rasterize_bodies_silent();
         if d.phi_prev.len() == n {
             g.phi_prev = d.phi_prev;

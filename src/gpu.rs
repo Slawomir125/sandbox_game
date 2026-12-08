@@ -1,4 +1,4 @@
-//! Stan wgpu: okno, pipeline świata i UI, upload tekstur i render klatki.
+//! wgpu state: window, world and UI pipelines, texture upload and frame render.
 
 use super::*;
 
@@ -41,18 +41,17 @@ impl GpuState {
                 &wgpu::DeviceDescriptor {
                     label: Some("device"),
                     required_features: wgpu::Features::empty(),
-                    // Podniesione z downlevel_webgl2_defaults() -> downlevel_defaults():
-                    // WebGL2 (a więc i ten profil) NIE wspiera compute shaderów
-                    // wcale (limity compute są tam wyzerowane) -- potrzebne dla
-                    // Fazy 4 (solver ciśnienia na GPU, patrz gpu_pressure.rs).
-                    // downlevel_defaults() to następny, wciąż szeroko kompatybilny
-                    // stopień (starsze/zintegrowane GPU), nie pełne
-                    // wgpu::Limits::default() (który zakłada nowocześniejszy sprzęt).
-                    // RYZYKO (niezweryfikowane w tym środowisku): to zmienia
-                    // wymagania dla urządzenia używanego przez CAŁĄ grę, nie tylko
-                    // nową funkcję -- jeśli jakiś naprawdę stary/nietypowy GPU nie
-                    // udźwignie nawet downlevel_defaults(), gra mogłaby przestać
-                    // się uruchamiać w ogóle, nie tylko stracić GPU-solver.
+                    // Raised from downlevel_webgl2_defaults() -> downlevel_defaults():
+                    // WebGL2 (and so this profile) does NOT support compute shaders at all
+                    // (the compute limits are zeroed there), and they are needed for
+                    // Phase 4 (pressure solver on the GPU, see gpu_pressure.rs).
+                    // downlevel_defaults() is the next, still widely compatible tier
+                    // (older/integrated GPUs), not the full wgpu::Limits::default()
+                    // (which assumes more modern hardware).
+                    // RISK (unverified in this environment): this changes the requirements
+                    // for the device used by the WHOLE game, not just the new feature;
+                    // if some really old/unusual GPU cannot handle even downlevel_defaults(),
+                    // the game could fail to start at all, not just lose the GPU solver.
                     required_limits: wgpu::Limits::downlevel_defaults()
                         .using_resolution(adapter.limits()),
                 },
@@ -178,10 +177,10 @@ impl GpuState {
             multiview: None,
         });
 
-        // Drugi, prostszy pipeline: płaskie kolorowe prostokąty dla panelu
-        // menu/suwaków (krok "stabilność i UI") — bez tekstur, wierzchołki
-        // niosą kolor wprost. Pozycje wchodzą już jako NDC (main.rs przelicza
-        // z pikseli okna przed wysłaniem), więc shader jest bardzo prosty.
+        // Second, simpler pipeline: flat coloured rectangles for the menu/slider
+        // panel (the "stability and UI" step), no textures, vertices carry the colour
+        // directly. Positions arrive already in NDC (main.rs converts from window
+        // pixels before upload), so the shader is very simple.
         let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ui_shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("ui.wgsl").into()),
@@ -308,17 +307,16 @@ impl GpuState {
                 timestamp_writes: None,
             });
 
-            // Świat: ograniczony do prawej części okna, po prawej od panelu.
+            // World: limited to the right part of the window, right of the panel.
             let world_w = (self.config.width as f32 - panel_width_physical).max(1.0);
             pass.set_viewport(panel_width_physical, 0.0, world_w, self.config.height as f32, 0.0, 1.0);
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..3, 0..1);
 
-            // Panel: rysowany na PEŁNYM oknie (nie zawężony viewportem) —
-            // wierzchołki UI same mają współrzędne NDC policzone tak, że
-            // mieszczą się w lewym pasku (patrz push_rect w main.rs), więc
-            // osobny viewport nie jest tu potrzebny.
+            // Panel: drawn on the FULL window (not narrowed by a viewport); the UI
+            // vertices already have NDC coordinates computed so they fit in the left
+            // strip (see push_rect in main.rs), so a separate viewport is not needed here.
             if ui_vertex_count > 0 {
                 pass.set_viewport(0.0, 0.0, self.config.width as f32, self.config.height as f32, 0.0, 1.0);
                 pass.set_pipeline(&self.ui_pipeline);

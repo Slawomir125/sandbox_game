@@ -1,4 +1,4 @@
-//! Więzy: tworzenie i rozwiązywanie (sekwencyjne impulsy, patrz
+//! Constraints: creation and solving (sequential impulses, see
 //! `simulation::joints`).
 
 use super::*;
@@ -9,16 +9,16 @@ fn cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
     ax * by - ay * bx
 }
 
-/// Stan bryły widziany przez więz (świat = nieskończona masa w spoczynku).
+/// Body state as seen by a constraint (the world = infinite mass at rest).
 #[derive(Clone, Copy)]
 struct Side {
     im: f32,
     ii: f32,
     v: (f32, f32),
     w: f32,
-    /// Ramię od środka masy do kotwicy [m, świat].
+    /// Arm from the centre of mass to the anchor [m, world].
     r: (f32, f32),
-    /// Punkt kotwicy [m, świat].
+    /// Anchor point [m, world].
     p: (f32, f32),
     angle: f32,
 }
@@ -54,7 +54,7 @@ impl Grid {
         }
     }
 
-    /// Kotwice z punktu świata [komórki]: lokalnie w bryle albo w świecie [m].
+    /// Anchors from a world point [cells]: local to the body or in the world [m].
     fn anchor_from_world(&self, body: Option<usize>, wx: f32, wy: f32) -> (f32, f32) {
         let cs = heat::CELL_SIZE_M;
         match body {
@@ -67,8 +67,8 @@ impl Grid {
         b.is_none_or(|i| i < self.rotating_bodies.len())
     }
 
-    /// Przegub obrotowy w punkcie świata [komórki] między `a` (None = świat)
-    /// i `b`. Zwraca indeks więzu.
+    /// Revolute joint at a world point [cells] between `a` (None = world) and `b`.
+    /// Returns the constraint index.
     pub fn add_revolute_joint(
         &mut self,
         a: Option<usize>,
@@ -87,9 +87,9 @@ impl Grid {
         Some(self.joints.len() - 1)
     }
 
-    /// Prowadnica: `b` porusza się względem `a` tylko wzdłuż osi (kierunek w
-    /// świecie w chwili tworzenia), bez obrotu. `limits` — zakres
-    /// przesunięcia [m] względem położenia początkowego.
+    /// Guide: `b` moves relative to `a` only along the axis (direction in the world
+    /// at creation), without rotation. `limits`: displacement range [m] relative to
+    /// the initial position.
     pub fn add_prismatic_joint(
         &mut self,
         a: Option<usize>,
@@ -107,7 +107,7 @@ impl Grid {
             return None;
         }
         let axis_w = (axis_world.0 / len, axis_world.1 / len);
-        // Oś zapisana w układzie A (obraca się z A); dla świata bez zmian.
+        // Axis stored in A's frame (rotates with A); unchanged for the world.
         let axis = match a {
             Some(i) => {
                 let (s, c) = self.rotating_bodies[i].angle.sin_cos();
@@ -130,7 +130,7 @@ impl Grid {
         Some(self.joints.len() - 1)
     }
 
-    /// Sztywny pręt między punktem `pa` bryły `a` (albo świata) i `pb` bryły `b`.
+    /// Rigid rod between point `pa` of body `a` (or the world) and `pb` of body `b`.
     pub fn add_distance_joint(&mut self, a: Option<usize>, pa: (f32, f32), b: usize, pb: (f32, f32)) -> Option<usize> {
         if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
             return None;
@@ -144,7 +144,7 @@ impl Grid {
         Some(self.joints.len() - 1)
     }
 
-    /// Sztywne spojenie dwóch brył (albo bryły ze światem) w bieżącym położeniu.
+    /// Rigid bond of two bodies (or a body with the world) in the current position.
     pub fn add_weld_joint(&mut self, a: Option<usize>, b: usize) -> Option<usize> {
         if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
             return None;
@@ -158,9 +158,9 @@ impl Grid {
         Some(self.joints.len() - 1)
     }
 
-    /// Przekładnia między bryłami `a` i `b`: ω_b = ratio·ω_a (ratio < 0 —
-    /// zębatki zazębione, > 0 — pasek/łańcuch). Bryły zwykle mają własne
-    /// przeguby do świata (osie).
+    /// Transmission between bodies `a` and `b`: ω_b = ratio·ω_a (ratio < 0: meshed
+    /// gears, > 0: belt/chain). The bodies usually have their own joints to the
+    /// world (axles).
     pub fn add_gear_joint(&mut self, a: usize, b: usize, ratio: f32) -> Option<usize> {
         if a == b || a >= self.rotating_bodies.len() || b >= self.rotating_bodies.len() || !ratio.is_finite() || ratio == 0.0 {
             return None;
@@ -171,9 +171,9 @@ impl Grid {
         Some(self.joints.len() - 1)
     }
 
-    /// Zębatka `pinion` napędza listwę `rack` wzdłuż osi (świat). Promień i
-    /// kierunek z punktu styku `contact` [komórki, świat] — tak, jak toczy się
-    /// obwód koła w tym miejscu.
+    /// Pinion `pinion` drives rack `rack` along an axis (world). Radius and direction
+    /// from the contact point `contact` [cells, world]: the way the wheel rim rolls
+    /// at that spot.
     pub fn add_rack_joint(&mut self, pinion: usize, rack: usize, axis_world: (f32, f32), contact: (f32, f32)) -> Option<usize> {
         if pinion == rack || pinion >= self.rotating_bodies.len() || rack >= self.rotating_bodies.len() {
             return None;
@@ -188,7 +188,7 @@ impl Grid {
         let d = (contact.0 - p.pos_x, contact.1 - p.pos_y);
         let dl = (d.0 * d.0 + d.1 * d.1).sqrt().max(1e-6);
         let r = self.body_radius_cells(pinion) * cs;
-        // Prędkość obwodu w punkcie styku dla ω = 1: (−d_y, d_x)·r/|d|.
+        // Rim velocity at the contact point for ω = 1: (−d_y, d_x)·r/|d|.
         let radius_m = (-d.1 * axis.0 + d.0 * axis.1) / dl * r;
         let reference = self.rack_coordinate(pinion, rack, axis) - radius_m * p.angle;
         self.joints.push(Joint::new(Some(pinion), rack, (0.0, 0.0), (0.0, 0.0), JointKind::RackPinion { axis, radius_m, reference, engaged: true }));
@@ -202,7 +202,7 @@ impl Grid {
         ((r.pos_x - p.pos_x) * axis.0 + (r.pos_y - p.pos_y) * axis.1) * cs
     }
 
-    /// Sprężyna z tłumieniem; długość swobodna = obecna odległość kotwic.
+    /// Damped spring; rest length = current anchor distance.
     pub fn add_spring_joint(&mut self, a: Option<usize>, pa: (f32, f32), b: usize, pb: (f32, f32), stiffness: f32, damping: f32) -> Option<usize> {
         if !self.valid_body(a) || b >= self.rotating_bodies.len() || a == Some(b) {
             return None;
@@ -216,8 +216,8 @@ impl Grid {
         Some(self.joints.len() - 1)
     }
 
-    /// Sprzęgło: łączy/rozłącza przekładnię (zębatą, pasową, listwową). Przy
-    /// sprzęganiu punkt odniesienia = obecne położenie (bez szarpnięcia).
+    /// Clutch: engages/disengages a transmission (gear, belt, rack). On engaging the
+    /// reference point = current position (no jerk).
     pub fn set_joint_engaged(&mut self, joint: usize, on: bool) {
         let Some(j) = self.joints.get(joint).copied() else { return };
         let new_kind = match j.kind {
@@ -241,7 +241,7 @@ impl Grid {
         }
     }
 
-    /// Zmienia stosunek przekładni albo sztywność/tłumienie sprężyny (UI).
+    /// Changes a transmission ratio or a spring's stiffness/damping (UI).
     pub fn set_joint_params(&mut self, joint: usize, ratio_or_k: f32, damping: f32) {
         let Some(j) = self.joints.get(joint).copied() else { return };
         match j.kind {
@@ -258,8 +258,8 @@ impl Grid {
         self.wake_bodies(j.body_a, j.body_b);
     }
 
-    /// Pary brył, które nie zderzają się ze sobą (zazębione koła i listwy —
-    /// zęby wizualnie na siebie nachodzą).
+    /// Pairs of bodies that do not collide with each other (meshed gears and racks:
+    /// the teeth visually overlap).
     pub(super) fn no_collide_pairs(joints: &[Joint]) -> Vec<(usize, usize)> {
         joints
             .iter()
@@ -268,7 +268,7 @@ impl Grid {
             .collect()
     }
 
-    /// Zmienia silnik przegubu obrotowego (np. rozrusznik: włącz/wyłącz).
+    /// Changes a revolute joint's motor (e.g. a starter: on/off).
     pub fn set_joint_motor(&mut self, joint: usize, motor: Option<Motor>) {
         if let Some(j) = self.joints.get_mut(joint) {
             if let JointKind::Revolute { motor: m, .. } = &mut j.kind {
@@ -284,8 +284,8 @@ impl Grid {
         }
     }
 
-    /// Usuwa więz; reguły automatyki sterujące jego silnikiem znikają, a
-    /// indeksy w pozostałych regułach są przenumerowane.
+    /// Removes a constraint; automation rules driving its motor disappear, and
+    /// indices in the remaining rules are renumbered.
     pub fn remove_joint(&mut self, joint: usize) {
         if joint >= self.joints.len() {
             return;
@@ -326,7 +326,7 @@ impl Grid {
         &self.joints
     }
 
-    /// Zmiana tarcia więzu (przegub: moment [N·m], prowadnica: siła [N]).
+    /// Change a constraint's friction (joint: torque [N·m], guide: force [N]).
     pub fn set_joint_friction(&mut self, joint: usize, friction: f32) {
         if let Some(j) = self.joints.get_mut(joint) {
             match &mut j.kind {
@@ -339,7 +339,7 @@ impl Grid {
         }
     }
 
-    /// Punkty zaczepienia więzu w świecie [komórki]: (kotwica A, kotwica B).
+    /// Constraint attachment points in the world [cells]: (anchor A, anchor B).
     pub fn joint_world_points(&self, joint: usize) -> Option<((f32, f32), (f32, f32))> {
         let j = self.joints.get(joint)?;
         let cs = heat::CELL_SIZE_M;
@@ -351,7 +351,7 @@ impl Grid {
         Some((pa, pb))
     }
 
-    /// Oś prowadnicy w świecie (znormalizowana), gdy więz jest prowadnicą.
+    /// Guide axis in the world (normalised), when the constraint is a guide.
     pub fn joint_axis_world(&self, joint: usize) -> Option<(f32, f32)> {
         let j = self.joints.get(joint)?;
         if let JointKind::Prismatic { axis, .. } = j.kind {
@@ -364,7 +364,7 @@ impl Grid {
         }
     }
 
-    /// Najbliższy więz (dowolna z kotwic) w promieniu `r` komórek.
+    /// Nearest constraint (either anchor) within a radius of `r` cells.
     pub fn joint_near(&self, wx: f32, wy: f32, r: f32) -> Option<usize> {
         let mut best: Option<(usize, f32)> = None;
         for k in 0..self.joints.len() {
@@ -394,10 +394,10 @@ impl Grid {
         }
     }
 
-    /// Warm starting: impulsy zakumulowane w poprzednim podkroku są
-    /// aplikowane na starcie bieżącego (z aktualną geometrią) — bez tego
-    /// Gauss-Seidel nie zbiega przy dużych różnicach mas/bezwładności (np.
-    /// silnik napędzający korbę o środku masy daleko od osi).
+    /// Warm starting: impulses accumulated in the previous substep are applied at
+    /// the start of the current one (with the current geometry); without it
+    /// Gauss-Seidel does not converge for large mass/inertia differences (e.g. a
+    /// motor driving a crank whose centre of mass is far from the axis).
     pub(super) fn prepare_joints(joints: &mut [Joint], bodies: &mut [RotatingBody]) {
         for j in joints.iter_mut() {
             let a = Self::side(bodies, j.body_a, j.anchor_a);
@@ -459,7 +459,7 @@ impl Grid {
         }
     }
 
-    /// Sprężyny: siła raz na podkrok (przed iteracjami więzów).
+    /// Springs: force once per substep (before the constraint iterations).
     pub(super) fn apply_springs(joints: &[Joint], bodies: &mut [RotatingBody], h: f32) {
         for j in joints {
             let JointKind::Spring { rest_m, stiffness, damping } = j.kind else { continue };
@@ -474,7 +474,7 @@ impl Grid {
             let vb = (b.v.0 - b.w * b.r.1, b.v.1 + b.w * b.r.0);
             let va = (a.v.0 - a.w * a.r.1, a.v.1 + a.w * a.r.0);
             let vrel = (vb.0 - va.0) * u.0 + (vb.1 - va.1) * u.1;
-            // Tłumienie ograniczone do krytycznego dla jawnego kroku.
+            // Damping limited to critical for an explicit step.
             let ra_u = cross(a.r.0, a.r.1, u.0, u.1);
             let rb_u = cross(b.r.0, b.r.1, u.0, u.1);
             let k_eff = a.im + b.im + a.ii * ra_u * ra_u + b.ii * rb_u * rb_u;
@@ -489,8 +489,8 @@ impl Grid {
         }
     }
 
-    /// Impuls przekładni listwowej: λ wzdłuż osi na listwę, −λ na koło
-    /// (liniowo) i −radius·λ (obrotowo).
+    /// Rack transmission impulse: λ along the axis on the rack, −λ on the wheel
+    /// (linear) and −radius·λ (angular).
     fn apply_rack(bodies: &mut [RotatingBody], pinion: Option<usize>, rack: usize, axis: (f32, f32), radius: f32, lambda: f32) {
         if let Some(p) = pinion {
             let b = &mut bodies[p];
@@ -558,10 +558,10 @@ impl Grid {
         }
     }
 
-    /// Korekcja pozycji (nieliniowy Gauss-Seidel, jak Box2D): błędy więzów
-    /// usuwane bezpośrednio na pozycjach i kątach po integracji — bez
-    /// wpychania ich do prędkości (Baumgarte pompowałby energię w sztywnym
-    /// łańcuchu korba–korbowód–tłok).
+    /// Position correction (non-linear Gauss-Seidel, as in Box2D): constraint
+    /// errors are removed directly on positions and angles after integration,
+    /// without pushing them into velocities (Baumgarte would pump energy into the
+    /// stiff crank–rod–piston chain).
     pub(super) fn solve_joints_position(joints: &[Joint], bodies: &mut [RotatingBody]) {
         const MAX_CORRECTION_M: f32 = 0.05;
         let cs = heat::CELL_SIZE_M;
@@ -710,7 +710,7 @@ impl Grid {
         }
     }
 
-    /// Więz punktowy: kotwice A i B pokrywają się (2 stopnie swobody).
+    /// Point constraint: anchors A and B coincide (2 degrees of freedom).
     fn solve_point(j: &mut Joint, bodies: &mut [RotatingBody], h: f32) {
         let a = Self::side(bodies, j.body_a, j.anchor_a);
         let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
@@ -736,7 +736,7 @@ impl Grid {
         Self::apply_impulse(bodies, Some(j.body_b), b.r, px, py, 0.0);
     }
 
-    /// Silnik + tarcie łożyska przegubu obrotowego (oś kątowa).
+    /// Motor + bearing friction of a revolute joint (angular axis).
     fn solve_angular_drive(j: &mut Joint, bodies: &mut [RotatingBody], h: f32, motor: Option<Motor>, friction: f32) {
         let a = Self::side(bodies, j.body_a, j.anchor_a);
         let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
@@ -749,8 +749,8 @@ impl Grid {
             Some(m) => (m.speed_rad_s, m.max_torque * h, 3),
             None => (0.0, friction * h, 4),
         };
-        // Slot nieużywany w tej konfiguracji nie może nieść starego impulsu
-        // (warm start aplikowałby "fantomowy" moment wyłączonego silnika).
+        // A slot unused in this configuration must not carry an old impulse (warm
+        // start would apply a "phantom" torque of a switched-off motor).
         j.impulse[if slot == 3 { 4 } else { 3 }] = 0.0;
         if max_imp <= 0.0 {
             j.impulse[slot] = 0.0;
@@ -764,7 +764,7 @@ impl Grid {
         Self::apply_impulse(bodies, Some(j.body_b), b.r, 0.0, 0.0, d);
     }
 
-    /// Blokada kąta B względem A.
+    /// Locks the angle of B relative to A.
     fn solve_angle_lock(j: &mut Joint, bodies: &mut [RotatingBody], h: f32, reference: f32) {
         let a = Self::side(bodies, j.body_a, j.anchor_a);
         let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
@@ -780,7 +780,7 @@ impl Grid {
         Self::apply_impulse(bodies, Some(j.body_b), b.r, 0.0, 0.0, lambda);
     }
 
-    /// Pręt: odległość kotwic = długość.
+    /// Rod: anchor distance = length.
     fn solve_distance(j: &mut Joint, bodies: &mut [RotatingBody], h: f32, length: f32) {
         let a = Self::side(bodies, j.body_a, j.anchor_a);
         let b = Self::side(bodies, Some(j.body_b), j.anchor_b);
@@ -806,8 +806,8 @@ impl Grid {
         Self::apply_impulse(bodies, Some(j.body_b), b.r, lambda * u.0, lambda * u.1, 0.0);
     }
 
-    /// Prowadnica: zero ruchu w poprzek osi, zero obrotu względnego, limity
-    /// i tarcie wzdłuż osi.
+    /// Guide: zero motion across the axis, zero relative rotation, limits and
+    /// friction along the axis.
     #[allow(clippy::too_many_arguments)]
     fn solve_prismatic(
         j: &mut Joint,
@@ -828,7 +828,7 @@ impl Grid {
         };
         let perp = (-axis.1, axis.0);
         let d = (b.p.0 - a.p.0, b.p.1 - a.p.1);
-        // Jakobian 1D wzdłuż kierunku `dir`: [−dir, −(d+rA)×dir, dir, rB×dir].
+        // 1D Jacobian along direction `dir`: [−dir, −(d+rA)×dir, dir, rB×dir].
         let constraint_1d = |dir: (f32, f32)| -> (f32, f32, f32) {
             let s1 = cross(d.0 + a.r.0, d.1 + a.r.1, dir.0, dir.1);
             let s2 = cross(b.r.0, b.r.1, dir.0, dir.1);
@@ -864,7 +864,7 @@ impl Grid {
             apply(bodies, perp, s1, s2, lambda, j.body_a, j.body_b);
         }
 
-        // Wzdłuż osi: limity (nierówności) i tarcie.
+        // Along the axis: limits (inequalities) and friction.
         let (s1, s2, k) = constraint_1d(axis);
         if k <= 0.0 {
             return;

@@ -1,15 +1,15 @@
-//! Czcionka bitmapowa 5×7 z ogonkami (2 wiersze pod linią bazową).
+//! 5×7 bitmap font with Polish diacritics (2 rows below the baseline).
 //!
-//! Glif = 9 wierszy po 5 bitów (bit 4 = lewa kolumna). Wiersze 0..=6 to
-//! wysokość wielkiej litery (wiersz 6 leży na linii bazowej), 7..=8 to
-//! zejścia (g, j, p, q, y, przecinek, ogonki ą/ę). Małe litery mają
-//! wysokość x = 5 wierszy (2..=6), akcenty polskich liter siedzą w 0..=1.
+//! Glyph = 9 rows of 5 bits (bit 4 = left column). Rows 0..=6 are the capital
+//! height (row 6 sits on the baseline), 7..=8 are descenders (g, j, p, q, y,
+//! comma, the ą/ę tails). Lowercase letters have an x-height of 5 rows (2..=6);
+//! accents of Polish letters sit in 0..=1.
 
 pub(crate) const GLYPH_W: usize = 5;
 pub(crate) const GLYPH_ROWS: usize = 9;
-/// Wysokość wielkiej litery [punkty glifu].
+/// Capital letter height [glyph points].
 pub(crate) const CAP_H: usize = 7;
-/// Krok między znakami [punkty glifu] — glif + 1 kolumna odstępu.
+/// Advance between characters [glyph points]: glyph + 1 column of spacing.
 pub(crate) const ADVANCE: usize = 6;
 
 type G = [u8; GLYPH_ROWS];
@@ -22,7 +22,7 @@ const fn gd(r: [u8; 7], d0: u8, d1: u8) -> G {
     [r[0], r[1], r[2], r[3], r[4], r[5], r[6], d0, d1]
 }
 
-/// Glif nieznanego znaku: pusty prostokąt.
+/// Glyph for an unknown character: an empty rectangle.
 pub(crate) const UNKNOWN: G = g7([0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F]);
 
 pub(crate) fn glyph(c: char) -> G {
@@ -172,7 +172,7 @@ mod tests {
             assert!(gl.iter().any(|&r| r != 0), "empty glyph for {c:?}");
             assert!(gl.iter().all(|&r| r < 0x20), "glyph {c:?} wider than 5 columns");
         }
-        // Litery nie mogą się dublować (literówka w tablicy).
+        // Letters must not repeat (a typo in the table).
         let letters: Vec<char> = ('A'..='Z').chain('a'..='z').collect();
         for (i, a) in letters.iter().enumerate() {
             for b in &letters[i + 1..] {

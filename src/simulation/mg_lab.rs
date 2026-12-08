@@ -1,6 +1,6 @@
-//! Laboratorium prekondycjonerów MG-PCG (tylko testy): układy ciśnienia
-//! przechwycone ze scen (`capture_pressure_systems`) rozwiązywane PCG w f64
-//! z różnymi wariantami V-cyklu — liczba iteracji do tolerancji solvera.
+//! MG-PCG preconditioner lab (tests only): pressure systems captured from scenes
+//! (`capture_pressure_systems`) solved by PCG in f64 with different V-cycle
+//! variants; measures iterations to the solver tolerance.
 //!
 //! `SBX_SYS_DIR=… cargo test --release mg_lab_compare -- --ignored --nocapture`
 
@@ -45,8 +45,8 @@ struct Level {
     kx: Vec<f64>,
     ky: Vec<f64>,
     diag: Vec<f64>,
-    /// Przedłużenie do tego poziomu z grubszego: na komórkę do 4 (indeks
-    /// grubej komórki, waga).
+    /// Prolongation to this level from the coarser one: up to 4 per cell (coarse
+    /// cell index, weight).
     p: Vec<[(u32, f64); 4]>,
 }
 
@@ -116,11 +116,11 @@ pub enum Prolong {
 #[derive(Clone, Copy, Debug)]
 pub struct Cfg {
     pub prolong: Prolong,
-    /// Współczynnik grubej ścianki = face_scale · Σ drobnych ścianek na granicy bloków.
+    /// Coarse face coefficient = face_scale · Σ fine faces on the block boundary.
     pub face_scale: f64,
-    /// Człon własny grubej komórki = d_scale · Σ d dzieci.
+    /// Coarse cell self term = d_scale · Σ d of the children.
     pub d_scale: f64,
-    /// Mnożnik korekty z grubej siatki.
+    /// Multiplier of the coarse grid correction.
     pub scale: f64,
     pub sweeps: usize,
     pub tail_cells: usize,
@@ -169,7 +169,7 @@ impl Mg {
                 }
             }
             c.finalize();
-            // Przedłużenie do poziomu f z c.
+            // Prolongation to level f from c.
             let mut p = vec![[(0u32, 0.0f64); 4]; w * h];
             for fy in 0..h {
                 for fx in 0..w {
@@ -186,7 +186,7 @@ impl Mg {
                             let oy: isize = if fy % 2 == 1 { 1 } else { -1 };
                             let nx = cx as isize + ox;
                             let ny = cy as isize + oy;
-                            // Połączenie przez grubą ściankę (k > 0).
+                            // Connection through a coarse face (k > 0).
                             let link_x = |ax: usize, ay: usize, bx: isize| -> bool {
                                 if bx < 0 || bx as usize >= cw || !c.unk[ay * cw + bx as usize] {
                                     return false;
@@ -293,7 +293,7 @@ impl Mg {
     }
 }
 
-/// PCG od x = 0 do max |r|·wt ≤ 1; zwraca (iteracje, tempo na iterację).
+/// PCG from x = 0 until max |r|·wt ≤ 1; returns (iterations, rate per iteration).
 pub fn pcg(s: &Sys, mg: &Mg, max_it: usize) -> (usize, f64) {
     let n = s.w * s.h;
     let l0 = &mg.levels[0];
@@ -370,7 +370,7 @@ fn mg_lab_compare() {
     }
 }
 
-/// Skan parametrów: SBX_LAB="face,d,scale,sweeps,tail_sweeps;…".
+/// Parameter scan: SBX_LAB="face,d,scale,sweeps,tail_sweeps;…".
 #[test]
 #[ignore]
 fn mg_lab_scan() {
@@ -389,9 +389,9 @@ fn mg_lab_scan() {
     }
 }
 
-/// Rundy poprawiania jak na karcie: w rundzie PCG z wektorami (i macierzą,
-/// gdy `f32_matrix`) zaokrąglanymi do f32, potem dokładna reszta w f64.
-/// Zwraca (iteracje łącznie, rundy).
+/// Refinement rounds as on the card: each round runs PCG with vectors (and the
+/// matrix, when `f32_matrix`) rounded to f32, then the exact residual in f64.
+/// Returns (total iterations, rounds).
 fn refine_rounds(s: &Sys, mg: &Mg, f32_vectors: bool, f32_matrix: bool, plan: &dyn Fn(usize, f64) -> usize) -> (usize, usize) {
     let n = s.w * s.h;
     let l0 = &mg.levels[0];
@@ -436,7 +436,7 @@ fn refine_rounds(s: &Sys, mg: &Mg, f32_vectors: bool, f32_matrix: bool, plan: &d
         for i in 0..n {
             x[i] += e[i];
         }
-        // Dokładna reszta (f64, prawdziwa macierz).
+        // Exact residual (f64, true matrix).
         let mut ax = vec![0.0; n];
         l0.apply(&x, &mut ax);
         for i in 0..n {
@@ -453,7 +453,7 @@ fn refine_rounds(s: &Sys, mg: &Mg, f32_vectors: bool, f32_matrix: bool, plan: &d
 fn mg_lab_precision() {
     let sys = systems();
     let cfg = Cfg { prolong: Prolong::Bilinear, face_scale: 0.4, scale: 1.0, ..Cfg::current() };
-    // Plan jak na karcie: tempo 0,22, podłoga 3e-7, min 6 w dalszych rundach.
+    // Schedule as on the card: rate 0.22, floor 3e-7, min 6 in later rounds.
     let plan = |round: usize, w: f64| -> usize {
         let ratio = (0.5 / w).clamp(3e-7, 1.0);
         let min_it = if round == 0 { 2.0 } else { 6.0 };

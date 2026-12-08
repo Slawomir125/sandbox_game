@@ -1,14 +1,14 @@
-//! Gatunki chemiczne fazy gazowej (krok 6, M1): skład każdej komórki gazu
-//! to wektor gęstości cząstkowych ρₖ [kg/m³]. Ciśnienie wynika z prawa gazu
-//! doskonałego p = Σ (ρₖ/Mₖ)·R·T (sadza jako cząstki stałe nie wnosi moli),
-//! energia wewnętrzna z cv(T) każdego gatunku.
+//! Gas-phase chemical species (step 6, M1): the composition of each gas cell is
+//! a vector of partial densities ρₖ [kg/m³]. Pressure follows from the ideal gas
+//! law p = Σ (ρₖ/Mₖ)·R·T (soot, as solid particles, adds no moles), internal
+//! energy from each species' cv(T).
 //!
-//! Ciepło właściwe jest liniowe w temperaturze, cp(T) = a + b·T — dopasowanie
-//! do tablic (NIST/JANAF) w zakresie ~300–2500 K z błędem kilku procent.
-//! Dzięki liniowości energia wewnętrzna jest kwadratowa w T i odwracalna
-//! wzorem zamkniętym (`temperature_from_energy`), bez iteracji.
+//! Specific heat is linear in temperature, cp(T) = a + b·T, fitted to tables
+//! (NIST/JANAF) over ~300–2500 K with an error of a few percent. Thanks to the
+//! linearity, internal energy is quadratic in T and invertible in closed form
+//! (`temperature_from_energy`), without iteration.
 
-/// Uniwersalna stała gazowa [J/(mol·K)].
+/// Universal gas constant [J/(mol·K)].
 pub const R_UNIVERSAL: f64 = 8.314_462_618;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,15 +20,15 @@ pub enum Species {
     CO2 = 3,
     /// Opary benzyny — surogat: izooktan C8H18.
     Gasoline = 4,
-    /// Opary oleju napędowego — surogat: n-dodekan C12H26.
+    /// Diesel fuel vapour; surrogate: n-dodecane C12H26.
     Diesel = 5,
     /// Opary etanolu C2H5OH (destylacja).
     Ethanol = 6,
-    /// Sadza (węgiel w postaci cząstek) — niesiona z gazem, nie wnosi ciśnienia.
+    /// Soot (carbon as particles): carried with the gas, adds no pressure.
     Soot = 7,
-    /// Mgła — krople cieczy zawieszone w gazie (cząstki: masa i pojemność
-    /// cieplna, bez ciśnienia). Powstają ze skraplania przesyconej pary i z
-    /// rozpylania (wtrysk), parują w nienasyconym gazie, opadają grawitacyjnie.
+    /// Mist: liquid droplets suspended in gas (particles: mass and heat capacity,
+    /// no pressure). Formed by condensation of supersaturated vapour and by spraying
+    /// (injection); evaporates in unsaturated gas, settles under gravity.
     WaterMist = 8,
     EthanolMist = 9,
     GasolineMist = 10,
@@ -59,7 +59,7 @@ pub struct SpeciesProps {
     /// cp(T) = cp_a + cp_b·T  [J/(kg·K)]
     pub cp_a: f64,
     pub cp_b: f64,
-    /// Cząstki stałe (sadza): masa i pojemność cieplna tak, ciśnienie nie.
+    /// Solid particles (soot): mass and heat capacity yes, pressure no.
     pub particulate: bool,
 }
 
@@ -80,9 +80,9 @@ pub const fn props(s: Species) -> SpeciesProps {
     }
 }
 
-// ── Substancje lotne: para ↔ mgła ↔ ciecz ───────────────────────────────
+// ── Volatile substances: vapour ↔ mist ↔ liquid ─────────────────────────
 
-/// Substancja, która może istnieć jako ciecz, mgła (krople) i para.
+/// A substance that can exist as liquid, mist (droplets) and vapour.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Volatile {
     Water,
@@ -98,14 +98,14 @@ pub const ALL_VOLATILES: [Volatile; 5] =
 #[derive(Clone, Copy, Debug)]
 pub struct VolatileProps {
     pub vapor: Species,
-    /// Gatunek mgły (None — azot: ciekły azot nie tworzy trwałej mgły w
-    /// warunkach otoczenia).
+    /// Mist species (None for nitrogen: liquid nitrogen forms no lasting mist at
+    /// ambient conditions).
     pub mist: Option<Species>,
-    /// Ciepło parowania [J/kg].
+    /// Heat of vaporisation [J/kg].
     pub latent_heat: f64,
-    /// Gęstość cieczy [kg/m³].
+    /// Liquid density [kg/m³].
     pub liquid_density: f64,
-    /// Ciepło właściwe cieczy [J/(kg·K)].
+    /// Liquid specific heat [J/(kg·K)].
     pub liquid_cp: f64,
     /// Antoine: log10(p[mmHg]) = A − B/(C + T[°C]).
     antoine: (f64, f64, f64),
@@ -113,7 +113,7 @@ pub struct VolatileProps {
 
 pub const fn volatile_props(v: Volatile) -> VolatileProps {
     match v {
-        // Antoine dla wody (1–100°C, NIST/Perry).
+        // Antoine for water (1–100°C, NIST/Perry).
         Volatile::Water => VolatileProps {
             vapor: Species::H2O, mist: Some(Species::WaterMist),
             latent_heat: 2.257e6, liquid_density: 1000.0, liquid_cp: 4186.0,
@@ -144,9 +144,9 @@ pub const fn volatile_props(v: Volatile) -> VolatileProps {
     }
 }
 
-/// Ciśnienie pary nasyconej czystej substancji [Pa] (równanie Antoine'a).
-/// Poza zakresem dopasowania ekstrapolowane — przy bardzo wysokich T
-/// ograniczone, żeby nie produkować absurdalnych liczb.
+/// Saturated vapour pressure of a pure substance [Pa] (Antoine equation).
+/// Extrapolated outside the fitted range; capped at very high T so it does not
+/// produce absurd numbers.
 pub fn saturation_pressure(v: Volatile, temperature_k: f64) -> f64 {
     let (a, b, c) = volatile_props(v).antoine;
     let t_c = temperature_k - 273.15;
@@ -155,34 +155,34 @@ pub fn saturation_pressure(v: Volatile, temperature_k: f64) -> f64 {
     (mmhg * 133.322).min(1.0e8)
 }
 
-/// Temperatura wrzenia czystej substancji pod ciśnieniem p [K].
+/// Boiling point of a pure substance at pressure p [K].
 pub fn boiling_temperature(v: Volatile, pressure_pa: f64) -> f64 {
     let (a, b, c) = volatile_props(v).antoine;
     let mmhg = (pressure_pa / 133.322).max(1e-6);
     b / (a - mmhg.log10()) - c + 273.15
 }
 
-/// Skład gazu w jednej komórce: gęstości cząstkowe [kg/m³].
+/// Gas composition in one cell: partial densities [kg/m³].
 pub type GasState = [f32; NS];
 
 pub const NO_GAS: GasState = [0.0; NS];
 
-/// Udziały masowe suchego powietrza (bez argonu — doliczony do N₂).
+/// Mass fractions of dry air (no argon; it is counted into N₂).
 pub const AIR_MASS_FRACTION_N2: f64 = 0.767;
 pub const AIR_MASS_FRACTION_O2: f64 = 0.233;
 
-/// Masa molowa powietrza o powyższym składzie [kg/mol].
+/// Molar mass of air with the above composition [kg/mol].
 pub fn air_molar_mass() -> f64 {
     1.0 / (AIR_MASS_FRACTION_N2 / props(Species::N2).molar_mass
         + AIR_MASS_FRACTION_O2 / props(Species::O2).molar_mass)
 }
 
-/// Gęstość powietrza przy danym ciśnieniu i temperaturze [kg/m³].
+/// Air density at the given pressure and temperature [kg/m³].
 pub fn air_density(pressure_pa: f64, temperature_k: f64) -> f64 {
     pressure_pa * air_molar_mass() / (R_UNIVERSAL * temperature_k)
 }
 
-/// Komórka czystego powietrza o zadanym p, T.
+/// A cell of pure air at the given p, T.
 pub fn air_state(pressure_pa: f64, temperature_k: f64) -> GasState {
     let rho = air_density(pressure_pa, temperature_k);
     let mut g = NO_GAS;
@@ -191,7 +191,7 @@ pub fn air_state(pressure_pa: f64, temperature_k: f64) -> GasState {
     g
 }
 
-/// Komórka czystego gatunku `s` (nie-cząstkowego) o zadanym p, T.
+/// A cell of the pure (non-particle) species `s` at the given p, T.
 #[allow(dead_code)] // testy / scenariusze
 pub fn pure_state(s: Species, pressure_pa: f64, temperature_k: f64) -> GasState {
     let mut g = NO_GAS;
@@ -203,7 +203,7 @@ pub fn total_density(g: &GasState) -> f64 {
     g.iter().map(|&r| r as f64).sum()
 }
 
-/// Liczba moli gazu (bez cząstek) na m³.
+/// Moles of gas (excluding particles) per m³.
 pub fn molar_concentration(g: &GasState) -> f64 {
     let mut n = 0.0;
     for s in ALL_SPECIES {
@@ -215,13 +215,13 @@ pub fn molar_concentration(g: &GasState) -> f64 {
     n
 }
 
-/// Ciśnienie z prawa gazu doskonałego [Pa].
+/// Pressure from the ideal gas law [Pa].
 pub fn pressure(g: &GasState, temperature_k: f64) -> f64 {
     molar_concentration(g) * R_UNIVERSAL * temperature_k
 }
 
-/// Współczynniki energii wewnętrznej na m³: E(T) = A·T + B·T² [J/m³],
-/// gdzie A = Σ ρₖ·(aₖ − Rₖ), B = Σ ρₖ·bₖ/2 (cv = cp − R/M dla gazów).
+/// Internal energy coefficients per m³: E(T) = A·T + B·T² [J/m³],
+/// where A = Σ ρₖ·(aₖ − Rₖ), B = Σ ρₖ·bₖ/2 (cv = cp − R/M for gases).
 pub fn energy_coefficients(g: &GasState) -> (f64, f64) {
     let mut a = 0.0;
     let mut b = 0.0;
@@ -238,8 +238,8 @@ pub fn energy_coefficients(g: &GasState) -> (f64, f64) {
     (a, b)
 }
 
-/// (cv, cp) na m³ w jednym przejściu po gatunkach — te same wyniki co
-/// `heat_capacity_cv` / `heat_capacity_cp` (ta sama kolejność sumowania).
+/// (cv, cp) per m³ in one pass over the species; the same results as
+/// `heat_capacity_cv` / `heat_capacity_cp` (same summation order).
 pub fn heat_capacities(g: &GasState, temperature_k: f64) -> (f64, f64) {
     let (mut a, mut b, mut n) = (0.0f64, 0.0f64, 0.0f64);
     for s in ALL_SPECIES {
@@ -259,13 +259,13 @@ pub fn heat_capacities(g: &GasState, temperature_k: f64) -> (f64, f64) {
     (cv, cv + n * R_UNIVERSAL)
 }
 
-/// Energia wewnętrzna na m³ [J/m³] (zero przy T=0 K).
+/// Internal energy per m³ [J/m³] (zero at T=0 K).
 pub fn internal_energy(g: &GasState, temperature_k: f64) -> f64 {
     let (a, b) = energy_coefficients(g);
     a * temperature_k + b * temperature_k * temperature_k
 }
 
-/// Odwrotność `internal_energy`: T z E i składu (pierwiastek dodatni).
+/// Inverse of `internal_energy`: T from E and composition (positive root).
 pub fn temperature_from_energy(g: &GasState, energy: f64) -> f64 {
     let (a, b) = energy_coefficients(g);
     if a <= 0.0 {
@@ -278,19 +278,19 @@ pub fn temperature_from_energy(g: &GasState, energy: f64) -> f64 {
     (-a + (a * a + 4.0 * b * e).sqrt()) / (2.0 * b)
 }
 
-/// Pojemność cieplna przy stałej objętości na m³ [J/(m³·K)] w temperaturze T.
+/// Heat capacity at constant volume per m³ [J/(m³·K)] at temperature T.
 pub fn heat_capacity_cv(g: &GasState, temperature_k: f64) -> f64 {
     let (a, b) = energy_coefficients(g);
     a + 2.0 * b * temperature_k
 }
 
-/// Pojemność cieplna przy stałym ciśnieniu na m³ [J/(m³·K)].
-#[allow(dead_code)] // używane od M2 (przewodzenie w gazie)
+/// Heat capacity at constant pressure per m³ [J/(m³·K)].
+#[allow(dead_code)] // used since M2 (conduction in gas)
 pub fn heat_capacity_cp(g: &GasState, temperature_k: f64) -> f64 {
     heat_capacity_cv(g, temperature_k) + molar_concentration(g) * R_UNIVERSAL
 }
 
-/// Wykładnik adiabaty γ = cp/cv mieszaniny.
+/// Adiabatic index γ = cp/cv of the mixture.
 pub fn gamma(g: &GasState, temperature_k: f64) -> f64 {
     let cv = heat_capacity_cv(g, temperature_k);
     if cv <= 0.0 {
@@ -299,7 +299,7 @@ pub fn gamma(g: &GasState, temperature_k: f64) -> f64 {
     (cv + molar_concentration(g) * R_UNIVERSAL) / cv
 }
 
-/// Udział masowy gatunku `s` (0 dla pustej komórki).
+/// Mass fraction of species `s` (0 for an empty cell).
 pub fn mass_fraction(g: &GasState, s: Species) -> f64 {
     let total = total_density(g);
     if total <= 0.0 {
@@ -309,8 +309,8 @@ pub fn mass_fraction(g: &GasState, s: Species) -> f64 {
     }
 }
 
-/// Średnia masa molowa gazu (bez cząstek) [kg/mol].
-#[allow(dead_code)] // diagnostyka/sensory składu
+/// Mean molar mass of the gas (excluding particles) [kg/mol].
+#[allow(dead_code)] // diagnostics/composition sensors
 pub fn mean_molar_mass(g: &GasState) -> f64 {
     let n = molar_concentration(g);
     if n <= 0.0 {

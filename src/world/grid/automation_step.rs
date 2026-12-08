@@ -1,15 +1,15 @@
-//! Automatyka: odczyt czujników i sterowanie siłownikami.
+//! Automation: reading sensors and driving actuators.
 
 use super::*;
 use crate::simulation::automation::{Gate, ThresholdMode};
 
-/// Najwyższa temperatura elementu grzejnego (świeca żarowa, grzałka) [K].
+/// Highest temperature of a heating element (glow plug, heater) [K].
 pub const HEATER_MAX_T: f32 = 1300.0;
 
 impl Grid {
     // ---------------------------------------------------------------
-    // Faza 3 pipeline (specyfikacja, sekcja 9): automatyka —
-    // odczyt czujników, przełączanie siłowników
+    // Pipeline phase 3 (specification, section 9): automation,
+    // reading sensors, switching actuators
     // ---------------------------------------------------------------
 
     pub fn add_automation_rule(&mut self, rule: AutomationRule) {
@@ -17,8 +17,8 @@ impl Grid {
         self.automation_prev.push(false);
     }
 
-    /// Wstawia regułę na pozycję `idx` (program tekstowy: makro w miejscu
-    /// edytowanej linii).
+    /// Inserts a rule at position `idx` (text program: a macro in place of the
+    /// edited line).
     pub fn insert_automation_rule(&mut self, idx: usize, rule: AutomationRule) {
         let idx = idx.min(self.automation_rules.len());
         self.automation_rules.insert(idx, rule);
@@ -29,13 +29,13 @@ impl Grid {
         &self.automation_rules
     }
 
-    /// Edycja istniejącej reguły (UI — strojenie progów i okien na żywo).
+    /// Edit an existing rule (UI: live tuning of thresholds and windows).
     pub fn automation_rule_mut(&mut self, idx: usize) -> Option<&mut AutomationRule> {
         self.automation_rules.get_mut(idx)
     }
 
-    /// Bryły sprzężone z `body` włączonymi przekładniami (łańcuch, pasek,
-    /// zębatka) wraz z przełożeniem |ω_b| / |ω_body|; `body` z 1,0.
+    /// Bodies coupled to `body` by engaged transmissions (chain, belt, rack) with
+    /// the ratio |ω_b| / |ω_body|; `body` itself with 1.0.
     fn rpm_linked_bodies(&self, body: usize) -> Vec<(usize, f32)> {
         use crate::simulation::joints::JointKind;
         let mut out = vec![(body, 1.0f32)];
@@ -58,14 +58,14 @@ impl Grid {
         out
     }
 
-    /// Bramka ograniczenia obrotów: „RPM bryły `b` poniżej progu”.
+    /// Speed limit gate: "RPM of body `b` below the threshold".
     fn is_rpm_limit_gate(g: &Gate, b: usize) -> bool {
         matches!(g.sensor, Sensor::BodyRpm { body } if body == b) && matches!(g.mode, ThresholdMode::ActivateBelow)
     }
 
-    /// Docelowe obroty wału `body` [obr/min]: próg pierwszej bramki
-    /// „RPM poniżej” tej bryły albo bryły z nią sprzężonej (przeliczony
-    /// przez przełożenie). None — wał nie ma ograniczenia obrotów.
+    /// Target speed of shaft `body` [rpm]: the threshold of the first "RPM below"
+    /// gate of this body or a body coupled to it (converted through the ratio).
+    /// None: the shaft has no speed limit.
     pub fn rpm_limit(&self, body: usize) -> Option<f32> {
         let linked = self.rpm_linked_bodies(body);
         self.automation_rules.iter().find_map(|r| {
@@ -74,9 +74,9 @@ impl Grid {
         })
     }
 
-    /// Ustawia docelowe obroty wału: progi wszystkich bramek „RPM poniżej”
-    /// bryły `body` i brył z nią sprzężonych (przez przełożenie). Zwraca
-    /// liczbę zmienionych reguł.
+    /// Sets the shaft's target speed: thresholds of all "RPM below" gates of body
+    /// `body` and bodies coupled to it (through the ratio). Returns the number of
+    /// changed rules.
     pub fn set_rpm_limit(&mut self, body: usize, rpm: f32) -> usize {
         let linked = self.rpm_linked_bodies(body);
         let mut n = 0;
@@ -90,10 +90,10 @@ impl Grid {
         n
     }
 
-    /// Dodaje ograniczenie obrotów do silnika gracza: reguły wtrysku
-    /// sterowane kątem wału `body` (lub wału z nim sprzężonego) bez bramki
-    /// dostają bramkę „RPM tego wału poniżej `rpm`”. Zwraca liczbę reguł
-    /// (`apply` = false — tylko liczy, nic nie zmienia).
+    /// Adds a speed limit to the player's engine: injection rules driven by the
+    /// crank angle of `body` (or a shaft coupled to it) without a gate get the gate
+    /// "RPM of this shaft below `rpm`". Returns the number of rules (`apply` =
+    /// false: only counts, changes nothing).
     pub fn add_rpm_limit(&mut self, body: usize, rpm: f32, apply: bool) -> usize {
         let linked = self.rpm_linked_bodies(body);
         let mut n = 0;
@@ -112,19 +112,19 @@ impl Grid {
         n
     }
 
-    /// Bieżąca wartość czujnika (podgląd w UI).
+    /// Current sensor value (UI preview).
     pub fn sensor_value(&self, sensor: &Sensor) -> f32 {
         self.read_sensor(sensor)
     }
 
-    /// Czy reguła była aktywna w ostatnim kroku (podgląd w UI).
+    /// Whether the rule was active in the last step (UI preview).
     pub fn automation_rule_active(&self, idx: usize) -> bool {
         self.automation_prev.get(idx).copied().unwrap_or(false)
     }
 
     pub fn remove_automation_rule(&mut self, idx: usize) {
         if idx < self.automation_rules.len() {
-            // Usunięta reguła silnika przegubu nie może zostawić go włączonego.
+            // A removed joint motor rule must not leave the motor switched on.
             if let Actuator::JointMotor { joint, .. } = self.automation_rules[idx].actuator {
                 if self.automation_prev[idx] {
                     self.set_joint_motor(joint, None);
@@ -188,7 +188,7 @@ impl Grid {
         }
     }
 
-    /// Siłownik bez informacji o zboczu (dla testów / prostych wywołań).
+    /// Actuator without edge information (for tests / simple calls).
     #[allow(dead_code)]
     pub(super) fn apply_actuator(&mut self, actuator: &Actuator, active: bool, dt: f32) {
         self.apply_actuator_edge(actuator, active, active, dt);
@@ -218,12 +218,11 @@ impl Grid {
                 if targets.is_empty() {
                     return;
                 }
-                // Grzałka = element o temperaturze najwyżej HEATER_MAX_T:
-                // równa moc na komórkę, ale żadna komórka nie przekracza
-                // temperatury elementu; nadwyżka trafia do pozostałych
-                // (gaz — mała pojemność — szybko dochodzi do limitu, reszta
-                // energii idzie w wodę/ścianki). Energia zachowana, póki
-                // jest komórka poniżej limitu.
+                // Heater = an element at most HEATER_MAX_T hot: equal power per cell, but no
+                // cell exceeds the element temperature; the surplus goes to the others (gas,
+                // with its small capacity, quickly reaches the limit; the rest of the energy
+                // goes into water/walls). Energy is conserved as long as some cell is below
+                // the limit.
                 let caps: Vec<f64> = targets.iter().map(|&i| self.cell_heat_capacity(i)).collect();
                 let mut open: Vec<usize> = (0..targets.len()).filter(|&k| caps[k] > 0.0 && self.temperature[targets[k]] < HEATER_MAX_T).collect();
                 let mut energy = power_watts as f64 * dt as f64;
@@ -287,7 +286,7 @@ impl Grid {
         }
     }
 
-    /// Otwiera/zamyka spójną grupę komórek zaworu zawierającą (x, y).
+    /// Opens/closes the connected group of valve cells containing (x, y).
     pub fn set_valve_group(&mut self, x: usize, y: usize, open: bool) {
         let start = self.idx(x, y);
         if !matches!(self.material[start], Material::Valve | Material::ValveOpen) {
@@ -311,11 +310,11 @@ impl Grid {
                 }
             }
         }
-        // Zamknięty zawór zachowuje swoją kieszeń gazu (komórki są ścianą dla
-        // przepływu, ale gaz w nich nie znika ani nie jest wpychany do
-        // sąsiadów); otwarcie tylko odblokowuje ścianki. Masa zachowana, bez
-        // sztucznych skoków ciśnienia (wcześniej otwarcie robiło w zaworze
-        // prawie próżnię, a jej gwałtowne wypełnienie dawało ~30 bar).
+        // A closed valve keeps its gas pocket (the cells are a wall for the flow, but
+        // the gas in them neither vanishes nor is pushed into neighbours); opening only
+        // unblocks the faces. Mass is conserved, with no artificial pressure spikes
+        // (previously opening made a near vacuum in the valve, and filling it violently
+        // produced ~30 bar).
         for i in group {
             match (self.material[i], open) {
                 (Material::Valve, true) => {
@@ -328,14 +327,14 @@ impl Grid {
         }
     }
 
-    /// Komórka zaworu staje się przepuszczająca (`open` — materiał otwarty).
+    /// A valve cell becomes permeable (`open`: the open material).
     pub(super) fn open_valve_cell(&mut self, i: usize, open: Material) {
         let (cx, cy) = (i % self.width, i / self.width);
         self.material[i] = open;
         self.phi_prev[i] = 1.0 - self.body_fraction[i];
         if species::total_density(&self.gas[i]) <= 1e-9 {
-            // Opróżniona kieszeń zaworu (postawiony zawór ma powietrze
-            // otoczenia — `set_material`): gaz od sąsiadów, masa zachowana.
+            // An emptied valve pocket (a placed valve holds ambient air, `set_material`):
+            // gas from the neighbours, mass conserved.
             self.gas[i] = species::NO_GAS;
             self.fill_to_neighbour_density(i);
         }
@@ -344,7 +343,7 @@ impl Grid {
         self.wake_cell(cx, cy);
     }
 
-    /// Komórka zaworu staje się ścianą (gaz w niej zostaje jako kieszeń).
+    /// A valve cell becomes a wall (the gas in it stays as a pocket).
     pub(super) fn close_valve_cell(&mut self, i: usize, closed: Material) {
         let (cx, cy) = (i % self.width, i / self.width);
         self.material[i] = closed;
@@ -352,9 +351,8 @@ impl Grid {
         self.wake_cell(cx, cy);
     }
 
-    /// Gorące jądro zapłonu w gazie przy świecy: gaz doprowadzony do
-    /// 1500 K (energia liczona z jego pojemności cieplnej) i oznaczony jako
-    /// zapalony.
+    /// Hot ignition kernel in the gas by the plug: the gas is brought to 1500 K
+    /// (energy computed from its heat capacity) and marked as ignited.
     pub fn fire_spark(&mut self, x: usize, y: usize) {
         const KERNEL_T: f32 = 1500.0;
         let (xi, yi) = (x as isize, y as isize);
@@ -368,7 +366,7 @@ impl Grid {
             }
             let t = self.temperature[n];
             if t < KERNEL_T {
-                // Dokładnie: E(1500 K) − E(T) (c_v rośnie z temperaturą).
+                // Exactly: E(1500 K) − E(T) (c_v rises with temperature).
                 let de = species::internal_energy(&self.gas[n], KERNEL_T as f64)
                     - species::internal_energy(&self.gas[n], t as f64);
                 self.add_gas_energy(n, de * combustion::CELL_VOLUME_M3 as f64);
@@ -378,10 +376,10 @@ impl Grid {
         }
     }
 
-    /// Dawka wtrysku na ten krok [kg]: część dawki na cykl proporcjonalna do
-    /// kąta, o jaki wał obrócił się w kroku, względem szerokości okna kąta
-    /// reguły — w sumie na całe okno dokładnie `dose_g`, niezależnie od
-    /// obrotów. Reguła bez okna kąta wału: dawka rozłożona na 0,1 s.
+    /// Injection dose for this step [kg]: the part of the per-cycle dose
+    /// proportional to the angle the shaft turned in the step relative to the width
+    /// of the rule's angle window; over the whole window exactly `dose_g`,
+    /// regardless of rpm. A rule without a crank angle window: dose spread over 0.1 s.
     fn dose_this_step(&self, rule: &AutomationRule, dose_g: f32, dt: f32) -> Option<f64> {
         let dose = dose_g as f64 * 1e-3;
         if let (Sensor::BodyAngle { body, period_deg }, ThresholdMode::Window { from, to }) = (rule.sensor, rule.mode) {
@@ -395,8 +393,8 @@ impl Grid {
         Some(dose * (dt / 0.1).min(1.0) as f64)
     }
 
-    /// Wtrysk: paliwo ciekłe z sąsiedniej komórki → krople w sąsiednim gazie.
-    /// `cap` — najwięcej paliwa w tym kroku [kg] (dawka; None — tylko dysza).
+    /// Injection: liquid fuel from the adjacent cell → droplets in the adjacent gas.
+    /// `cap`: most fuel this step [kg] (the dose; None: nozzle only).
     fn inject_fuel(&mut self, x: usize, y: usize, nozzle_area_mm2: f32, rail_pressure_bar: f32, dt: f32, cap: Option<f64>) {
         const DISCHARGE_COEFFICIENT: f64 = 0.7;
         let (xi, yi) = (x as isize, y as isize);
@@ -413,8 +411,8 @@ impl Grid {
             }
         }
         let Some((s, sdx, sdy)) = supply else { return };
-        // Dysza po przeciwnej stronie niż zasilanie, a jeśli tam nie ma
-        // gazu — dowolny gazowy sąsiad.
+        // Nozzle on the side opposite the supply, and if there is no gas there, any
+        // gaseous neighbour.
         let mut candidates = vec![(-sdx, -sdy)];
         candidates.extend([(-1, 0), (1, 0), (0, -1), (0, 1)]);
         for (dx, dy) in candidates {
@@ -433,7 +431,7 @@ impl Grid {
         let rho_l = properties(fuel).density as f64;
         let dp = rail_pressure_bar as f64 * 1.0e5 - self.cell_gas_pressure(t);
         if dp <= 0.0 {
-            return; // przeciwciśnienie w cylindrze wyższe niż ciśnienie wtrysku
+            return; // back pressure in the cylinder higher than the injection pressure
         }
         let area = nozzle_area_mm2 as f64 * 1.0e-6;
         let mdot = DISCHARGE_COEFFICIENT * area * (2.0 * rho_l * dp).sqrt();

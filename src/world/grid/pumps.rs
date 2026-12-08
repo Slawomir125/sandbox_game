@@ -1,18 +1,18 @@
-//! Pompy: przetłaczanie gazu i cieczy.
+//! Pumps: moving gas and liquid.
 
 use super::*;
 
 impl Grid {
     // ---------------------------------------------------------------
-    // Pompa — aktywny blok wstrzykujący prędkość do sąsiednich gas/cieczy
+    // Pump: an active block injecting velocity into neighbouring gas/liquid
     // ---------------------------------------------------------------
 
     pub fn step_pumps(&mut self) {
-        // Prędkość gazu wstrzykiwana przez pompę co tick.
-        // 30 m/s > próg dampingu (DAMPING=0.97 → prędkość terminalna = 30/(60·0.03) = 16.7 m/s)
-        // Wystarczy do utrzymania stałego przepływu nawet przy oporze ścian.
+        // Gas velocity injected by the pump every tick.
+        // 30 m/s > damping threshold (DAMPING=0.97 → terminal velocity = 30/(60·0.03) = 16.7 m/s)
+        // Enough to keep a steady flow even against wall resistance.
         const PUMP_GAS_V: f32 = 30.0;
-        /// Ułamek gazu przenoszony z wlotu na wylot co tick (sprężanie).
+        /// Fraction of gas moved from inlet to outlet every tick (compression).
         const PUMP_GAS_FRACTION_PER_TICK: f32 = 0.05;
 
         for y in 0..self.height {
@@ -29,8 +29,8 @@ impl Grid {
                 };
                 let (xi, yi) = (x as isize, y as isize);
 
-                // Aplikuj prędkość do WSZYSTKICH sąsiednich komórek gazu (nie tylko
-                // tych w kierunku pompy) — ciśnienie rozchodzi się we wszystkich kierunkach.
+                // Apply velocity to ALL neighbouring gas cells (not only those in the pump
+                // direction): pressure spreads in every direction.
                 for (nx, ny) in [(xi-1,yi),(xi+1,yi),(xi,yi-1),(xi,yi+1)] {
                     if nx < 0 || ny < 0 || nx as usize >= self.width || ny as usize >= self.height { continue; }
                     let n_i = self.idx(nx as usize, ny as usize);
@@ -39,12 +39,11 @@ impl Grid {
                     }
                 }
 
-                // Realne sprężanie: pompa przenosi MOLE z komórki za sobą
-                // (zasysanie) do komórki przed sobą (tłoczenie), nie tylko
-                // nadaje prędkość. To jest to, co pozwala zbudować rzeczywiste
-                // nadciśnienie w zamkniętym zbiorniku — a pompująca w drugą
-                // stronę (zasysanie z zamkniętej komory) działa jako lokalna
-                // pompa próżniowa, obniżając tam ciśnienie i punkt wrzenia.
+                // Real compression: the pump moves MOLES from the cell behind it (suction)
+                // to the cell in front of it (delivery), not just velocity. This is what lets
+                // it build real overpressure in a closed tank, and one pumping the other way
+                // (sucking from a closed chamber) acts as a local vacuum pump, lowering the
+                // pressure and the boiling point there.
                 let (intake_x, intake_y) = (xi - ddx, yi - ddy);
                 let (outlet_x, outlet_y) = (xi + ddx, yi + ddy);
                 let in_bounds = |x: isize, y: isize| {
@@ -60,8 +59,8 @@ impl Grid {
                     }
                 }
 
-                // Dla cieczy: bezpośrednie przepychanie CA — jeśli komórka w kierunku
-                // pompy to ciecz, przesuń ją dalej (1 krok CA per tick).
+                // For liquid: direct CA push. If the cell in the pump direction is liquid,
+                // move it further (1 CA step per tick).
                 let nx_pump = xi + ddx;
                 let ny_pump = yi + ddy;
                 if nx_pump >= 0 && ny_pump >= 0 && (nx_pump as usize) < self.width && (ny_pump as usize) < self.height {
@@ -82,7 +81,7 @@ impl Grid {
         }
     }
 
-    /// Ustaw kierunek pompy albo zaworu zwrotnego (0=prawo 1=lewo 2=dół 3=góra).
+    /// Set the direction of a pump or check valve (0=right 1=left 2=down 3=up).
     pub fn set_pump_direction(&mut self, x: usize, y: usize, dir: u8) {
         if matches!(self.material_at(x, y), Material::Pump | Material::CheckValve | Material::CheckValveOpen) {
             self.wake_cell(x, y);

@@ -1,11 +1,12 @@
-//! Model spalania paliw stałych/ciekłych z tlenem z gazu (specyfikacja,
-//! sekcja 6). Tlen pobierany z gatunku O₂ sąsiednich komórek gazu, produkty
-//! (CO₂ + H₂O) oddawane z powrotem jako masa gazu — bilans masy zamknięty.
+//! Combustion model of solid/liquid fuels with oxygen from the gas
+//! (specification, section 6). Oxygen is taken from the O₂ species of
+//! neighbouring gas cells, products (CO₂ + H₂O) are returned as gas mass, so
+//! the mass balance is closed.
 
-/// Objętość jednej komórki, przyjęta jako sześcian o boku CELL_SIZE_M — to
-/// jedyny sposób, żeby nadać bezwzględny sens masie paliwa/tlenu w symulacji
-/// 2D (przy czystej dyfuzji temperatury głębia się skracała z równania i nie
-/// była potrzebna; tutaj, przy bilansie masy, już jest).
+/// Volume of one cell, taken as a cube of side CELL_SIZE_M. This is the only way
+/// to give fuel/oxygen mass an absolute meaning in a 2D simulation (with pure
+/// temperature diffusion the depth cancelled out of the equation and was not
+/// needed; here, with a mass balance, it is).
 pub const CELL_VOLUME_M3: f32 = {
     let s = super::heat::CELL_SIZE_M;
     s * s * s
@@ -13,9 +14,9 @@ pub const CELL_VOLUME_M3: f32 = {
 
 use crate::materials::Material;
 
-/// Udział masowy CO₂ w produktach spalania (reszta to H₂O), ze stechiometrii:
-/// celuloza C₆H₁₀O₅ + 6O₂ → 6CO₂ + 5H₂O (264:90), izooktan C₈H₁₈ → 8CO₂ +
-/// 9H₂O (352:162), węgiel C → CO₂, polietylen (CH₂)ₙ → CO₂ + H₂O (44:18).
+/// Mass fraction of CO₂ in the combustion products (the rest is H₂O), from
+/// stoichiometry: cellulose C₆H₁₀O₅ + 6O₂ → 6CO₂ + 5H₂O (264:90), isooctane
+/// C₈H₁₈ → 8CO₂ + 9H₂O (352:162), carbon C → CO₂, polyethylene (CH₂)ₙ → CO₂ + H₂O (44:18).
 pub fn co2_mass_fraction_of_products(fuel: Material) -> f32 {
     match fuel {
         Material::Wood => 264.0 / 354.0,
@@ -26,11 +27,10 @@ pub fn co2_mass_fraction_of_products(fuel: Material) -> f32 {
     }
 }
 
-/// Uzysk sadzy [kg/kg paliwa] przy spalaniu paliw stałych w płomieniu
-/// dyfuzyjnym (rzędy wielkości z tablic SFPE: drewno ~0,015, polietylen
-/// ~0,06; węgiel drzewny/kamienny pali się prawie bez dymu). Sadza czyni
-/// płomień świecącym — to ona promieniuje (emisyjność gazu) — i dopala się
-/// w gorącym gazie z tlenem.
+/// Soot yield [kg/kg of fuel] when solid fuels burn in a diffusion flame
+/// (orders of magnitude from SFPE tables: wood ~0.015, polyethylene ~0.06;
+/// charcoal/coal burns almost smokeless). Soot makes the flame luminous (it is
+/// what radiates: gas emissivity) and it burns out in hot gas with oxygen.
 pub fn soot_yield_of_solid(fuel: Material) -> f32 {
     match fuel {
         Material::Wood => 0.015,
@@ -40,26 +40,26 @@ pub fn soot_yield_of_solid(fuel: Material) -> f32 {
     }
 }
 
-/// Promień (w komórkach), z jakiego płonąca komórka "zasysa" tlen —
-/// poprzednio tylko 1 (bezpośredni sąsiad). Realny płomień pobiera powietrze
-/// z obszaru wokół siebie (entrainment), nie z pojedynczego punktu kontaktu;
-/// przy promieniu 1 gęsty, pionowy słup gorącego/zubożonego w tlen gazu nad
-/// paliwem potrafił otoczyć WSZYSTKICH 4 bezpośrednich sąsiadów jednocześnie,
-/// dusząc płomień mimo świeżego powietrza tuż obok (2 komórki dalej).
+/// Radius (in cells) from which a burning cell "draws" oxygen; previously only 1
+/// (the direct neighbour). A real flame takes air from the area around it
+/// (entrainment), not from a single contact point; with radius 1 a dense,
+/// vertical column of hot, oxygen-depleted gas above the fuel could surround ALL
+/// 4 direct neighbours at once, choking the flame despite fresh air right next
+/// to it (2 cells away).
 pub const O2_INTAKE_RADIUS_CELLS: i32 = 2;
 
-/// Płomień gaśnie poniżej ok. 70% stężenia otoczenia — realne płomienie gasną
-/// zwykle w okolicach 15% O2 objętościowo, przy 21% otoczenia to ~71%.
+/// The flame goes out below about 70% of the ambient concentration: real flames
+/// usually die around 15% O2 by volume, which at 21% ambient is ~71%.
 pub const OXYGEN_EXTINGUISH_FRACTION: f32 = 0.7;
 
-/// Udział ciepła spalania paliwa stałego/ciekłego oddawany do gazu (płomień
-/// nad powierzchnią). Reszta grzeje samo paliwo. Rząd wielkości z bilansów
-/// pożarów: ~2/3 energii unosi konwekcja, ~1/3 to promieniowanie i
-/// przewodzenie z powrotem do paliwa.
+/// Fraction of the heat of solid/liquid fuel combustion given to the gas (the
+/// flame above the surface). The rest heats the fuel itself. Order of magnitude
+/// from fire energy balances: ~2/3 of the energy is carried away by convection,
+/// ~1/3 is radiation and conduction back into the fuel.
 pub const FLAME_HEAT_FRACTION_TO_GAS: f32 = 0.7;
 
-/// Najszybszy czas, w jakim może spłonąć jedna komórka drewna PRZY NIEOGRANICZONYM
-/// tlenie — ograniczenie kinetyczne reakcji, niezależne od dostępności utleniacza.
+/// The fastest time in which one cell of wood can burn WITH UNLIMITED oxygen:
+/// the kinetic limit of the reaction, independent of oxidiser availability.
 pub const KINETIC_MAX_BURN_SECONDS: f32 = 5.0;
 
 // ── Spalanie w fazie gazowej (opary paliw) ───────────────────────────────
@@ -70,8 +70,8 @@ use super::species::Species;
 #[derive(Clone, Copy, Debug)]
 pub struct GasFuel {
     pub vapor: Species,
-    /// Kinetyka globalna Westbrook & Dryer (1981):
-    /// ω [mol/(cm³·s)] = A·exp(−Eₐ/RT)·[F]ᵃ·[O₂]ᵇ, stężenia w mol/cm³.
+    /// Westbrook & Dryer (1981) global kinetics:
+    /// ω [mol/(cm³·s)] = A·exp(−Eₐ/RT)·[F]ᵃ·[O₂]ᵇ, concentrations in mol/cm³.
     pub wd_a: f64,
     pub wd_ea_j_mol: f64,
     pub wd_fuel_exp: f64,
@@ -80,24 +80,24 @@ pub struct GasFuel {
     pub o2_per_kg: f64,
     pub co2_per_kg: f64,
     pub h2o_per_kg: f64,
-    /// Wartość opałowa dolna [J/kg] (H₂O jako para).
+    /// Lower heating value [J/kg] (H₂O as vapour).
     pub lhv: f64,
-    /// Udział masy paliwa przechodzący w sadzę (zamiast CO₂).
+    /// Fraction of fuel mass turning into soot (instead of CO₂).
     pub soot_yield: f64,
     pub ignition_delay: IgnitionDelay,
 }
 
-/// Korelacja opóźnienia samozapłonu τ(p, T) do całki Livengooda–Wu.
+/// Auto-ignition delay correlation τ(p, T) for the Livengood–Wu integral.
 #[derive(Clone, Copy, Debug)]
 pub enum IgnitionDelay {
     /// Douaud & Eyzat (1978), benzyny: τ[s] = 0.01768·(ON/100)^3.402·p[atm]^−1.7·exp(3800/T).
     DouaudEyzat { octane: f64 },
-    /// Wolfer (1938), olej napędowy: τ[s] = 4.4e-4·p[bar]^−1.19·exp(4650/T).
+    /// Wolfer (1938), diesel fuel: τ[s] = 4.4e-4·p[bar]^−1.19·exp(4650/T).
     Wolfer,
 }
 
 impl IgnitionDelay {
-    /// Opóźnienie zapłonu [s] przy ciśnieniu [Pa] i temperaturze [K].
+    /// Ignition delay [s] at pressure [Pa] and temperature [K].
     pub fn tau(&self, pressure_pa: f64, temperature_k: f64) -> f64 {
         match *self {
             IgnitionDelay::DouaudEyzat { octane } => {
@@ -112,7 +112,7 @@ impl IgnitionDelay {
     }
 }
 
-/// Paliwa gazowe: izooktan (benzyna), n-dodekan (olej napędowy), etanol.
+/// Gaseous fuels: isooctane (gasoline), n-dodecane (diesel fuel), ethanol.
 pub const GAS_FUELS: [GasFuel; 3] = [
     // C8H18 + 12.5 O2 → 8 CO2 + 9 H2O
     GasFuel {
@@ -140,14 +140,14 @@ pub const GAS_FUELS: [GasFuel; 3] = [
     },
 ];
 
-/// Poniżej tej temperatury chemia przedzapłonowa jest pomijalna — całka
-/// Livengooda–Wu nie narasta (bez tego mieszanka w temperaturze pokojowej
-/// "zapaliłaby się" po godzinach).
+/// Below this temperature pre-ignition chemistry is negligible and the
+/// Livengood–Wu integral does not grow (without this a mixture at room
+/// temperature would "ignite" after hours).
 pub const AUTOIGNITION_MIN_T_K: f64 = 500.0;
-/// Powyżej tej temperatury reakcja biegnie bez względu na całkę zapłonu
-/// (front płomienia / iskra).
+/// Above this temperature the reaction runs regardless of the ignition integral
+/// (flame front / spark).
 pub const FLAME_REACTION_T_K: f64 = 1000.0;
-/// Ciepło spalania sadzy (węgiel → CO₂) [J/kg].
+/// Heat of combustion of soot (carbon → CO₂) [J/kg].
 pub const SOOT_LHV: f64 = 32.8e6;
 
 #[cfg(test)]
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn diesel_autoignites_much_sooner_than_gasoline_under_compression() {
-        // Typowe warunki końca sprężania: ~40 bar, 850 K.
+        // Typical end-of-compression conditions: ~40 bar, 850 K.
         let (p, t) = (40.0e5, 850.0);
         let tau_g = GAS_FUELS[0].ignition_delay.tau(p, t);
         let tau_d = GAS_FUELS[1].ignition_delay.tau(p, t);

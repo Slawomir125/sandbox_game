@@ -1,58 +1,58 @@
-// Ciśnienie na GPU (f64): równanie stanu p*, ρ i składanie układu
-// ciśnienia — 1:1 z `compute_open_and_thermo` i `assemble_cell` (CPU).
+// Pressure on the GPU (f64): equation of state p*, ρ and pressure system
+// assembly, 1:1 with `compute_open_and_thermo` and `assemble_cell` (CPU).
 
 struct P {
     w: u32,
     h: u32,
     y0: u32,   // wiersze niewiadomych [y0, y1)
     y1: u32,
-    ya: u32,   // wiersze z halo [ya, yb) (równanie stanu)
+    ya: u32,   // rows with halo [ya, yb) (equation of state)
     yb: u32,
     dt: f32,
     dx: f32,
-    bx0: u32,  // prostokąt niewiadomych (poziom 0 PCG): x0, y0, szer., wys.
+    bx0: u32,  // rectangle of unknowns (PCG level 0): x0, y0, width, height
     by0: u32,
     wl: u32,
     hl: u32,
-    qr0: u32,  // zakres poprzedniego rozwiązania (rozgrzewka)
+    qr0: u32,  // range of the previous solution (warm start)
     qr1: u32,
     groups: u32,
-    sealed: u32,  // 1 — brzeg świata jest ścianą (bez atmosfery)
+    sealed: u32,  // 1: the world boundary is a wall (no atmosphere)
 };
 
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> cell: array<vec4<f32>>;   // (φ_stare, φ, otwarta, przetwarzana)
 @group(0) @binding(2) var<storage, read_write> fu: array<f32>;
 @group(0) @binding(3) var<storage, read_write> fv: array<f32>;
-@group(0) @binding(4) var<storage, read> gres: array<f32>;         // AoS [i·13+k]: 12 gatunków, T
-// Gatunki po 4: (M [kg/mol], cp_a, cp_b, cząstka 0/1); [48] = R.
+@group(0) @binding(4) var<storage, read> gres: array<f32>;         // AoS [i·13+k]: 12 species, T
+// Species in fours: (M [kg/mol], cp_a, cp_b, particle 0/1); [48] = R.
 @group(0) @binding(5) var<storage, read> spec: array<f64>;
 @group(0) @binding(6) var<storage, read> pamb: array<f64>;         // atmosfera wierszy −1..=h
 @group(0) @binding(7) var<storage, read_write> pstar: array<f64>;
 @group(0) @binding(8) var<storage, read_write> rho: array<f32>;
-// Układ: [diag | ax | ay | b] po n komórek.
+// System: [diag | ax | ay | b], n cells each.
 @group(0) @binding(9) var<storage, read_write> asm_: array<f64>;
-@group(0) @binding(10) var<storage, read_write> q: array<f64>;      // poprawka (trwała między krokami)
+@group(0) @binding(10) var<storage, read_write> q: array<f64>;      // correction (persists between steps)
 @group(0) @binding(11) var<storage, read_write> r: array<f64>;      // reszta
 @group(0) @binding(12) var<storage, read_write> wt: array<f64>;     // wagi tolerancji
-@group(0) @binding(13) var<storage, read_write> part: array<f64>;   // sumy częściowe redukcji
+@group(0) @binding(13) var<storage, read_write> part: array<f64>;   // partial reduction sums
 // [0] max|b|, [1] max|r| po rozgrzewce, [2] max|r|, [3] tolerancja bazowa,
 // [4] max |r|·wt, [5] skala rozgrzewki Δt/Δt_poprz.
 @group(0) @binding(14) var<storage, read_write> scal: array<f64>;
 @group(0) @binding(15) var<storage, read_write> e: array<f32>;      // prawa strona/wynik PCG (lokalnie)
 @group(0) @binding(16) var<storage, read_write> pcoef: array<vec4<f32>>; // poziom 0 PCG (kx, ky, diag, unk)
-// Wejście transportu na komórkę (p po rozwiązaniu, ν_t) i ν_t z etapu prędkości.
+// Transport input per cell (p after the solve, ν_t) and ν_t from the velocity stage.
 @group(0) @binding(17) var<storage, read_write> aux: array<vec4<f32>>;
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
-// Mianownik członu konwekcyjnego ścianek (≥ 1): [ściany u | ściany v],
-// jak `PressureScratch::f_u/f_v` na CPU.
+// Denominator of the faces' convective term (≥ 1): [u faces | v faces],
+// like `PressureScratch::f_u/f_v` on the CPU.
 @group(0) @binding(19) var<storage, read_write> ffac: array<f32>;
-// PCG w f64 (ciągły, bez rund poprawiania): [s | a] po n (indeks globalny).
+// PCG in f64 (continuous, no refinement rounds): [s | a], n each (global index).
 @group(0) @binding(20) var<storage, read_write> cgv: array<f64>;
 // x poziomu 0 prekondycjonera (wynik V-cyklu w f32, indeks lokalny).
 @group(0) @binding(21) var<storage, read_write> zx: array<f32>;
-// Ścianki sprzed adwekcji [u | v] i ciśnienie rozwiązane w poprzednim kroku
-// (człon konwekcyjny).
+// Faces before advection [u | v] and the pressure solved in the previous step
+// (convective term).
 @group(0) @binding(22) var<storage, read> fprev: array<f32>;
 @group(0) @binding(23) var<storage, read> psol: array<f32>;
 
@@ -66,7 +66,7 @@ const NS: u32 = 12u;
 const PHI_MIN: f32 = 0.05;
 
 fn n_cells() -> u32 { return p.w * p.h; }
-// Brzeg świata przepuszcza gaz (otwarta atmosfera, nie `WorldBoundary::Sealed`).
+// The world boundary lets gas through (open atmosphere, not `WorldBoundary::Sealed`).
 fn edge_open() -> bool { return p.sealed == 0u; }
 fn is_open(x: i32, y: i32) -> bool { return cell[u32(y) * p.w + u32(x)].z > 0.5; }
 fn unknown(x: i32, y: i32) -> bool {
@@ -78,7 +78,7 @@ fn phi_at(x: i32, y: i32) -> f32 {
     return cell[u32(y) * p.w + u32(x)].y;
 }
 
-// Liczba moli gazu (bez cząstek) na m³, jak species::molar_concentration.
+// Moles of gas (excluding particles) per m³, like species::molar_concentration.
 fn molar(i: u32) -> f64 {
     var n = f64(0.0);
     for (var k = 0u; k < NS; k++) {
@@ -125,12 +125,12 @@ fn gamma_of(i: u32) -> f64 {
     return gamma;
 }
 
-// Ściśliwość izentropowa z siecznej przez p* i p_g (`isentropic::compressibility`;
-// potęga w f32 — WGSL nie ma pow dla f64).
+// Isentropic compressibility from the secant through p* and p_g
+// (`isentropic::compressibility`; the power in f32, WGSL has no pow for f64).
 fn compressibility(p_star: f64, p_guess: f64, gamma: f64) -> f64 {
     let ps = max(p_star, f64(1.0));
     let ratio = p_guess / ps;
-    // (NaN nie spełnia żadnego porównania — też styczna.)
+    // (NaN fails every comparison: also the tangent.)
     if (!(ratio >= f64(0.05) && ratio <= f64(20.0)) || abs(ratio - f64(1.0)) <= f64(1e-3)) {
         return f64(1.0) / (gamma * ps);
     }
@@ -138,11 +138,11 @@ fn compressibility(p_star: f64, p_guess: f64, gamma: f64) -> f64 {
     return (f64(v) - f64(1.0)) / (ps - p_guess);
 }
 
-// Komórka bez bryły w tym kroku (φ = φ_old = 1) — `Grid::body_free`.
+// A cell with no body this step (φ = φ_old = 1), `Grid::body_free`.
 fn body_free(i: u32) -> bool { return cell[i].x >= 1.0 && cell[i].y >= 1.0; }
 
-// Stan po izentropowym rozprężeniu od p* do p (`isentropic::Expansion`):
-// (czynnik gęstości, czynnik energii).
+// State after isentropic expansion from p* to p (`isentropic::Expansion`):
+// (density factor, energy factor).
 fn expansion(i: u32) -> vec2<f32> {
     if (!unk_i(i) || !body_free(i) || pstar[i] <= f64(0.0)) { return vec2<f32>(1.0, 1.0); }
     let r = clamp(f32(p_new(i) / pstar[i]), 0.25, 4.0);
@@ -178,8 +178,9 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p_c = pstar[i];
     let phi = cell[i].y;
     let gamma = gamma_of(i);
-    // Ściśliwość: sieczna przez p* i ciśnienie z poprzedniego rozwiązania
-    // (psol = `pressure_solved`, jak na CPU); przy bryle — styczna w p*.
+    // Compressibility: secant through p* and the pressure from the previous
+    // solution (psol = `pressure_solved`, as on the CPU); next to a body, the
+    // tangent at p*.
     var p_guess = p_c;
     if (body_free(i)) { p_guess = f64(psol[i]); }
     var diag = f64(phi) * compressibility(p_c, p_guess, gamma) / dtd;
@@ -194,7 +195,7 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
     let divf = ar * fu[iu_l + 1u] - al * fu[iu_l] + ad * fv[iv_u + p.w] - au * fv[iv_u];
     let div = f64(divf) / dx;
     var bb = -div - f64(phi - cell[i].x) / dtd;
-    // Ścianki: lewa, prawa, górna, dolna (kolejność jak na CPU).
+    // Faces: left, right, top, bottom (same order as on the CPU).
     let nu_f = (p.w + 1u) * p.h;
     for (var dir = 0; dir < 4; dir++) {
         var nx = x;
@@ -206,10 +207,10 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (dir == 2) { ny = y - 1; ap = au; fi = nu_f + iv_u; }
         if (dir == 3) { ny = y + 1; ap = ad; fi = nu_f + iv_u + p.w; }
         let outside = nx < 0 || nx >= w || ny < 0 || ny >= h;
-        // Ścianka otwarta: obie strony gazem (brzeg świata — strona wewnętrzna).
+        // Open face: gas on both sides (world boundary: the inner side).
         var face_open = false;
         if (outside) { face_open = edge_open(); } else { face_open = is_open(nx, ny); }
-        // (komórka i jest niewiadomą ⇒ otwarta)
+        // (cell i is an unknown ⇒ open)
         if (!face_open) { continue; }
         var rf = 1.0;
         if (outside) { rf = rho[i]; } else { rf = face_rho2(true, i, true, u32(ny) * p.w + u32(nx)); }
@@ -239,11 +240,11 @@ fn assemble(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 
-// ── Rozwiązanie: rozgrzewka, tolerancje, poziom 0 PCG, rundy poprawiania ──
+// ── Solve: warm start, tolerances, PCG level 0, refinement rounds ──
 fn in_rows(i: u32) -> bool { let y = i / p.w; return y >= p.y0 && y < p.y1; }
 fn unk_i(i: u32) -> bool { return unknown(i32(i % p.w), i32(i / p.w)); }
 
-// (A·src)_i jak `fluid.rs::matvec` (sąsiedzi w wierszach [y0, y1)).
+// (A·src)_i like `fluid.rs::matvec` (neighbours in rows [y0, y1)).
 fn a_times_q(i: u32) -> f64 {
     let n = n_cells();
     let x = i % p.w;
@@ -326,7 +327,7 @@ fn fin2(@builtin(local_invocation_id) lid: vec3<u32>) { reduce_final(lid.x, 2u);
 @compute @workgroup_size(256)
 fn fin4(@builtin(local_invocation_id) lid: vec3<u32>) { reduce_final(lid.x, 4u); }
 
-// Rozgrzewka pogarszająca resztę odrzucona: r = b, q = 0.
+// A warm start that worsens the residual is rejected: r = b, q = 0.
 @compute @workgroup_size(256)
 fn warm_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -337,7 +338,7 @@ fn warm_select(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// Wagi: 1/max(tolerancja, 1e-6·|b_i| tylko w pełnych komórkach).
+// Weights: 1/max(tolerance, 1e-6·|b_i| only in full cells).
 @compute @workgroup_size(256)
 fn weights(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -352,8 +353,8 @@ fn weights(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 fn global_of(k: u32) -> u32 { return (p.by0 + k / p.wl) * p.w + p.bx0 + k % p.wl; }
 
-// Poziom 0 PCG z układu (jak w `solve_pressure`): sprzężenia wewnątrz
-// prostokąta, człon własny = diag − Σ sprzężeń do niewiadomych.
+// PCG level 0 from the system (as in `solve_pressure`): couplings inside the
+// rectangle, self term = diag − Σ couplings to unknowns.
 @compute @workgroup_size(256)
 fn fill_level0(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -386,7 +387,7 @@ fn r_to_e(@builtin(global_invocation_id) gid: vec3<u32>) {
     e[k] = f32(r[global_of(k)]);
 }
 
-// q += e, r −= A·e (e zerowe poza prostokątem; wiersze jak w matvec).
+// q += e, r −= A·e (e is zero outside the rectangle; rows as in matvec).
 @compute @workgroup_size(256)
 fn update_rq(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -409,7 +410,7 @@ fn update_rq(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 
-// ── Korekcja prędkości i wejście transportu ───────────────────────────────
+// ── Velocity correction and transport input ──────────────────────────────
 fn p_new(i: u32) -> f64 {
     if (unk_i(i)) { return pstar[i] + q[i]; }
     return pstar[i];
@@ -424,9 +425,9 @@ fn rho_face(oa: bool, ia: u32, ob: bool, ib: u32) -> f32 {
 
 fn act_cell(x: i32, y: i32) -> bool { return cell[u32(y) * p.w + u32(x)].w > 0.5; }
 
-// u = u* − Δt/(ρ·f·Δx)·(p_prawa − p_lewa) na ściankach aktywnych i otwartych
-// (jak `correct_face_velocities`); przy okazji max |u| po korekcji (CFL
-// transportu) do scal[6].
+// u = u* − Δt/(ρ·f·Δx)·(p_right − p_left) on active and open faces (like
+// `correct_face_velocities`); along the way max |u| after the correction
+// (transport CFL) into scal[6].
 @compute @workgroup_size(256)
 fn correct_faces(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let idx = gid.x;
@@ -500,7 +501,7 @@ fn fin6(@builtin(local_invocation_id) lid: vec3<u32>) {
     if (lid.x == 0u) { scal[6] = red[0]; }
 }
 
-// Wejście transportu: (p po rozwiązaniu, ν_t, czynniki rozprężenia).
+// Transport input: (p after the solve, ν_t, expansion factors).
 @compute @workgroup_size(256)
 fn fill_aux(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -509,16 +510,17 @@ fn fill_aux(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 
-// ── PCG w f64 z prekondycjonerem MG w f32 ─────────────────────────────────
-// Wektory q, r, s, a w f64 i macierz f64 (`asm_`), V-cykl (gpu_pcg) w f32:
-// jeden przebieg CG do tolerancji, bez restartów rund poprawiania (te
-// traciły ~1/3 iteracji: restart Krylowa i błąd macierzy w f32).
+// ── PCG in f64 with an f32 MG preconditioner ─────────────────────────────
+// Vectors q, r, s, a in f64 and the f64 matrix (`asm_`), V-cycle (gpu_pcg) in
+// f32: one CG run to tolerance, no refinement round restarts (those lost ~1/3
+// of the iterations: Krylov restart and the f32 matrix error).
 const S_RZ: u32 = 9u;
 
 fn nl_cells() -> u32 { return p.wl * p.hl; }
 fn l_groups() -> u32 { return (nl_cells() + WG - 1u) / WG; }
-// Sumy częściowe CG leżą za obszarem redukcji max (red_wr pisze part[0..groups)
-// na końcu rundy — sumy r·z muszą przetrwać do następnej rundy).
+// CG partial sums sit past the max reduction area (red_wr writes
+// part[0..groups) at the end of a round; the r·z sums must survive to the next
+// round).
 fn cgp() -> u32 { return p.groups; }
 
 fn reduce_part_sum(lid: u32, wid: u32, v: f64) {
@@ -548,7 +550,7 @@ fn z_at(k: u32, i: u32) -> f64 {
     return f64(zx[k]);
 }
 
-// Wejście V-cyklu: b₀ = r (f32), x₀ = 0.
+// V-cycle input: b₀ = r (f32), x₀ = 0.
 @compute @workgroup_size(256)
 fn cg_start(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -558,8 +560,8 @@ fn cg_start(@builtin(global_invocation_id) gid: vec3<u32>) {
     zx[k] = 0.0;
 }
 
-// Sumy częściowe r·z i r·z_stare (elastyczny CG: prekondycjoner w f32 nie
-// jest dokładnie symetryczny, β Polaka–Ribière'a znosi utratę sprzężenia).
+// Partial sums r·z and r·z_old (flexible CG: the f32 preconditioner is not
+// exactly symmetric, the Polak–Ribière β cancels the loss of conjugacy).
 @compute @workgroup_size(256)
 fn cg_zr_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let k = gid.x;
@@ -597,7 +599,7 @@ fn cg_init_s(@builtin(global_invocation_id) gid: vec3<u32>) {
     cgv[2u * n_cells() + i] = z_at(k, i);
 }
 
-// a = A·s (sąsiedzi w prostokącie i wierszach niewiadomych), suma s·a.
+// a = A·s (neighbours in the rectangle and rows of unknowns), sum s·a.
 @compute @workgroup_size(256)
 fn cg_matvec_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let k = gid.x;
@@ -623,10 +625,10 @@ fn cg_matvec_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_i
     reduce_part_sum(lid.x, cgp() + 2u * l_groups() + wid.x, dotv);
 }
 
-// q += α s, r −= α a; wejście V-cyklu z nowej reszty. Sumy końcowe (r·z
-// z poprzedniego cg_zr_dot, s·a z cg_matvec_dot) liczy każda grupa sama z
-// sum częściowych — bez osobnych dyspozycji; grupa 0 zapisuje r·z dla
-// cg_update_s (β).
+// q += α s, r −= α a; V-cycle input from the new residual. Each group computes
+// the final sums (r·z from the previous cg_zr_dot, s·a from cg_matvec_dot) by
+// itself from the partial sums, with no separate dispatches; group 0 stores r·z
+// for cg_update_s (β).
 @compute @workgroup_size(256)
 fn cg_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let rz = reduce_final_sum_at(lid.x, cgp());
@@ -648,8 +650,8 @@ fn cg_update(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoc
     zx[k] = 0.0;
 }
 
-// s = z + β s (β Polaka–Ribière'a: r·z nowe i r·z_stare z sum częściowych
-// cg_zr_dot, r·z poprzednie zapisane przez cg_update).
+// s = z + β s (Polak–Ribière β: new r·z and r·z_old from cg_zr_dot partial
+// sums, the previous r·z stored by cg_update).
 @compute @workgroup_size(256)
 fn cg_update_s(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let rz_new = reduce_final_sum_at(lid.x, cgp());
@@ -667,8 +669,8 @@ fn cg_update_s(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_inv
 }
 
 
-// ── Człon konwekcyjny ścianek (1:1 z `convective_face` na CPU) ────────────
-// Wynik: u*' w fu/fv i mianowniki f w ffac (1 poza ściankami liczonymi).
+// ── Convective term of the faces (1:1 with `convective_face` on the CPU) ──
+// Result: u*' in fu/fv and denominators f in ffac (1 outside computed faces).
 fn og_at(x: i32, y: i32) -> bool {
     if (x < 0 || y < 0 || x >= i32(p.w) || y >= i32(p.h)) { return false; }
     return cell[u32(y) * p.w + u32(x)].z > 0.5;
@@ -691,7 +693,7 @@ fn v_open(x: i32, y: i32) -> bool {
     if (y == i32(p.h)) { return edge_open() && u; }
     return u && d;
 }
-// Ciśnienie strony ścianki: komórka (indeks ≥ 0) albo atmosfera wiersza.
+// Pressure on a face side: a cell (index ≥ 0) or the row's atmosphere.
 fn p_side(ci: i32, row: i32) -> f64 {
     if (ci >= 0) { return f64(psol[u32(ci)]); }
     return pamb[u32(row + 1)];

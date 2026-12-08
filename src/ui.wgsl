@@ -1,10 +1,10 @@
-// Prosty shader dla UI: kolor wprost z wierzchołka, bez tekstur. Współrzędne
-// wejściowe to już NDC (-1..1) — ui.rs przelicza układ panelu na NDC przed
-// wysłaniem do bufora, więc ten shader nie musi nic skalować.
+// Simple UI shader: colour straight from the vertex, no textures. Input
+// coordinates are already NDC (-1..1): ui.rs converts the panel layout to NDC
+// before filling the buffer, so this shader does not scale anything.
 //
-// Kolory w kodzie UI są w sRGB (tak jak w edytorach grafiki); powierzchnia
-// okna jest sRGB, więc zamieniamy je tu na liniowe — inaczej ciemne tła
-// wychodziłyby wyblakłe.
+// UI colours in code are sRGB (as in image editors); the window surface is
+// sRGB, so they are converted to linear here; otherwise dark backgrounds
+// would come out washed out.
 
 struct VertexInput {
     @location(0) position: vec2<f32>,

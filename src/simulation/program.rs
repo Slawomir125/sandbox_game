@@ -1,23 +1,23 @@
-//! Program automatyki jako tekst: jedna reguła = jedna linia, plus makra,
-//! które z jednej linii generują wiele reguł (cały cylinder, rozrusznik).
-//! Tekst jest tylko innym zapisem tych samych reguł (`AutomationRule`) —
-//! fizyka i wykonanie się nie zmieniają, a gracz może programować silnik
-//! skrótowo zamiast klikać każdy czujnik osobno.
+//! Automation program as text: one rule = one line, plus macros that generate
+//! many rules from one line (a whole cylinder, a starter). The text is just
+//! another notation for the same rules (`AutomationRule`): physics and execution
+//! do not change, and the player can program an engine in shorthand instead of
+//! clicking each sensor separately.
 //!
-//! Składnia (wielkość liter bez znaczenia, czcionka gry nie ma `&` ani `@`):
+//! Syntax (case-insensitive; the game font has no `&` or `@`):
 //!
 //! ```text
-//! [OFF] <warunek> [AND <warunek>] : <siłownik>
+//! [OFF] <condition> [AND <condition>] : <actuator>
 //!
-//! warunek:  <czujnik> <300 | <czujnik> >40 | <czujnik> 700-200 (okno)
-//! czujnik:  ANG720#0  (kąt bryły 0, okres 720°)   RPM#0   X#2   Y#2
-//!           LEN#3 (długość przegubu 3)   TIME   T[x,y] (K)   P[x,y] (bar)
-//!           LVL[x,ygóra,ydół] (0..1)
-//! siłownik: VALVE x,y    SPARK x,y    INJECT x,y [NOZ 4] [RAIL 3] [DOSE 5G]
-//!           HEAT x,y [R1] [3KW]    FAN x,y [R2] [VX 10] [VY 0]
-//!           MOTOR J0 [60RPM] [20000NM]    CLUTCH J1
+//! condition: <sensor> <300 | <sensor> >40 | <sensor> 700-200 (window)
+//! sensor:    ANG720#0  (angle of body 0, period 720°)   RPM#0   X#2   Y#2
+//!            LEN#3 (length of joint 3)   TIME   T[x,y] (K)   P[x,y] (bar)
+//!            LVL[x,ytop,ybottom] (0..1)
+//! actuator:  VALVE x,y    SPARK x,y    INJECT x,y [NOZ 4] [RAIL 3] [DOSE 5G]
+//!            HEAT x,y [R1] [3KW]    FAN x,y [R2] [VX 10] [VY 0]
+//!            MOTOR J0 [60RPM] [20000NM]    CLUTCH J1
 //!
-//! makra:
+//! macros:
 //! CYL OTTO|DIESEL SHAFT 0 [PHASE 270] IN x,y EX x,y INJ x,y [DOSE 5G]
 //!     [NOZ 4] [RAIL 3] [PLUG x,y | GLOW x,y] [MAXRPM 300]
 //! STARTER J0 SHAFT 0 [60RPM] [20000NM] [BELOW 40] [FOR 8]
@@ -25,7 +25,7 @@
 
 use super::automation::{Actuator, AutomationRule, Gate, Sensor, ThresholdMode};
 
-/// Reguła jako linia programu (postać kanoniczna, parsowalna z powrotem).
+/// Rule as a program line (canonical form, parseable back).
 pub fn format_rule(r: &AutomationRule) -> String {
     let mut s = String::new();
     if !r.enabled {
@@ -64,7 +64,7 @@ fn format_sensor(s: &Sensor) -> String {
     }
 }
 
-/// Wartość progu w jednostkach programu (ciśnienie w barach).
+/// Threshold value in program units (pressure in bar).
 fn to_text_units(s: &Sensor, v: f32) -> f32 {
     if matches!(s, Sensor::Pressure { .. }) { v / 1e5 } else { v }
 }
@@ -104,8 +104,8 @@ fn format_actuator(a: &Actuator) -> String {
 
 // ── Parser ─────────────────────────────────────────────────────────────────
 
-/// Linia programu → reguły (makro daje kilka). Błąd: opis po angielsku
-/// wielkimi literami (UI gry).
+/// Program line → rules (a macro yields several). Error: an English description
+/// in capital letters (game UI).
 pub fn parse_line(line: &str) -> Result<Vec<AutomationRule>, String> {
     let line = line.trim().to_ascii_uppercase();
     if line.is_empty() {
@@ -222,13 +222,13 @@ fn parse_cond(s: &str) -> Result<(Sensor, ThresholdMode, f32), String> {
     }
     let (sen, win) = s.rsplit_once(' ').ok_or_else(|| format!("EXPECTED <, > OR A WINDOW FROM-TO: {s}"))?;
     let sensor = parse_sensor(sen)?;
-    // Okno "a-b" (a, b ≥ 0); minus na początku byłby liczbą ujemną.
+    // Window "a-b" (a, b ≥ 0); a leading minus would be a negative number.
     let (a, b) = win.split_once('-').filter(|(a, _)| !a.is_empty()).ok_or_else(|| format!("EXPECTED A WINDOW FROM-TO: {win}"))?;
     let (from, to) = (from_text_units(&sensor, parse_f(a)?), from_text_units(&sensor, parse_f(b)?));
     Ok((sensor, ThresholdMode::Window { from, to }, 0.0))
 }
 
-/// Opcje "KLUCZ wartość" i wartości z jednostką ("5G", "3KW", "R1", "J0").
+/// "KEY value" options and values with a unit ("5G", "3KW", "R1", "J0").
 struct Opts<'a> {
     toks: Vec<&'a str>,
 }
@@ -238,7 +238,7 @@ impl<'a> Opts<'a> {
         Self { toks: s.split_whitespace().collect() }
     }
 
-    /// Wartość po słowie kluczowym ("NOZ 4").
+    /// Value after a keyword ("NOZ 4").
     fn key(&self, k: &str) -> Option<&'a str> {
         self.toks.iter().position(|t| *t == k).and_then(|i| self.toks.get(i + 1).copied())
     }
@@ -251,7 +251,7 @@ impl<'a> Opts<'a> {
         self.key(k).map(parse_xy).transpose()
     }
 
-    /// Token z przyrostkiem jednostki ("5G" → 5), też "DOSE 5 G".
+    /// Token with a unit suffix ("5G" → 5), also "DOSE 5 G".
     fn suffixed(&self, suffix: &str, default: f32) -> Result<f32, String> {
         for (i, t) in self.toks.iter().enumerate() {
             if let Some(v) = t.strip_suffix(suffix) {
@@ -330,10 +330,10 @@ fn win(from: f32, to: f32, phase: f32) -> ThresholdMode {
     ThresholdMode::Window { from: (from + phase).rem_euclid(720.0), to: (to + phase).rem_euclid(720.0) }
 }
 
-/// Makro cylindra czterosuwowego: rozrząd z czujnika kąta wału (okres 720°)
-/// przesunięty o fazę; okna jak w demach (dolot 700–200, wydech 500–20,
-/// wtrysk Otto 10–160 do kanału / Diesel 345–20 do komory, iskra 330–355,
-/// świeca żarowa poniżej 60 obr/min).
+/// Four-stroke cylinder macro: valve timing from the crank angle sensor (period
+/// 720°) shifted by the phase; windows as in the demos (intake 700–200, exhaust
+/// 500–20, Otto injection 10–160 into the port / Diesel 345–20 into the chamber,
+/// spark 330–355, glow plug below 60 rpm).
 fn parse_cyl(line: &str) -> Result<Vec<AutomationRule>, String> {
     let o = Opts::new(line);
     let diesel = match o.toks.get(1).copied() {
@@ -378,8 +378,8 @@ fn parse_cyl(line: &str) -> Result<Vec<AutomationRule>, String> {
     Ok(out)
 }
 
-/// Makro rozrusznika: silnik przegubu wału, gdy obroty < BELOW, tylko przez
-/// pierwsze FOR sekund.
+/// Starter macro: motor on the shaft joint while rpm < BELOW, only for the
+/// first FOR seconds.
 fn parse_starter(line: &str) -> Result<Vec<AutomationRule>, String> {
     let o = Opts::new(line);
     let joint = o.prefixed("J").ok_or("STARTER NEEDS A JOINT, E.G. STARTER J0 SHAFT 0")??;
@@ -403,8 +403,8 @@ mod tests {
         format!("{a:?}") == format!("{b:?}")
     }
 
-    /// Każda reguła demonstracyjnego silnika zapisana jako tekst i wczytana
-    /// z powrotem jest identyczna (round trip).
+    /// Every rule of a demo engine written as text and read back is identical
+    /// (round trip).
     #[test]
     fn demo_engine_rules_round_trip_through_text() {
         for sc in [crate::scenes::engine_otto(), crate::scenes::engine_diesel(), crate::scenes::engine_boxer(), crate::scenes::engine_compressor(), crate::scenes::engine_wankel()] {
@@ -423,13 +423,13 @@ mod tests {
     fn cyl_macro_matches_the_demo_cylinder_rules() {
         let sc = crate::scenes::engine_otto();
         let demo: Vec<String> = sc.grid.automation_rules().iter().skip(1).map(format_rule).collect();
-        // Otto demo: zawory (113,146)/(125,146), wtrysk (112,125), świeca (120,146).
+        // Otto demo: valves (113,146)/(125,146), injector (112,125), plug (120,146).
         let cyl = parse_line(&demo_cyl_line(&sc.grid)).unwrap();
         let ours: Vec<String> = cyl.iter().map(format_rule).collect();
         assert_eq!(ours, demo, "CYL expands to the same rules as the hand-built demo");
     }
 
-    /// Linia CYL zbudowana z siłowników demonstracyjnego silnika Otto.
+    /// CYL line built from the actuators of the Otto demo engine.
     fn demo_cyl_line(g: &crate::world::grid::Grid) -> String {
         let r = g.automation_rules();
         let xy = |a: &Actuator| match *a {

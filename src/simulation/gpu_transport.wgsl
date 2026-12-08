@@ -1,7 +1,7 @@
-// Transport zachowawczy gazu na GPU: jeden podkrok = strumienie MUSCL przez
-// ścianki MAC, ogranicznik dodatniości dawcy, aktualizacja stanu.
-// Q = 13 wielkości na komórkę (12 gatunków + energia).
-// Odwzorowanie 1:1 z `Grid::transport_conserved` (CPU).
+// Conservative gas transport on the GPU: one substep = MUSCL fluxes through
+// MAC faces, donor positivity limiter, state update.
+// Q = 13 quantities per cell (12 species + energy).
+// A 1:1 mapping of `Grid::transport_conserved` (CPU).
 
 const NQ: u32 = 13u;
 const PHI_MIN: f32 = 0.05;
@@ -12,26 +12,26 @@ struct P {
     ys: u32,       // wiersze przetwarzane [ys, ye)
     ye: u32,
     ratio: f32,    // Δt_pod / Δx
-    present: u32,  // maska bitowa obecnych wielkości
-    nu: u32,       // liczba ścianek u = (w+1)·h
-    nv: u32,       // liczba ścianek v = w·(h+1)
-    dt: f32,       // Δt całego kroku (praca ciśnienia, dyfuzja)
-    d_max: f32,    // limit współczynnika dyfuzji (stabilność jawnego kroku)
+    present: u32,  // bit mask of present quantities
+    nu: u32,       // number of u faces = (w+1)·h
+    nv: u32,       // number of v faces = w·(h+1)
+    dt: f32,       // Δt of the whole step (pressure work, diffusion)
+    d_max: f32,    // diffusion coefficient limit (explicit step stability)
     dx: f32,
-    n_dgas: u32,   // liczba zmienionych komórek gazu do wpisania
-    n_dcell: u32,  // liczba zmienionych komórek geometrii
-    vy0: u32,      // etap prędkości: wiersze aktywne [vy0, vy1)
+    n_dgas: u32,   // number of changed gas cells to write
+    n_dcell: u32,  // number of changed geometry cells
+    vy0: u32,      // velocity stage: active rows [vy0, vy1)
     vy1: u32,
-    g: f32,        // grawitacja [m/s²] (dodatnia w dół)
-    n_dtemp: u32,  // komórki ze zmienioną tylko temperaturą (za pełnymi)
-    n_dheat: u32,  // zmienione rekordy przewodzenia ciepła
-    t_amb: f32,    // temperatura otoczenia poza światem [K]
-    sealed: u32,   // 1 — brzeg świata jest ścianą (bez atmosfery)
+    g: f32,        // gravity [m/s²] (positive downwards)
+    n_dtemp: u32,  // cells with only the temperature changed (after the full ones)
+    n_dheat: u32,  // changed heat conduction records
+    t_amb: f32,    // ambient temperature outside the world [K]
+    sealed: u32,   // 1: the world boundary is a wall (no atmosphere)
 };
-// Układ na GPU: składowa-główny (SoA) — src/dst/lim[k·NC + i],
-// flux[k·NF + f] — sąsiednie wątki czytają sąsiednie adresy.
+// Layout on the GPU: component-major (SoA): src/dst/lim[k·NC + i],
+// flux[k·NF + f]; neighbouring threads read neighbouring addresses.
 
-// Na komórkę: (φ_stare, φ, otwarta 0/1, przetwarzana 0/1).
+// Per cell: (φ_old, φ, open 0/1, processed 0/1).
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read_write> cell: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> fu: array<f32>;
@@ -41,32 +41,32 @@ struct P {
 @group(0) @binding(6) var<storage, read_write> dst: array<f32>;
 @group(0) @binding(7) var<storage, read_write> flux: array<f32>;
 @group(0) @binding(8) var<storage, read_write> lim: array<f32>;
-// Gatunki: (a = cp_a − R/M lub cp_a dla cząstek, b = cp_b/2, R/M lub 0, 0).
+// Species: (a = cp_a − R/M or cp_a for particles, b = cp_b/2, R/M or 0, 0).
 @group(0) @binding(9) var<storage, read> spec: array<vec4<f32>, 12>;
-// Na komórkę: (p po rozwiązaniu, lepkość turbulentna ν_t, czynnik gęstości
-// i energii gazu rozprężonego do p — `isentropic::Expansion`).
+// Per cell: (p after the solve, turbulent viscosity ν_t, density and energy
+// factor of the gas expanded to p, `isentropic::Expansion`).
 @group(0) @binding(10) var<storage, read> aux: array<vec4<f32>>;
-// Wynik AoS [i·15 + k]: 12 gatunków, T, p z EOS, p po rozwiązaniu.
+// AoS result [i·15 + k]: 12 species, T, p from EOS, p after the solve.
 @group(0) @binding(11) var<storage, read_write> outb: array<f32>;
-// Gatunki po pracy ciśnienia (SoA), wejście dyfuzji.
+// Species after pressure work (SoA), diffusion input.
 @group(0) @binding(12) var<storage, read_write> gtmp: array<f32>;
-// Stan gazu mieszkający na karcie, AoS [i·13 + k]: 12 gatunków, T.
+// Gas state living on the card, AoS [i·13 + k]: 12 species, T.
 @group(0) @binding(13) var<storage, read_write> gres: array<f32>;
-// Różnice z CPU: gaz [indeks, 13 wartości], geometria [indeks, 4 wartości].
+// Diffs from the CPU: gas [index, 13 values], geometry [index, 4 values].
 @group(0) @binding(14) var<storage, read> dgas: array<f32>;
 @group(0) @binding(15) var<storage, read> dcell: array<f32>;
-// Etap prędkości: pola po adwekcji i lepkość turbulentna na komórkę.
+// Velocity stage: fields after advection and turbulent viscosity per cell.
 @group(0) @binding(16) var<storage, read_write> fu2: array<f32>;
 @group(0) @binding(17) var<storage, read_write> fv2: array<f32>;
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
-// Przewodzenie ciepła: T komórek zamkniętych dla gazu (otwarte — w gres),
-// właściwości (pojemność [J/K], przewodność [W/(m·K)], T wrzenia lub −1,
-// współczynnik wrzenia [W/(m²·K)]); pojemność < 0 — gaz liczony tu.
+// Heat conduction: T of cells closed to gas (open ones: in gres), properties
+// (capacity [J/K], conductivity [W/(m·K)], boiling T or −1, boiling
+// coefficient [W/(m²·K)]); capacity < 0: gas computed here.
 @group(0) @binding(19) var<storage, read_write> tall: array<f32>;
 @group(0) @binding(20) var<storage, read_write> hprop: array<vec4<f32>>;
-// Różnice z CPU: [indeks, T, c, k, wrzenie, htc].
+// Diffs from the CPU: [index, T, c, k, boiling, htc].
 @group(0) @binding(21) var<storage, read> dheat: array<f32>;
-// T po przewodzeniu (wszystkie komórki wierszy; też odczyt CPU).
+// T after conduction (all cells of the rows; also read by the CPU).
 @group(0) @binding(22) var<storage, read_write> tnew: array<f32>;
 
 const NS: u32 = 12u;
@@ -76,10 +76,10 @@ const TURBULENT_SCHMIDT: f32 = 0.7;
 
 const CLOSED: i32 = -1000000;
 
-// Brzeg świata przepuszcza gaz (otwarta atmosfera, nie `WorldBoundary::Sealed`).
+// The world boundary lets gas through (open atmosphere, not `WorldBoundary::Sealed`).
 fn edge_open() -> bool { return p.sealed == 0u; }
 
-// Kod strony: ≥ 0 komórka; CLOSED; inaczej −(wiersz+2) = atmosfera wiersza.
+// Side code: ≥ 0 a cell; CLOSED; otherwise −(row+2) = the row's atmosphere.
 fn side(x: i32, y: i32) -> i32 {
     let w = i32(p.w);
     let h = i32(p.h);
@@ -97,7 +97,7 @@ fn side(x: i32, y: i32) -> i32 {
 
 fn value(code: i32, k: u32) -> f32 {
     if (code >= 0) {
-        // Stan rozprężony do ciśnienia z rozwiązania (w nim gaz wypływa).
+        // State expanded to the solution pressure (the gas flows out in it).
         let c = u32(code);
         let e = select(aux[c].z, aux[c].w, k == NS);
         return src[k * nc() + c] * e / max(cell[c].x, PHI_MIN);
@@ -119,7 +119,7 @@ fn present(k: u32) -> bool {
     return ((p.present >> k) & 1u) == 1u;
 }
 
-// Strumień MUSCL: aa, a | b, bb (kierunek dodatniej prędkości), × apertura.
+// MUSCL flux: aa, a | b, bb (direction of positive velocity), × aperture.
 fn muscl(base: u32, aa: i32, a: i32, b: i32, bb: i32, vel: f32, ap: f32) {
     var donor = a;
     var up = aa;
@@ -251,8 +251,8 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ── Wejście z gęstości i temperatury (E liczone tu, jak na CPU) ──────────
-// Ze stanu na karcie (gres). Komórki zamknięte → zero.
+// ── Input from density and temperature (E computed here, as on the CPU) ──
+// From the state on the card (gres). Closed cells → zero.
 @compute @workgroup_size(256)
 fn load_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -287,7 +287,7 @@ fn vvel(x: i32, y: i32) -> f32 {
     return fv[u32(y) * p.w + u32(x)] * min(phi_at(x, y - 1), phi_at(x, y));
 }
 
-// ── Praca ciśnienia −p·∇·u·Δt, powrót do (ρₖ, T), ciśnienie z EOS ────────
+// ── Pressure work −p·∇·u·Δt, back to (ρₖ, T), pressure from EOS ──────────
 @compute @workgroup_size(256)
 fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -319,7 +319,7 @@ fn finish(@builtin(global_invocation_id) gid: vec3<u32>) {
     outb[i * NO + NS + 2u] = aux[i].x;
 }
 
-// ── Dyfuzja gatunków (gradient udziału, stała T) ─────────────────────────
+// ── Species diffusion (fraction gradient, constant T) ───────────────────
 fn open_rows(x: i32, y: i32) -> bool {
     if (x < 0 || y < 0 || x >= i32(p.w) || y >= i32(p.h)) { return false; }
     if (u32(y) < p.ys || u32(y) >= p.ye) { return false; }
@@ -336,13 +336,13 @@ fn diff_of(i: u32) -> f32 {
     return min(MOLECULAR_DIFFUSIVITY + aux[i].y / TURBULENT_SCHMIDT, p.d_max);
 }
 
-// Strumień gatunku k przez ściankę a→b (dodatni a→b).
+// Flux of species k through face a→b (positive a→b).
 fn dflux(a: u32, b: u32, k: u32) -> f32 {
     let ra = rho_of(a);
     let rb = rho_of(b);
     if (ra <= 0.0 || rb <= 0.0) { return 0.0; }
     let d = 0.5 * (diff_of(a) + diff_of(b)) * min(cell[a].y, cell[b].y);
-    let rho_f = min(ra, rb); // dodatniość bez obcinania (jak na CPU)
+    let rho_f = min(ra, rb); // positivity without clipping (as on the CPU)
     return -rho_f * d * (gtmp[k * nc() + b] / rb - gtmp[k * nc() + a] / ra) / p.dx;
 }
 
@@ -369,7 +369,7 @@ fn diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 
-// ── Wpisanie różnic z CPU ──────────────────────────────────────────────
+// ── Writing diffs from the CPU ─────────────────────────────────────────
 @compute @workgroup_size(256)
 fn scatter_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -379,7 +379,7 @@ fn scatter_gas(@builtin(global_invocation_id) gid: vec3<u32>) {
         for (var j = 0u; j < NQ; j++) { gres[i * NQ + j] = dgas[base + 1u + j]; }
         return;
     }
-    // Rekordy (indeks, T) za pełnymi.
+    // Records (index, T) after the full ones.
     let t = k - p.n_dgas;
     if (t >= p.n_dtemp) { return; }
     let base = p.n_dgas * (NQ + 1u) + 2u * t;
@@ -396,8 +396,8 @@ fn scatter_cell(@builtin(global_invocation_id) gid: vec3<u32>) {
     cell[i] = vec4<f32>(dcell[base + 1u], dcell[base + 2u], dcell[base + 3u], dcell[base + 4u]);
 }
 
-// Wynik kroku zostaje na karcie jako stan wejściowy następnego (komórki
-// otwarte w wierszach — te same, które CPU zapisuje u siebie).
+// The step result stays on the card as the next step's input state (open cells
+// in the rows: the same ones the CPU stores on its side).
 @compute @workgroup_size(256)
 fn store_back(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -409,8 +409,8 @@ fn store_back(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 
-// ── Etap prędkości: adwekcja ścianek, lepkość + grawitacja, ścianki ────────
-// 1:1 z `advect_face_velocities`, `apply_gravity_and_viscosity` i
+// ── Velocity stage: face advection, viscosity + gravity, faces ──────────
+// 1:1 with `advect_face_velocities`, `apply_gravity_and_viscosity` and
 // `enforce_wall_faces` (CPU).
 const SMAGORINSKY_CS: f32 = 0.17;
 const AIR_KINEMATIC_VISCOSITY: f32 = 1.5e-5;
@@ -468,7 +468,7 @@ fn sample_v(px: f32, py: f32) -> f32 {
     return bilerp(fv[y0 * w + x0], fv[y0 * w + x1], fv[y1 * w + x0], fv[y1 * w + x1], tx, ty);
 }
 
-// Ślad wstecz RK2 (punkt środkowy) dla każdej ścianki; fu/fv → fu2/fv2.
+// RK2 backtrace (midpoint) for each face; fu/fv → fu2/fv2.
 @compute @workgroup_size(256)
 fn advect_faces(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -507,7 +507,7 @@ fn advect_faces(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn cu2(x: u32, y: u32) -> f32 { return 0.5 * (fu2[y * (p.w + 1u) + x] + fu2[y * (p.w + 1u) + x + 1u]); }
 fn cv2(x: u32, y: u32) -> f32 { return 0.5 * (fv2[y * p.w + x] + fv2[(y + 1u) * p.w + x]); }
 
-// Lepkość turbulentna Smagorinsky'ego (z pól po adwekcji), wiersze
+// Smagorinsky turbulent viscosity (from the fields after advection), rows
 // [vy0−1, vy1+1).
 @compute @workgroup_size(256)
 fn nu_smag(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -535,8 +535,8 @@ fn nu_smag(@builtin(global_invocation_id) gid: vec3<u32>) {
     nut[i] = l * l * sqrt(s2);
 }
 
-// Lepkość (+ grawitacja dla v) z fu2/fv2 do fu/fv; zamknięte aktywne
-// ścianki = 0 (enforce_wall_faces).
+// Viscosity (+ gravity for v) from fu2/fv2 into fu/fv; closed active faces = 0
+// (enforce_wall_faces).
 @compute @workgroup_size(256)
 fn visc_walls(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -588,8 +588,8 @@ fn visc_walls(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 
-// ── Przewodzenie ciepła (1:1 z `Grid::diffuse_temperature`) ───────────────
-// Po transporcie: krok przewodzenia następnego podkroku na stanie z karty.
+// ── Heat conduction (1:1 with `Grid::diffuse_temperature`) ──────────────
+// After transport: the next substep's conduction step on the state from the card.
 const TURBULENT_PRANDTL: f32 = 0.85;
 
 @compute @workgroup_size(256)
@@ -606,18 +606,18 @@ fn air_conductivity(t: f32) -> f32 {
     return 0.0257 * pow(max(t, 50.0) / 293.15, 0.8);
 }
 
-// T wejściowe: komórka otwarta z rekordem T < 0 — ze stanu gazu po
-// transporcie; reszta (zamknięte, otwarte z T bryły) — z rekordu.
+// Input T: an open cell with a record T < 0 comes from the gas state after
+// transport; the rest (closed, open with a body's T) from the record.
 fn heat_t(i: u32) -> f32 {
     if (cell[i].z > 0.5 && tall[i] < 0.0) { return gres[i * NQ + NS]; }
     return tall[i];
 }
 
-// (pojemność, przewodność, T wrzenia lub −1, htc) komórki.
+// (capacity, conductivity, boiling T or −1, htc) of the cell.
 fn heat_props(i: u32) -> vec4<f32> {
     let hp = hprop[i];
     if (hp.x >= 0.0) { return hp; }
-    // Gaz: c_v·V, przewodność molekularna + turbulentna (c_p·ν_t/Pr_t).
+    // Gas: c_v·V, molecular + turbulent conductivity (c_p·ν_t/Pr_t).
     let t = gres[i * NQ + NS];
     var a = 0.0;
     var b = 0.0;
@@ -661,7 +661,7 @@ fn heat_diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (d == 2) { ny = y - 1; }
         if (d == 3) { ny = y + 1; }
         let inside = nx >= 0 && ny >= 0 && nx < i32(p.w) && ny < i32(p.h);
-        if (!inside && p.sealed != 0u) { continue; } // szczelny brzeg świata
+        if (!inside && p.sealed != 0u) { continue; } // sealed world boundary
         var tn = p.t_amb;
         var kn = air_conductivity(p.t_amb);
         var cn = 3.0e38;
@@ -677,7 +677,7 @@ fn heat_diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
             hn = pj.w;
         }
         var g = harmonic(pi.y, kn) * p.dx;
-        // Wrzenie: ciecz na punkcie wrzenia, sąsiad cieplejszy.
+        // Boiling: liquid at the boiling point, warmer neighbour.
         if (pi.z >= 0.0 && ts >= pi.z - 0.5 && tn > ts) { g = max(g, pi.w * p.dx * p.dx); }
         if (bn >= 0.0 && tn >= bn - 0.5 && ts > tn) { g = max(g, hn * p.dx * p.dx); }
         g = min(g, 0.2 * min(pi.x, cn) / dtd);
@@ -686,7 +686,7 @@ fn heat_diffuse(@builtin(global_invocation_id) gid: vec3<u32>) {
     tnew[i] = ts + dtd * flux / pi.x;
 }
 
-// Zapis T po przewodzeniu: stan na karcie (gres / tall) i wynik dla CPU.
+// Writing T after conduction: state on the card (gres / tall) and the result for the CPU.
 @compute @workgroup_size(256)
 fn heat_store(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;

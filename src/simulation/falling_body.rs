@@ -1,70 +1,69 @@
-//! `FallingBody` (Faza 1 z TODO planu obiektów grawitacyjnych): luźne,
-//! WYŁĄCZNIE translacyjne bryły (gruz, kłody) — bez rotacji, to dopiero
-//! `RotatingBody` z Fazy 2. Ten moduł trzyma definicje danych; krok fizyki
-//! (`Grid::step_falling_bodies`) żyje w `world::grid`, bo potrzebuje
-//! bezpośredniego dostępu do pól SoA siatki (material/temperature/...) —
-//! ten sam podział odpowiedzialności co `simulation::automation` (wzory/dane
-//! tutaj, zastosowanie na siatce tam).
+//! `FallingBody` (Phase 1 of the gravity objects TODO plan): loose, translation
+//! ONLY bodies (rubble, logs), no rotation; that comes with `RotatingBody` in
+//! Phase 2. This module holds the data definitions; the physics step
+//! (`Grid::step_falling_bodies`) lives in `world::grid`, because it needs direct
+//! access to the grid's SoA fields (material/temperature/...); the same split of
+//! responsibility as `simulation::automation` (formulas/data here, applied to
+//! the grid there).
 //!
-//! Architektura (decyzja podjęta przy implementacji, TODO jej wprost nie
-//! rozstrzygał): komórki bryły są zapisane w `grid.material` PRZEZ CAŁY
-//! CZAS (także w locie, nie dopiero po skamienieniu). Dzięki temu
-//! renderowanie, dyfuzja gazu/ciepła i płomienie "po prostu działają" na
-//! spadającym obiekcie bez żadnego specjalnego przypadku — płonąca kłoda
-//! faktycznie płonie i grzeje otoczenie W TRAKCIE spadania, co jest bonusem
-//! realizmu, nie tylko uproszczeniem. Konsekwencja: `step_cell_solid`/
-//! `step_cell_liquid` (niezależne, pojedynczo-komórkowe CA) muszą pomijać
-//! komórki należące do aktywnej bryły (`Grid::falling_body_mask`), inaczej
-//! biłyby się o kontrolę nad tymi samymi komórkami co sztywny ruch bryły —
-//! stąd to pole na `Grid`, przeliczane na nowo co tick w
-//! `step_falling_bodies`, ZANIM którykolwiek z tamtych kroków się wykona.
+//! Architecture (a decision made during implementation; the TODO did not settle
+//! it explicitly): the body's cells are written to `grid.material` ALL THE TIME
+//! (also in flight, not only after petrification). Thanks to that, rendering,
+//! gas/heat diffusion and flames "just work" on a falling object with no special
+//! case: a burning log really burns and heats its surroundings WHILE falling,
+//! which is a realism bonus, not just a simplification. Consequence:
+//! `step_cell_solid`/`step_cell_liquid` (independent, single-cell CA) must skip
+//! cells belonging to an active body (`Grid::falling_body_mask`), otherwise they
+//! would fight the rigid body motion for control of the same cells; hence this
+//! field on `Grid`, recomputed every tick in `step_falling_bodies` BEFORE either
+//! of those steps runs.
 //!
-//! Skamienienie (todo: "zapisz komórki z powrotem do grid.material") jest
-//! przy tej architekturze tanie: komórki już tam są (zapisywane co tick),
-//! więc skamienienie to po prostu usunięcie z listy aktywnych brył — nic
-//! więcej nie trzeba przepisywać.
+//! Petrification (todo: "write the cells back to grid.material") is cheap with
+//! this architecture: the cells are already there (written every tick), so
+//! petrification is simply removal from the list of active bodies; nothing else
+//! needs rewriting.
 
 use crate::materials::Material;
 
-/// Jedna komórka bryły, we współrzędnych WZGLĘDNYCH wobec kotwicy bryły
-/// (`FallingBody::pos_x/pos_y`, zaokrąglonej w dół do liczby całkowitej).
-/// Ten sam typ służy jako publiczne wejście do `Grid::spawn_falling_body`
-/// (UI dostarcza listę zamalowanych komórek z sesji rysowania) i jako
-/// wewnętrzny format przechowywania — nie ma powodu do dwóch osobnych typów.
+/// One body cell, in coordinates RELATIVE to the body anchor
+/// (`FallingBody::pos_x/pos_y`, rounded down to an integer). The same type
+/// serves as the public input to `Grid::spawn_falling_body` (the UI supplies the
+/// list of painted cells from the drawing session) and as the internal storage
+/// format; there is no reason for two separate types.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FallingBodyCellSpec {
     pub dx: i32,
     pub dy: i32,
     pub material: Material,
-    /// K — zamrożona w chwili zatwierdzenia rysunku (np. gorące, świeżo
-    /// stopione szkło może zacząć spadać jeszcze gorące).
+    /// K, frozen at the moment the drawing is committed (e.g. hot, freshly molten
+    /// glass can start falling while still hot).
     pub temperature: f32,
-    /// 0..1 — dla materiałów niepalnych bez znaczenia (patrz
-    /// `properties(m).flammable`), ale przechowywane jednolicie.
+    /// 0..1, meaningless for non-flammable materials (see
+    /// `properties(m).flammable`), but stored uniformly.
     pub fuel_fraction: f32,
 }
 
-/// Aktywna, spadająca bryła. Pola prywatne dla modułu — jedyny sposób
-/// tworzenia/mutacji to `Grid::spawn_falling_body`/`Grid::step_falling_bodies`,
-/// żeby niezmiennik "komórki bryły == to, co jest w grid.material w tej
-/// pozycji" nigdy nie mógł zostać złamany z zewnątrz.
+/// An active, falling body. Fields are private to the module: the only way to
+/// create/mutate it is `Grid::spawn_falling_body`/`Grid::step_falling_bodies`,
+/// so the invariant "body cells == what is in grid.material at that position"
+/// can never be broken from outside.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct FallingBody {
     pub(crate) cells: Vec<FallingBodyCellSpec>,
-    /// Kotwica bryły w KOMÓRKACH (nie metrach), ciągła — komórka `cell` o
-    /// przesunięciu (dx,dy) znajduje się w świecie na
-    /// (floor(pos_x)+dx, floor(pos_y)+dy). Ruch integrowany ciągle,
-    /// kolizja/zapis do siatki snapowane do najbliższej całkowitej pozycji
-    /// (patrz komentarz w `Faza 2` TODO o tej samej zasadzie dla kąta).
+    /// Body anchor in CELLS (not metres), continuous: cell `cell` with offset
+    /// (dx,dy) is in the world at (floor(pos_x)+dx, floor(pos_y)+dy). Motion is
+    /// integrated continuously, collision/writing to the grid snaps to the nearest
+    /// integer position (see the comment in the `Phase 2` TODO about the same rule
+    /// for the angle).
     pub(crate) pos_x: f32,
     pub(crate) pos_y: f32,
-    /// m/s — prędkość FIZYCZNA (nie w komórkach/tick); konwersja na komórki
-    /// dzieli przez `heat::CELL_SIZE_M` przy integracji pozycji.
+    /// m/s: PHYSICAL velocity (not cells/tick); conversion to cells divides by
+    /// `heat::CELL_SIZE_M` when integrating the position.
     pub(crate) vel_x: f32,
     pub(crate) vel_y: f32,
-    /// Ile kolejnych ticków z rzędu prędkość była poniżej `REST_SPEED_M_S`.
-    /// Zresetowane do 0 przy KAŻDYM ticku, gdzie prędkość przekracza próg —
-    /// "spoczynek" wymaga CIĄGŁEGO spełnienia warunku, nie tylko chwilowego.
+    /// How many consecutive ticks the speed was below `REST_SPEED_M_S`. Reset to 0
+    /// on EVERY tick where the speed exceeds the threshold: "rest" requires the
+    /// condition to hold CONTINUOUSLY, not just momentarily.
     pub(crate) rest_ticks: u32,
 }
 
@@ -81,27 +80,26 @@ impl FallingBody {
     }
 }
 
-/// Maks. jednoczesnych aktywnych brył — analogicznie do `MAX_BODY_CELLS`
-/// przy wodzie (patrz `step_gravity_liquid`), żeby jedna niesforna sesja
-/// rysowania (albo skryptowe spawnowanie) nie potrafiła w nieskończoność
-/// degradować wydajności.
+/// Max simultaneous active bodies, analogous to `MAX_BODY_CELLS` for water (see
+/// `step_gravity_liquid`), so that one unruly drawing session (or scripted
+/// spawning) cannot degrade performance without bound.
 pub const MAX_FALLING_BODIES: usize = 64;
-/// Maks. komórek na JEDNĄ bryłę — ten sam rząd wielkości co `MAX_BODY_CELLS`
-/// dla spójnych obszarów wody.
+/// Max cells per ONE body: the same order of magnitude as `MAX_BODY_CELLS` for
+/// connected regions of water.
 pub const MAX_FALLING_BODY_CELLS: usize = 6_000;
 
-/// Prędkość graniczna spadania — przybliżenie oporu powietrza (ten sam rodzaj
-/// uproszczenia co `MAX_SPEED_M_S` przy tłumieniu gazu w `step_pressure`).
-/// Bez tego ciało spadające z dużej wysokości przyspieszałoby bez końca,
-/// wymuszając coraz więcej kroków w pętli "1 komórka na krok" testu kolizji
-/// (patrz `Grid::step_falling_body_axis`) — a przy skali tej gry (kilka-
-/// kilkanaście metrów mapy) prawdziwa prędkość graniczna spadającego gruzu i
-/// tak nie zostałaby osiągnięta, więc to nie jest kompromis realizmu.
+/// Terminal falling speed: an approximation of air drag (the same kind of
+/// simplification as `MAX_SPEED_M_S` for gas damping in `step_pressure`).
+/// Without it a body falling from a great height would accelerate forever,
+/// forcing more and more steps in the "1 cell per step" collision test loop
+/// (see `Grid::step_falling_body_axis`); and at this game's scale (a map of a
+/// few to a dozen or so metres) the real terminal speed of falling rubble would
+/// not be reached anyway, so this is no compromise on realism.
 pub const TERMINAL_VELOCITY_M_S: f32 = 15.0;
-/// Próg |v| poniżej którego tick liczy się do `rest_ticks`.
+/// |v| threshold below which a tick counts towards `rest_ticks`.
 pub const REST_SPEED_M_S: f32 = 0.05;
-/// Ile ticków z rzędu poniżej `REST_SPEED_M_S` zanim bryła skamienieje.
-/// 30 ticków = 0.5s przy 60Hz — wystarczająco długo, żeby odróżnić realny
-/// spoczynek od chwilowego zatrzymania w martwym punkcie odbicia (Faza 1 nie
-/// ma odbić, ale przyszłe Fazy 2/3 mogą reużyć tę samą stałą).
+/// How many consecutive ticks below `REST_SPEED_M_S` before the body petrifies.
+/// 30 ticks = 0.5s at 60Hz: long enough to tell real rest from a momentary stop
+/// at the dead point of a bounce (Phase 1 has no bounces, but future Phases 2/3
+/// may reuse the same constant).
 pub const REST_TICKS: u32 = 30;

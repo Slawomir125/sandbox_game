@@ -1,34 +1,34 @@
-//! Solver równania ciśnienia na GPU (wgpu compute): MG-PCG w f32.
+//! Pressure equation solver on the GPU (wgpu compute): MG-PCG in f32.
 //!
-//! Hierarchia wielosiatkowa jest budowana na CPU (`simulation::multigrid`)
-//! i przesyłana co rozwiązanie; cała pętla PCG (iloczyny skalarne, skalary
-//! α/β, V-cykl) wykonuje się na GPU w jednym zgłoszeniu, bez odczytów po
-//! drodze. Dokładność f64 zapewnia wołający przez iteracyjne poprawianie
-//! (reszta liczona na CPU w f64, GPU rozwiązuje A·e = r).
+//! The multigrid hierarchy is built on the CPU (`simulation::multigrid`) and
+//! uploaded per solve; the whole PCG loop (dot products, α/β scalars, V-cycle)
+//! runs on the GPU in one submission, with no readbacks along the way. The caller
+//! provides f64 accuracy through iterative refinement (residual computed on the
+//! CPU in f64, the GPU solves A·e = r).
 
 use std::num::NonZeroU64;
 
 use crate::simulation::multigrid::LevelView;
 
-/// Poziom staje się najgrubszym, gdy ma tyle komórek (lub mniej) —
-/// rozwiązywany przebiegami red-black w jednej grupie roboczej.
+/// A level becomes the coarsest when it has this many cells (or fewer), solved
+/// by red-black passes in one workgroup.
 const COARSEST_CELLS: usize = 256;
 const COARSE_SWEEPS: u32 = 8;
-/// Przebiegi red-black w kafelku na jedno wygładzanie blokowe.
+/// Red-black passes in a tile per block smoothing.
 const BLOCK_SWEEPS: u32 = 3;
-/// Poziomy o tylu komórkach (lub mniej) liczone razem jednym kernelem
-/// `mg_tail` (jedna grupa robocza) zamiast osobnych dyspozycji.
+/// Levels with this many cells (or fewer) are computed together by one `mg_tail`
+/// kernel (one workgroup) instead of separate dispatches.
 const TAIL_CELLS: usize = 512;
 /// Przebiegi red-black na poziomach ogona (przed i po korekcie).
 const TAIL_SWEEPS: u32 = 4;
 const WG: u32 = 256;
-/// Grube ścianki = FACE_SCALE · suma drobnych (pasuje do dwuliniowego
-/// przedłużenia; dobrane na układach ze scen silników, `mg_lab`).
+/// Coarse faces = FACE_SCALE · sum of the fine ones (matches bilinear
+/// prolongation; tuned on systems from engine scenes, `mg_lab`).
 const FACE_SCALE: f32 = 0.4;
-/// Mnożnik korekty z grubej siatki (przy dwuliniowym P ≈ 1).
+/// Coarse grid correction multiplier (≈ 1 with bilinear P).
 pub const COARSE_SCALE: f32 = 1.0;
 
-/// Nadpisanie stałej strojenia ze zmiennej środowiska (eksperymenty).
+/// Override of a tuning constant from an environment variable (experiments).
 fn tune(name: &str, default: f32) -> f32 {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Option<f32>>>> = std::sync::OnceLock::new();
     let m = CACHE.get_or_init(Default::default);
@@ -50,7 +50,7 @@ struct Params {
     scale: f32,
     slot: u32,
     sweeps: u32,
-    /// Skala grubych ścianek (budowa hierarchii).
+    /// Coarse face scale (hierarchy build).
     fscale: f32,
 }
 
@@ -64,12 +64,12 @@ struct Coef {
 }
 
 
-/// Dyspozycja: potok, blok parametrów, grupy (x, y).
+/// Dispatch: pipeline, parameter block, groups (x, y).
 type Cmd<'a> = (&'a wgpu::ComputePipeline, usize, (u32, u32));
 
-#[allow(dead_code)] // starsze, niescalone kernele zostają do porównań
+#[allow(dead_code)] // older, unmerged kernels are kept for comparisons
 struct Pipes {
-    #[allow(dead_code)] // zwykły półkrok red-black (zastąpiony blokowym)
+    #[allow(dead_code)] // plain red-black half-step (replaced by the block one)
     smooth: wgpu::ComputePipeline,
     smooth_block: wgpu::ComputePipeline,
     restrict: wgpu::ComputePipeline,
@@ -99,20 +99,20 @@ struct Pipes {
     extract_q: wgpu::ComputePipeline,
 }
 
-/// Układ aktualnie wczytanej macierzy (hierarchii).
+/// Layout of the currently loaded matrix (hierarchy).
 struct Matrix {
     sizes: Vec<usize>,
     dims: Vec<(usize, usize)>,
     restrict_base: usize,
     coarse_idx: usize,
-    /// Pierwszy poziom liczony w `mg_tail` i jego blok parametrów.
+    /// The first level computed in `mg_tail` and its parameter block.
     tail_start: usize,
     tail_idx: usize,
     pcg_base: usize,
     n: usize,
 }
 
-#[allow(dead_code)] // xs/bs/partials/sc: używane tylko przez GPU (przez grupę wiązań)
+#[allow(dead_code)] // xs/bs/partials/sc: used only by the GPU (through the bind group)
 struct Bufs {
     cap_cells: usize,
     cap_n: usize,
@@ -141,7 +141,7 @@ pub struct GpuPcg {
 }
 
 impl GpuPcg {
-    /// Własne urządzenie (testy). W grze urządzenie dzieli `GpuFluid`.
+    /// Own device (tests). In the game the device is shared by `GpuFluid`.
     #[allow(dead_code)]
     pub fn new() -> Option<Self> {
         let (device, queue, name) = crate::simulation::gpu_fluid::request_device()?;
@@ -279,23 +279,23 @@ impl GpuPcg {
         }
         cmds.push((&pipes.tail, m.tail_idx, (1, 1)));
         for l in (0..ts).rev() {
-            // Przedłużenie wbudowane w wygładzanie po korekcie.
+            // Prolongation built into the post-correction smoothing.
             cmds.push((&pipes.smooth_block, 4 * l + 2, tiles(l)));
             cmds.push((&pipes.smooth_block, 4 * l + 3, tiles(l)));
         }
     }
 
-    /// Rozwiązuje A·q ≈ r (A = operator poziomu 0 hierarchii) przez
-    /// `iterations` iteracji MG-PCG od q = 0. Zwraca q (długość w₀·h₀).
+    /// Solves A·q ≈ r (A = level 0 operator of the hierarchy) with `iterations`
+    /// MG-PCG iterations from q = 0. Returns q (length w₀·h₀).
     #[allow(dead_code)] // wygodne API jednorazowe (testy)
     pub fn solve(&mut self, levels: &[LevelView], r: &[f64], iterations: usize, coarse_scale: f32) -> Vec<f32> {
         self.set_matrix(levels, coarse_scale);
         self.solve_rhs(r, iterations)
     }
 
-    /// Przesyła hierarchię (macierz i prekondycjoner) — raz na rozwiązanie;
-    /// kolejne rundy poprawiania wołają tylko `solve_rhs`.
-    #[allow(dead_code)] // hierarchia z CPU (testy, porównania)
+    /// Uploads the hierarchy (matrix and preconditioner) once per solve; subsequent
+    /// refinement rounds only call `solve_rhs`.
+    #[allow(dead_code)] // hierarchy from the CPU (tests, comparisons)
     pub fn set_matrix(&mut self, levels: &[LevelView], coarse_scale: f32) {
         let mut nl = levels.len();
         for (k, l) in levels.iter().enumerate() {
@@ -309,8 +309,8 @@ impl GpuPcg {
         let total = self.layout(&dims, coarse_scale);
         let b = self.bufs.as_ref().unwrap();
         let mut coef: Vec<Coef> = Vec::with_capacity(total);
-        // Hierarchia z CPU ma pełne sumy ścianek; na karcie grube ścianki są
-        // skalowane (FACE_SCALE na poziom) — przekątne przeliczone.
+        // The CPU hierarchy has full face sums; on the card coarse faces are scaled
+        // (FACE_SCALE per level), so the diagonals are recomputed.
         let face_scale = tune("SBX_FSCALE", FACE_SCALE);
         for (li, l) in levels.iter().enumerate() {
             let fs = face_scale.powi(li as i32);
@@ -336,10 +336,10 @@ impl GpuPcg {
         self.queue.submit(Some(enc.finish()));
     }
 
-    /// Jak `set_matrix`, ale z samego poziomu 0 (agregacja Galerkina 2×2
-    /// i przekątne liczone na GPU — ta sama kolejność sumowania co
-    /// `Multigrid::build`). `extra` — człon własny, `kx`/`ky` — ścianki
-    /// do sąsiada +x/+y (0, gdy któraś strona nie jest niewiadomą).
+    /// Like `set_matrix`, but from level 0 alone (2×2 Galerkin aggregation and
+    /// diagonals computed on the GPU, in the same summation order as
+    /// `Multigrid::build`). `extra`: the self term, `kx`/`ky`: faces to the +x/+y
+    /// neighbour (0 when either side is not an unknown).
     #[allow(clippy::too_many_arguments)]
     pub fn set_matrix_fine(&mut self, w: usize, h: usize, unk: &[bool], extra: &[f64], kx: &[f64], ky: &[f64], coarse_scale: f32) {
         self.layout_fine(w, h, coarse_scale);
@@ -348,12 +348,12 @@ impl GpuPcg {
         let coef: Vec<Coef> = (0..n).map(|i| Coef { kx: kx[i] as f32, ky: ky[i] as f32, diag: 0.0, unk: if unk[i] { 1.0 } else { 0.0 } }).collect();
         let ex: Vec<f32> = extra[..n].iter().map(|&v| v as f32).collect();
         self.queue.write_buffer(&b.coef, 0, bytemuck::cast_slice(&coef));
-        // Człon własny w buforze b (wolny do pierwszego rozwiązania).
+        // Self term in buffer b (free until the first solve).
         self.queue.write_buffer(&b.bs, 0, bytemuck::cast_slice(&ex));
         self.build_hierarchy();
     }
 
-    /// Układ hierarchii dla poziomu 0 w×h (bez wysyłania współczynników).
+    /// Hierarchy layout for a w×h level 0 (without uploading coefficients).
     pub(crate) fn layout_fine(&mut self, w: usize, h: usize, coarse_scale: f32) {
         let mut dims = vec![(w, h)];
         while dims.last().is_some_and(|&(lw, lh)| lw * lh > COARSEST_CELLS && (lw > 2 || lh > 2)) {
@@ -363,13 +363,13 @@ impl GpuPcg {
         self.layout(&dims, coarse_scale);
     }
 
-    /// Bufor współczynników (Coef: kx, ky, diag, unk) — poziom 0 na początku.
+    /// Coefficient buffer (Coef: kx, ky, diag, unk), level 0 at the start.
     pub(crate) fn coef_buffer(&self) -> &wgpu::Buffer {
         &self.bufs.as_ref().expect("buffers").coef
     }
 
-    /// Grubsze poziomy i przekątne z poziomu 0 leżącego w buforach
-    /// (współczynniki w `coef`, człon własny w `bs`).
+    /// Coarser levels and diagonals from level 0 held in the buffers (coefficients
+    /// in `coef`, self term in `bs`).
     pub(crate) fn build_hierarchy(&mut self) {
         let b = self.bufs.as_ref().unwrap();
         let m = self.matrix.as_ref().unwrap();
@@ -394,7 +394,7 @@ impl GpuPcg {
         self.queue.submit(Some(enc.finish()));
     }
 
-    /// Bity połączeń dla przedłużenia dwuliniowego (po zbudowaniu grubych poziomów).
+    /// Connection bits for bilinear prolongation (after the coarse levels are built).
     fn encode_links<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
         let b = self.bufs.as_ref().unwrap();
         let m = self.matrix.as_ref().unwrap();
@@ -406,8 +406,8 @@ impl GpuPcg {
         }
     }
 
-    /// Bloki parametrów i opis hierarchii dla poziomów o wymiarach `dims`;
-    /// zwraca łączną liczbę komórek wszystkich poziomów.
+    /// Parameter blocks and hierarchy description for levels of dimensions `dims`;
+    /// returns the total cell count of all levels.
     fn layout(&mut self, dims: &[(usize, usize)], coarse_scale: f32) -> usize {
         let coarse_scale = tune("SBX_CCS", coarse_scale);
         let face_scale = tune("SBX_FSCALE", FACE_SCALE);
@@ -425,15 +425,15 @@ impl GpuPcg {
         }
         let lv = |k: usize| (offs[k] as u32, dims[k].0 as u32, dims[k].1 as u32);
         let mut params: Vec<Params> = Vec::new();
-        // Na poziom 4 bloki wygładzania: (kolejność, kolor kafelków) =
-        // przed korektą (0,0),(0,1); po korekcie (1,1),(1,0).
+        // 4 smoothing blocks per level: (order, tile colour) = before the correction
+        // (0,0),(0,1); after the correction (1,1),(1,0).
         let tail_start = (0..nl).find(|&k| dims[k].0 * dims[k].1 <= tail_cells).unwrap_or(nl - 1);
         for l in 0..nl {
             for (j, (order, tile)) in [(0u32, 0u32), (0, 1), (1, 1), (1, 0)].into_iter().enumerate() {
                 let (off, w, h) = lv(l);
                 let mut pr = Params { off, w, h, color: order, slot: tile, sweeps: block_sweeps, ..Default::default() };
-                // Wygładzanie po korekcie przedłuża korektę z grubszego poziomu
-                // przy wczytaniu kafelka (n = 1 / 2 — patrz mg_smooth_block).
+                // Post-correction smoothing prolongs the coarser level's correction when it
+                // loads the tile (n = 1 / 2, see mg_smooth_block).
                 if j >= 2 && l < tail_start && l + 1 < nl {
                     let (coff, cw, ch) = lv(l + 1);
                     pr = Params { coff, cw, ch, scale: coarse_scale, n: if j == 2 { 1 } else { 2 }, ..pr };
@@ -457,9 +457,9 @@ impl GpuPcg {
             let (off, w, h) = lv(tail_start);
             params.push(Params { off, w, h, n: (nl - tail_start) as u32, sweeps: tail_sweeps, coff: coarse_sweeps, scale: coarse_scale, ..Default::default() });
         }
-        // Bloki PCG: [początkowe sigma → slot 0], potem dla parzystych i
-        // nieparzystych iteracji (sigma w slocie 0 / 2): mianownik (slot 1)
-        // i sigma_new (drugi slot).
+        // PCG blocks: [initial sigma → slot 0], then for even and odd iterations
+        // (sigma in slot 0 / 2): the denominator (slot 1) and sigma_new (the other
+        // slot).
         let pcg_base = params.len();
         let (_, w0, h0) = lv(0);
         for (slot, coff) in [(0u32, 0u32), (1, 0), (2, 0), (1, 2), (0, 2)] {
@@ -486,9 +486,9 @@ impl GpuPcg {
         total
     }
 
-    /// Nagrywa do przebiegu `iterations` iteracji MG-PCG od q = 0 dla prawej
-    /// strony leżącej w buforze `rhs_buffer()` (f32, n komórek); wynik q
-    /// trafia z powrotem do tego bufora.
+    /// Records into the pass `iterations` MG-PCG iterations from q = 0 for the
+    /// right-hand side held in `rhs_buffer()` (f32, n cells); the result q goes back
+    /// into that buffer.
     pub(crate) fn encode_iterations<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>, iterations: usize) {
         self.encode_start(pass);
         self.encode_iters(pass, 0, iterations);
@@ -505,7 +505,7 @@ impl GpuPcg {
         }
     }
 
-    /// Początek PCG od q = 0 (prawa strona w `rhs_buffer`): z = M r, s = z.
+    /// PCG start from q = 0 (right-hand side in `rhs_buffer`): z = M r, s = z.
     pub(crate) fn encode_start<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
         let m = self.matrix.as_ref().expect("set_matrix first");
         let pipes = &self.pipes;
@@ -518,8 +518,8 @@ impl GpuPcg {
         self.run_cmds(pass, &cmds);
     }
 
-    /// Iteracje PCG o numerach [first, first + count) (numer wybiera sloty
-    /// skalarów, więc partie można nagrywać w osobnych zgłoszeniach).
+    /// PCG iterations numbered [first, first + count) (the number selects the
+    /// scalar slots, so batches can be recorded in separate submissions).
     pub(crate) fn encode_iters<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>, first: usize, count: usize) {
         let m = self.matrix.as_ref().expect("set_matrix first");
         let pipes = &self.pipes;
@@ -545,13 +545,13 @@ impl GpuPcg {
         self.run_cmds(pass, &[(&self.pipes.extract_q, m.pcg_base, g)]);
     }
 
-    /// Bufor prawej strony / wyniku (f32) — wspólny z `GpuRefine`.
+    /// Right-hand side / result buffer (f32), shared with `GpuRefine`.
     pub(crate) fn x_buffer(&self) -> &wgpu::Buffer {
         &self.bufs.as_ref().expect("buffers").xs
     }
 
-    /// Sam V-cykl (prekondycjoner): b poziomu 0 w `rhs_buffer`, x poziomu 0
-    /// (wyzerowany przez wołającego) w `x_buffer`.
+    /// The V-cycle alone (preconditioner): level 0 b in `rhs_buffer`, level 0 x
+    /// (zeroed by the caller) in `x_buffer`.
     pub(crate) fn encode_vcycle<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
         let m = self.matrix.as_ref().expect("set_matrix first");
         let mut cmds: Vec<Cmd> = Vec::new();
@@ -567,8 +567,8 @@ impl GpuPcg {
         (&self.device, &self.queue)
     }
 
-    /// `iterations` iteracji MG-PCG dla prawej strony r (macierz z
-    /// `set_matrix`), od q = 0.
+    /// `iterations` MG-PCG iterations for the right-hand side r (matrix from
+    /// `set_matrix`), from q = 0.
     pub fn solve_rhs(&mut self, r: &[f64], iterations: usize) -> Vec<f32> {
         let m = self.matrix.as_ref().expect("set_matrix first");
         let n = m.n;
@@ -603,9 +603,9 @@ impl GpuPcg {
 
 #[cfg(test)]
 impl GpuPcg {
-    /// Profil jednej iteracji PCG: każda dyspozycja w osobnym przebiegu ze
-    /// znacznikami czasu; suma czasu GPU [µs] per kernel. Wymaga urządzenia
-    /// z `TIMESTAMP_QUERY` i wczytanej macierzy (`set_matrix` + `solve_rhs`).
+    /// Profile of one PCG iteration: each dispatch in a separate pass with
+    /// timestamps; total GPU time [µs] per kernel. Needs a device with
+    /// `TIMESTAMP_QUERY` and a loaded matrix (`set_matrix` + `solve_rhs`).
     pub fn profile_iteration(&mut self) -> Vec<(&'static str, f64, usize)> {
         let m = self.matrix.as_ref().expect("set_matrix first");
         let b = self.bufs.as_ref().unwrap();
@@ -675,8 +675,8 @@ mod tests {
     use super::*;
     use crate::simulation::multigrid::Multigrid;
 
-    /// Problem jak w ciśnieniu gazu: Laplasjan + mały człon ściśliwości,
-    /// ściany wewnątrz, brzeg Dirichleta u góry.
+    /// A problem like the gas pressure: Laplacian + a small compressibility term,
+    /// walls inside, Dirichlet boundary at the top.
     pub(super) fn problem(w: usize, h: usize) -> (Vec<bool>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         let n = w * h;
         let unk: Vec<bool> = (0..n)
@@ -754,7 +754,7 @@ mod tests {
         println!("adapter {}: {:?} total, {} outer", gpu.adapter_name, t.elapsed(), outer);
         let rm = r.iter().fold(0.0f64, |m, v| m.max(v.abs()));
         assert!(rm < 1e-6 * r0, "residual {:.2e}", rm / r0);
-        // Czas pojedynczego rozwiązania (12 iteracji).
+        // Time of a single solve (12 iterations).
         let t = std::time::Instant::now();
         for _ in 0..10 {
             let _ = gpu.solve(&mg.levels(), &b, 12, crate::simulation::gpu_pcg::COARSE_SCALE);

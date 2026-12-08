@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Widok diagnostyczny świata (mapy pól gazu).
+/// Diagnostic world view (maps of gas fields).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
     Normal,
@@ -15,9 +15,9 @@ pub enum ViewMode {
 }
 
 impl Grid {
-    /// Kolor pojedynczej komórki do wyświetlenia — wydzielone z render_rgba,
-    /// żeby dzielić logikę z render_rgba_viewport (krok "duże płótno + kamera")
-    /// bez duplikacji.
+    /// Display colour of a single cell, split out of render_rgba so the logic is
+    /// shared with render_rgba_viewport (the "large canvas + camera" step) without
+    /// duplication.
     pub(super) fn cell_color(&self, i: usize, visual_smoke_scale: f32) -> [u8; 4] {
         match self.material[i] {
             Material::Water => {
@@ -25,7 +25,7 @@ impl Grid {
                 crate::materials::tint_with_heat(base, self.temperature[i])
             }
             m @ (Material::ValveOpen | Material::CheckValveOpen) => {
-                // Otwarty zawór: kolor gazu przemieszany z kolorem zaworu.
+                // Open valve: gas colour mixed with the valve colour.
                 let g = self.gas_color(i, visual_smoke_scale);
                 let v = self.check_valve_tint(i, properties(m).base_color);
                 [((g[0] as u16 + v[0] as u16) / 2) as u8, ((g[1] as u16 + v[1] as u16) / 2) as u8, ((g[2] as u16 + v[2] as u16) / 2) as u8, 255]
@@ -39,7 +39,7 @@ impl Grid {
         }
     }
 
-    /// Zawór zwrotny: brzeg od strony wylotu jaśniejszy (widać kierunek).
+    /// Check valve: the outlet-side edge is lighter (shows the direction).
     fn check_valve_tint(&self, i: usize, c: [u8; 4]) -> [u8; 4] {
         if !matches!(self.material[i], Material::CheckValve | Material::CheckValveOpen) {
             return c;
@@ -56,14 +56,14 @@ impl Grid {
         }
     }
 
-    /// Kolor komórki gazu: tło powietrza, dym (CO₂/H₂O szare, sadza
-    /// czarna), mgła (biała), świecenie gorącego gazu i płomienia.
+    /// Gas cell colour: air background, smoke (CO₂/H₂O grey, soot black), mist
+    /// (white), glow of hot gas and flame.
     fn gas_color(&self, i: usize, visual_smoke_scale: f32) -> [u8; 4] {
         let g = &self.gas[i];
         let t = self.temperature[i];
         let base = crate::materials::color_for(Material::Empty, AMBIENT_TEMPERATURE);
         let mut c = [base[0] as f32, base[1] as f32, base[2] as f32];
-        // Dym: produkty spalania rozjaśniają na szaro, sadza przyciemnia.
+        // Smoke: combustion products lighten towards grey, soot darkens.
         let products = g[Species::CO2 as usize] + g[Species::H2O as usize];
         let smoke = (products / visual_smoke_scale).min(1.0) * 0.5;
         for ch in c.iter_mut() {
@@ -73,7 +73,7 @@ impl Grid {
         for ch in c.iter_mut() {
             *ch *= 1.0 - soot;
         }
-        // Mgła (krople): biała.
+        // Mist (droplets): white.
         let mist = g[Species::WaterMist as usize]
             + g[Species::EthanolMist as usize]
             + g[Species::GasolineMist as usize]
@@ -82,8 +82,8 @@ impl Grid {
         for ch in c.iter_mut() {
             *ch += (235.0 - *ch) * fog;
         }
-        // Świecenie: gorący gaz od ~700 K (ciemnoczerwony → żółtobiały przy
-        // ~2000 K i więcej), wyraźnie widoczny w cylindrze po zapłonie.
+        // Glow: hot gas from ~700 K (dark red → yellow-white at ~2000 K and above),
+        // clearly visible in the cylinder after ignition.
         if t > 700.0 {
             let glow_t = crate::materials::tint_with_heat([0, 0, 0, 255], t);
             let k = ((t - 700.0) / 900.0).clamp(0.0, 1.0) * 0.95;
@@ -91,8 +91,8 @@ impl Grid {
                 *ch += (gl as f32 - *ch) * k;
             }
         }
-        // Front płomienia (komórki, w których właśnie trwa reakcja): jaskrawy
-        // pomarańczowo-żółty, niezależnie od temperatury.
+        // Flame front (cells where a reaction is happening right now): bright
+        // orange-yellow, regardless of temperature.
         if self.heat_release[i] > 1.0e5 {
             let flame = (self.heat_release[i] / 5.0e6).sqrt().clamp(0.35, 1.0);
             let fc = [255.0, 190.0, 60.0];
@@ -103,26 +103,25 @@ impl Grid {
         [c[0].clamp(0.0, 255.0) as u8, c[1].clamp(0.0, 255.0) as u8, c[2].clamp(0.0, 255.0) as u8, 255]
     }
 
-    /// Renderuje CAŁY świat — zakłada, że `out` ma dokładnie width×height×4 bajtów.
-    #[allow(dead_code)] // zastąpione przez render_rgba_viewport w main.rs (duże płótno + kamera), zostawione dla testów/mniejszych scenariuszy
+    /// Renders the WHOLE world; assumes `out` is exactly width×height×4 bytes.
+    #[allow(dead_code)] // superseded by render_rgba_viewport in main.rs (large canvas + camera), kept for tests/smaller scenarios
     pub fn render_rgba(&self, out: &mut [u8]) {
         self.render_rgba_viewport(out, 0, 0, self.width, self.height);
     }
 
-    /// Renderuje tylko PROSTOKĄT [cam_x..cam_x+vp_w) × [cam_y..cam_y+vp_h) do
-    /// bufora o rozmiarze vp_w×vp_h×4 — to jest właściwy render kroku "duże
-    /// płótno + kamera": świat (`self`) może być dużo większy niż to, co
-    /// faktycznie trafia na ekran, więc kolorujemy tylko widoczny wycinek
-    /// zamiast całości (mimowolny, ale realny zysk wydajności jeszcze przed
-    /// właściwym chunkowaniem z kroku 9). Współrzędne kamery przycinane do
-    /// granic świata — wywołujący (main.rs) i tak je clampuje, to tylko
-    /// dodatkowa asekuracja.
+    /// Renders only the RECTANGLE [cam_x..cam_x+vp_w) × [cam_y..cam_y+vp_h) into a
+    /// buffer of size vp_w×vp_h×4. This is the actual render of the "large canvas +
+    /// camera" step: the world (`self`) can be much larger than what reaches the
+    /// screen, so we colour only the visible part instead of everything (an
+    /// incidental but real performance win, even before the proper chunking of
+    /// step 9). Camera coordinates are clamped to the world bounds; the caller
+    /// (main.rs) clamps them anyway, this is just extra safety.
     pub fn render_rgba_viewport(&self, out: &mut [u8], cam_x: usize, cam_y: usize, vp_w: usize, vp_h: usize) {
         self.render_rgba_viewport_mode(out, cam_x, cam_y, vp_w, vp_h, ViewMode::Normal);
     }
 
-    /// Wartość pola widoku diagnostycznego w komórce gazu, przeskalowana do
-    /// [0, 1] (albo [−1, 1] dla ciśnienia — mapa dwubiegunowa).
+    /// Value of the diagnostic view field in a gas cell, scaled to [0, 1] (or
+    /// [−1, 1] for pressure: a bipolar map).
     fn view_value(&self, i: usize, mode: ViewMode) -> f32 {
         let g = &self.gas[i];
         let log01 = |v: f32, lo: f32, hi: f32| ((v.max(lo) / lo).ln() / (hi / lo).ln()).clamp(0.0, 1.0);
@@ -156,7 +155,7 @@ impl Grid {
         }
     }
 
-    /// Kolor widoku diagnostycznego: gaz wg mapy kolorów, reszta przygaszona.
+    /// Diagnostic view colour: gas by the colour map, everything else dimmed.
     fn view_color(&self, i: usize, mode: ViewMode, visual_smoke_scale: f32) -> [u8; 4] {
         if mode == ViewMode::Normal {
             return self.cell_color(i, visual_smoke_scale);
@@ -170,7 +169,7 @@ impl Grid {
         }
         let v = self.view_value(i, mode);
         if mode == ViewMode::Pressure {
-            // Niebieski (podciśnienie) — czarny (otoczenie) — czerwony/żółty.
+            // Blue (underpressure), black (ambient), red/yellow.
             let a = v.abs();
             return if v >= 0.0 {
                 [(60.0 + 195.0 * a) as u8, (220.0 * (a - 0.5).max(0.0) * 2.0) as u8, 20, 255]
@@ -178,7 +177,7 @@ impl Grid {
                 [20, (120.0 * a) as u8, (60.0 + 195.0 * a) as u8, 255]
             };
         }
-        // Mapa "inferno" w przybliżeniu: czarny → fiolet → czerwień → żółć → biel.
+        // Approximate "inferno" map: black → purple → red → yellow → white.
         let stops: [(f32, [f32; 3]); 5] = [
             (0.0, [8.0, 8.0, 20.0]),
             (0.3, [90.0, 20.0, 110.0]),
@@ -197,7 +196,7 @@ impl Grid {
             }
         }
         if !is_gas {
-            // Widok temperatury: ciała stałe/ciecze przygaszone, ale w skali.
+            // Temperature view: solids/liquids dimmed, but on the scale.
             c = [c[0] * 0.6 + 30.0, c[1] * 0.6 + 30.0, c[2] * 0.6 + 30.0];
         }
         [c[0] as u8, c[1] as u8, c[2] as u8, 255]
@@ -215,7 +214,7 @@ impl Grid {
                 let c = if wx < self.width && wy < self.height {
                     self.view_color(self.idx(wx, wy), mode, visual_smoke_scale)
                 } else {
-                    [0, 0, 0, 255] // poza granicami świata — nie powinno się zdarzyć przy poprawnym clampowaniu kamery
+                    [0, 0, 0, 255] // outside the world bounds; should not happen with correct camera clamping
                 };
                 out[out_i..out_i + 4].copy_from_slice(&c);
             }

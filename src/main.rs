@@ -44,7 +44,7 @@ fn main() {
         app.menu = None;
     }
     if let Some(v) = args.get(1) {
-        // Drugi argument (diagnostyka): widok startowy albo zakładka panelu.
+        // Second argument (diagnostics): starting view or panel tab.
         let tab = match v.as_str() {
             "mat" => Some(app::Tab::Mat),
             "body" => Some(app::Tab::Body),
@@ -67,15 +67,15 @@ fn main() {
     let mut cursor_pos = PhysicalPosition::new(0.0f64, 0.0f64);
     let mut left_down = false;
     let mut right_down = false;
-    // Klik zaczął się w panelu → nie malujemy w świecie, póki trzymany.
+    // Click started in the panel → do not paint in the world while held.
     let mut press_in_panel = false;
     let mut dragging_slider: Option<u32> = None;
     let mut last_frame = Instant::now();
     let mut verts: Vec<UiVertex> = Vec::with_capacity(MAX_UI_VERTICES);
     let mut modifiers = ModifiersState::empty();
     let mut cursor_icon = CursorIcon::Default;
-    // Na ekranie bez skalowania czcionka 5×7 w 1 px jest drobna — domyślnie
-    // większy interfejs; Ctrl+= / Ctrl+- / Ctrl+0 zmieniają go w grze.
+    // On an unscaled screen a 5×7 font at 1 px is tiny, so the UI defaults to a
+    // larger size; Ctrl+= / Ctrl+- / Ctrl+0 change it in game.
     app.ui_zoom_default = default_zoom(window.scale_factor());
     app.ui_zoom = app.ui_zoom_default;
 
@@ -86,7 +86,7 @@ fn main() {
             if window_id != window.id() {
                 return;
             }
-            // Całe UI w pikselach logicznych: fizyczne / skala.
+            // The whole UI works in logical pixels: physical / scale.
             let scale = (window.scale_factor() as f32 * app.ui_zoom).max(0.25);
             set_ui_scale(scale);
             let (ww, wh) = (gpu.config.width as f32 / scale, gpu.config.height as f32 / scale);
@@ -120,7 +120,7 @@ fn main() {
                             if pressed {
                                 let mut scratch = Vec::new();
                                 if app.menu.is_some() {
-                                    // Menu nad wszystkim: klik nie trafia w panel ani świat.
+                                    // Menu above everything: the click hits neither the panel nor the world.
                                     press_in_panel = true;
                                     let (_, grab) = app.run_menu(&mut scratch, UiInput::Press(cx, cy), ww, wh);
                                     dragging_slider = grab;
@@ -128,10 +128,10 @@ fn main() {
                                         elwt.exit();
                                     }
                                 } else if app.program_press(cx, cy, ww, wh) {
-                                    // Okno programu nad światem.
+                                    // Program window above the world.
                                     press_in_panel = true;
                                 } else if app.popup_press(cx, cy, ww, wh) {
-                                    // Okienko podglądu nad światem i panelem.
+                                    // Preview window above the world and the panel.
                                     press_in_panel = true;
                                 } else {
                                     press_in_panel = cx < PANEL_WIDTH_PX;
@@ -224,13 +224,13 @@ fn main() {
         .unwrap();
 }
 
-/// Domyślny zoom UI: na ekranie bez skalowania systemowego 1.5×.
+/// Default UI zoom: 1.5× on a screen without system scaling.
 fn default_zoom(scale_factor: f64) -> f32 {
     if scale_factor < 1.2 { 1.5 } else { 1.0 }
 }
 
-/// Kursor (piksele logiczne okna) → punkt świata [komórki; środek komórki = liczba
-/// całkowita]. None nad panelem.
+/// Cursor (window logical pixels) → world point [cells; cell centre = integer].
+/// None over the panel.
 fn cursor_to_world(cursor_x: f32, cursor_y: f32, window_w: f32, window_h: f32, cam: (isize, isize)) -> Option<(f32, f32)> {
     let viewport_w = window_w - PANEL_WIDTH_PX;
     if viewport_w <= 0.0 || cursor_x < PANEL_WIDTH_PX {

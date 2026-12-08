@@ -1,6 +1,6 @@
-//! Wspólne urządzenie GPU dla solvera gazu: rozwiązanie ciśnienia
-//! (`gpu_pcg`) i transport (`gpu_transport`). Brak odpowiedniej karty →
-//! None i cała fizyka liczy się na CPU.
+//! Shared GPU device for the gas solver: pressure solve (`gpu_pcg`) and
+//! transport (`gpu_transport`). No suitable card → None, and all physics runs
+//! on the CPU.
 
 use std::sync::Arc;
 
@@ -9,7 +9,7 @@ use super::gpu_pressure::GpuPressure;
 use super::gpu_refine::GpuRefine;
 use super::gpu_transport::GpuTransport;
 
-/// Czas [ns] i liczba blokujących oczekiwań CPU na kartę (profilowanie).
+/// Time [ns] and count of blocking CPU waits on the card (profiling).
 pub(crate) static GPU_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static GPU_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -18,8 +18,8 @@ pub(crate) fn wait_gpu(device: &wgpu::Device) {
     wait_gpu_at(device, 3);
 }
 
-/// Czas oczekiwania [ns] wg miejsca: 0 prędkości (velocity), 1 skalary
-/// solvera ciśnienia, 2 wynik transportu, 3 inne.
+/// Wait time [ns] by place: 0 velocities, 1 pressure solver scalars,
+/// 2 transport result, 3 other.
 pub(crate) static GPU_WAIT_SITE_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 pub(crate) fn wait_gpu_at(device: &wgpu::Device, site: usize) {
@@ -34,21 +34,21 @@ pub(crate) fn wait_gpu_at(device: &wgpu::Device, site: usize) {
 pub struct GpuFluid {
     pub pcg: GpuPcg,
     pub transport: GpuTransport,
-    /// Poprawianie w f64 na karcie (None — karta bez `SHADER_F64`; wtedy
-    /// rundy poprawiania liczy CPU).
+    /// f64 refinement on the card (None: card without `SHADER_F64`; then the CPU
+    /// runs the refinement rounds).
     pub refine: Option<GpuRefine>,
-    /// Równanie stanu i składanie układu na karcie (f64).
+    /// Equation of state and system assembly on the card (f64).
     pub pressure: Option<GpuPressure>,
     pub adapter_name: String,
 }
 
-/// Urządzenie wgpu na karcie o wysokiej wydajności (bez powierzchni okna).
+/// wgpu device on the high-performance card (no window surface).
 pub fn request_device() -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)> {
     request_device_with(wgpu::Features::empty())
 }
 
-/// Jak `request_device`, z dodatkowymi cechami (np. znaczniki czasu do
-/// profilowania); None, gdy karta ich nie ma.
+/// Like `request_device`, with extra features (e.g. timestamps for
+/// profiling); None when the card lacks them.
 pub fn request_device_with(features: wgpu::Features) -> Option<(Arc<wgpu::Device>, Arc<wgpu::Queue>, String)> {
     pollster::block_on(async {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::PRIMARY, ..Default::default() });
@@ -83,10 +83,10 @@ impl GpuFluid {
                 (d, q, n, false)
             }
         };
-        // Poprawianie f64 na karcie: domyślnie wyłączone — dopóki macierz i
-        // reszta powstają na CPU, ich wysyłka (~12 ms/tick na scenie silnika)
-        // kosztuje więcej, niż oszczędzają rundy (zmierzone). Opłaci się,
-        // gdy składanie i korekta prędkości będą na GPU.
+        // f64 refinement on the card is off by default: while the matrix and residual
+        // are built on the CPU, uploading them (~12 ms/tick on the engine scene) costs
+        // more than the rounds save (measured). It pays off once assembly and the
+        // velocity correction are on the GPU.
         let refine = (f64_ok && std::env::var_os("SBX_GPU_REFINE").is_some()).then(|| GpuRefine::new(&device));
         let pressure = f64_ok.then(|| GpuPressure::new(&device, &queue));
         Some(Self {

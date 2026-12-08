@@ -1,6 +1,6 @@
-//! Iteracyjne poprawianie rozwiązania ciśnienia w f64 na GPU (wymaga
-//! `SHADER_F64`). Zastępuje pętlę rund na CPU: reszta, poprawka i kryterium
-//! stopu zostają na karcie, na CPU wraca tylko jedna liczba na rundę.
+//! Iterative refinement of the pressure solution in f64 on the GPU (needs
+//! `SHADER_F64`). Replaces the round loop on the CPU: residual, correction and
+//! stopping criterion stay on the card; only one number per round returns to the CPU.
 
 use std::num::NonZeroU64;
 
@@ -104,8 +104,8 @@ impl GpuRefine {
         });
     }
 
-    /// Wczytuje układ (lokalny prostokąt w×h): przekątna a0, sprzężenia
-    /// ax (+x) i ay (+y), reszta r, wagi tolerancji wt, niewiadome; q = 0.
+    /// Uploads the system (local w×h rectangle): diagonal a0, couplings
+    /// ax (+x) and ay (+y), residual r, tolerance weights wt, unknowns; q = 0.
     #[allow(clippy::too_many_arguments)]
     pub fn upload(&mut self, pcg: &GpuPcg, w: usize, h: usize, a0: &[f64], ax: &[f64], ay: &[f64], r: &[f64], wt: &[f64], unk: &[bool]) {
         let (device, queue) = pcg.device_queue();
@@ -127,8 +127,8 @@ impl GpuRefine {
         queue.write_buffer(&b.unk, 0, bytemuck::cast_slice(&u));
     }
 
-    /// Jedna runda: e ≈ A⁻¹r (PCG, `iterations` iteracji), q += e,
-    /// r −= A·e (f64). Zwraca nową ważoną max-normę reszty.
+    /// One round: e ≈ A⁻¹r (PCG, `iterations` iterations), q += e,
+    /// r −= A·e (f64). Returns the new weighted max-norm of the residual.
     pub fn round(&mut self, pcg: &GpuPcg, iterations: usize) -> f32 {
         let (device, queue) = pcg.device_queue();
         let b = self.bufs.as_ref().unwrap();
@@ -173,7 +173,7 @@ impl GpuRefine {
         v
     }
 
-    /// Skumulowana poprawka q (f64, n komórek).
+    /// Accumulated correction q (f64, n cells).
     pub fn download_q(&mut self, pcg: &GpuPcg) -> Vec<f64> {
         let (device, queue) = pcg.device_queue();
         let b = self.bufs.as_ref().unwrap();
