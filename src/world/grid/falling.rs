@@ -1,17 +1,17 @@
-//! FallingBody — bryły spadające (tylko translacja).
+//! FallingBody: falling bodies (translation only).
 
 use super::*;
 
 impl Grid {
-    /// Tworzy nową, aktywną `FallingBody` z listy komórek dostarczonej przez
-    /// UI (bufor rysowania z włączonym checkboxem "gravity" — samo zbieranie
-    /// kliknięć w bufor to Faza UI, poza zakresem tego modułu, patrz
-    /// komentarz w `simulation::falling_body`). `anchor_x`/`anchor_y` to
-    /// początkowa pozycja kotwicy W KOMÓRKACH.
+    /// Creates a new, active `FallingBody` from the list of cells supplied by the UI
+    /// (the drawing buffer with the "gravity" checkbox on; collecting clicks into
+    /// the buffer is the UI phase, outside this module's scope, see the comment in
+    /// `simulation::falling_body`). `anchor_x`/`anchor_y` is the initial anchor
+    /// position IN CELLS.
     ///
-    /// Zwraca `false` (i nic nie robi) gdy `cells` jest puste, przekracza
-    /// `MAX_FALLING_BODY_CELLS`, albo limit jednoczesnych brył
-    /// (`MAX_FALLING_BODIES`) już jest osiągnięty — patrz TODO, "Limity".
+    /// Returns `false` (and does nothing) when `cells` is empty, exceeds
+    /// `MAX_FALLING_BODY_CELLS`, or the limit of simultaneous bodies
+    /// (`MAX_FALLING_BODIES`) is already reached; see TODO, "Limits".
     pub fn spawn_falling_body(
         &mut self,
         anchor_x: f32,
@@ -25,22 +25,22 @@ impl Grid {
             return false;
         }
         let body = FallingBody::new(anchor_x, anchor_y, cells);
-        // Zapisujemy komórki do siatki OD RAZU (patrz architektura w
-        // simulation::falling_body) — bez tego pierwszy tick zastałby bryłę
-        // "niewidoczną" aż do własnego wywołania step_falling_bodies.
+        // We write the cells into the grid RIGHT AWAY (see the architecture in
+        // simulation::falling_body); without it the first tick would find the body
+        // "invisible" until its own step_falling_bodies call.
         self.write_falling_body_cells(&body, &[]);
         self.falling_bodies.push(body);
         true
     }
 
-    /// Ile aktywnych (jeszcze nie skamieniałych) brył — do testów/UI.
+    /// How many active (not yet petrified) bodies, for tests/UI.
     #[allow(dead_code)]
     pub fn falling_body_count(&self) -> usize {
         self.falling_bodies.len()
     }
 
-    /// Bryła (albo wyparta przez nią ciecz) zajmuje komórkę: gaz z niej
-    /// wypychany do sąsiedniego gazu — nie znika.
+    /// A body (or the liquid it displaced) occupies a cell: its gas is pushed into
+    /// the neighbouring gas, it does not vanish.
     pub(super) fn falling_body_write_cell(&mut self, x: usize, y: usize, m: Material, temperature: f32, fuel_fraction: f32) {
         self.wake_cell(x, y);
         let i = self.idx(x, y);
@@ -54,8 +54,8 @@ impl Grid {
         self.gas[i] = species::NO_GAS;
     }
 
-    /// Bryła zwalnia komórkę: na razie pusta, bez gazu — po zapisie bryły na
-    /// nowym miejscu wypełnia ją gaz od sąsiadów (`write_falling_body_cells`).
+    /// A body frees a cell: empty for now, with no gas; after the body is written at
+    /// its new place, gas from the neighbours fills it (`write_falling_body_cells`).
     pub(super) fn falling_body_clear_cell(&mut self, x: usize, y: usize) {
         self.wake_cell(x, y);
         let i = self.idx(x, y);
@@ -65,29 +65,29 @@ impl Grid {
         self.gas[i] = species::NO_GAS;
     }
 
-    /// Indeksy komórek siatki zajmowanych przez bryłę na jej BIEŻĄCEJ
-    /// (zaokrąglonej w dół) pozycji, z parametrami komórki bryły.
+    /// Indices of the grid cells occupied by the body at its CURRENT (rounded down)
+    /// position, with the body cell parameters.
     fn falling_body_footprint<'a>(&self, body: &'a FallingBody) -> impl Iterator<Item = (usize, &'a FallingBodyCellSpec)> + 'a {
         let (w, h) = (self.width as isize, self.height as isize);
         let ax = body.pos_x.floor() as isize;
         let ay = body.pos_y.floor() as isize;
         body.cells.iter().filter_map(move |cell| {
             let (wx, wy) = (ax + cell.dx as isize, ay + cell.dy as isize);
-            // Poza siatką — kolizja z Wall powinna to wykluczyć wcześniej.
+            // Outside the grid: the collision with Wall should have ruled this out earlier.
             (wx >= 0 && wy >= 0 && wx < w && wy < h).then(|| ((wy * w + wx) as usize, cell))
         })
     }
 
-    /// Zapisuje WSZYSTKIE komórki bryły do siatki na jej BIEŻĄCEJ pozycji +
-    /// budzi odpowiednie chunki. `vacated` — komórki zwolnione w tym ruchu
-    /// (`clear_falling_body_cells`): te poza nowym odciskiem najpierw
-    /// wypełnia gaz od sąsiadów, potem bryła wypycha gaz z komórek, które
-    /// zajmuje (masa gazu zachowana). Nie sprawdza kolizji — wołający
-    /// (spawn/step) odpowiada za to, że docelowe komórki są wolne.
+    /// Writes ALL body cells into the grid at its CURRENT position + wakes the
+    /// relevant chunks. `vacated`: cells freed in this move
+    /// (`clear_falling_body_cells`); those outside the new imprint are first filled
+    /// by gas from the neighbours, then the body pushes the gas out of the cells it
+    /// occupies (gas mass conserved). Does not check collisions: the caller
+    /// (spawn/step) is responsible for the target cells being free.
     pub(super) fn write_falling_body_cells(&mut self, body: &FallingBody, vacated: &[usize]) {
         let footprint: Vec<(usize, FallingBodyCellSpec)> = self.falling_body_footprint(body).map(|(i, c)| (i, *c)).collect();
         for &i in vacated {
-            // (Wyparta ciecz mogła już zająć zwolnioną komórkę.)
+            // (Displaced liquid may already have taken the freed cell.)
             if self.material[i] == Material::Empty && !footprint.iter().any(|&(j, _)| j == i) {
                 self.fill_to_neighbour_density(i);
             }
@@ -97,11 +97,11 @@ impl Grid {
         }
     }
 
-    /// Czyści WSZYSTKIE komórki bryły z siatki (ustawia na Empty) na jej
-    /// BIEŻĄCEJ pozycji — wołane PRZED próbą ruchu, żeby test kolizji nie
-    /// widział własnych, starych komórek bryły jako przeszkody (TODO:
-    /// "pomijając komórki należące do tego samego obiektu").
-    /// Zwraca zwolnione komórki (do wypełnienia gazem po zapisie bryły).
+    /// Clears ALL body cells from the grid (sets them to Empty) at its CURRENT
+    /// position; called BEFORE a move attempt, so the collision test does not see
+    /// the body's own old cells as an obstacle (TODO: "skipping cells belonging to
+    /// the same object").
+    /// Returns the freed cells (to fill with gas after the body is written).
     pub(super) fn clear_falling_body_cells(&mut self, body: &FallingBody) -> Vec<usize> {
         let cells: Vec<usize> = self.falling_body_footprint(body).map(|(i, _)| i).collect();
         for &i in &cells {
@@ -110,16 +110,16 @@ impl Grid {
         cells
     }
 
-    /// Czy WSZYSTKIE komórki bryły zmieściłyby się w świecie na kotwicy
-    /// (ax, ay)? Ciecz jest "przepuszczalna" (bryła ją wypiera, patrz TODO
-    /// "Wejście w wodę"), wszystko inne poza Empty blokuje. Wołać TYLKO gdy
-    /// własne komórki tej bryły są już wyczyszczone z siatki (patrz
-    /// `clear_falling_body_cells`), inaczej bryła kolidowałaby sama ze sobą.
+    /// Would ALL body cells fit in the world at anchor (ax, ay)? Liquid is
+    /// "permeable" (the body displaces it, see TODO "Entering water"); anything else
+    /// but Empty blocks. Call ONLY when this body's own cells are already cleared
+    /// from the grid (see `clear_falling_body_cells`), otherwise the body would
+    /// collide with itself.
     pub(super) fn falling_body_fits_at(&self, body: &FallingBody, ax: isize, ay: isize) -> bool {
         for cell in &body.cells {
             let wx = ax + cell.dx as isize;
             let wy = ay + cell.dy as isize;
-            let m = self.material_i(wx, wy); // Wall poza siatką — poprawnie blokuje
+            let m = self.material_i(wx, wy); // Wall outside the grid: blocks correctly
             let displaceable = m == Material::Empty
                 || crate::materials::is_liquid(m);
             if !displaceable {
@@ -129,11 +129,11 @@ impl Grid {
         true
     }
 
-    /// Przesuwa kotwicę bryły o JEDNĄ oś, komórka po komórce, aż do `target`
-    /// albo do pierwszej kolizji (TODO: "test kolizji per-oś (X, Y osobno)").
-    /// `fixed_other`: bieżąca CAŁKOWITA pozycja na drugiej osi, trzymana
-    /// stała przez całe to wywołanie — realizacja "osobno X, potem Y", nie
-    /// ruchu po przekątnej w jednym kroku. Zwraca (nowa_pozycja, zablokowano).
+    /// Moves the body anchor along ONE axis, cell by cell, up to `target` or the
+    /// first collision (TODO: "per-axis collision test (X, Y separately)").
+    /// `fixed_other`: the current INTEGER position on the other axis, held constant
+    /// for the whole call; implements "X first, then Y", not diagonal motion in one
+    /// step. Returns (new_position, blocked).
     pub(super) fn falling_body_step_axis(
         &self,
         body: &FallingBody,
@@ -145,7 +145,7 @@ impl Grid {
         let start_i = current.floor() as isize;
         let target_i = target.floor() as isize;
         if target_i == start_i {
-            return (target, false); // ten sam komórkowy krok — sam ułamek, bez testu kolizji
+            return (target, false); // the same cell step: just the fraction, no collision test
         }
         let step = if target_i > start_i { 1 } else { -1 };
         let mut cur_i = start_i;
@@ -156,16 +156,16 @@ impl Grid {
             let next_i = cur_i + step;
             let (ax, ay) = if is_x_axis { (next_i, fixed_other) } else { (fixed_other, next_i) };
             if !self.falling_body_fits_at(body, ax, ay) {
-                return (cur_i as f32, true); // zablokowane — zostajemy na ostatniej wolnej całkowitej pozycji
+                return (cur_i as f32, true); // blocked: we stay at the last free integer position
             }
             cur_i = next_i;
         }
     }
 
-    /// Patrz `step_falling_bodies` — wołane PO ruchu, PRZED zapisem nowych
-    /// komórek bryły, więc widzi jeszcze prawdziwą zawartość docelowych
-    /// komórek. TODO: "Wejście w wodę: usuń przykryte komórki Water, lekko
-    /// zaburz sąsiednie (losowe przesunięcie w puste miejsca)".
+    /// See `step_falling_bodies`: called AFTER the move, BEFORE writing the body's
+    /// new cells, so it still sees the real contents of the target cells. TODO:
+    /// "Entering water: remove covered Water cells, slightly disturb the neighbours
+    /// (random shift into empty spots)".
     pub(super) fn falling_body_displace_liquid(&mut self, body: &FallingBody) {
         let ax = body.pos_x.floor() as isize;
         let ay = body.pos_y.floor() as isize;
@@ -182,12 +182,11 @@ impl Grid {
                 continue;
             }
             let displaced_temp = self.temperature[self.idx(wx as usize, wy as usize)];
-            // Najbliższy wolny (Empty) sąsiad w promieniu 1 — prosty,
-            // deterministyczny obchód zamiast RNG (Grid nie trzyma dotąd
-            // generatora liczb losowych jako pola). Jeśli gęsto upakowana
-            // ciecz nie zostawia wolnego miejsca, ta jedna komórka masy po
-            // prostu znika — akceptowalne uproszczenie (TODO mówi o
-            // "lekkim zaburzeniu", nie o ścisłym zachowaniu masy).
+            // The nearest free (Empty) neighbour within radius 1: a simple, deterministic
+            // walk instead of an RNG (Grid does not hold a random number generator as a
+            // field yet). If densely packed liquid leaves no free spot, this one cell of
+            // mass simply vanishes; an acceptable simplification (the TODO talks about a
+            // "slight disturbance", not strict mass conservation).
             for (ddx, ddy) in NEIGHBORS {
                 let nx = wx + ddx;
                 let ny = wy + ddy;
@@ -202,12 +201,11 @@ impl Grid {
         }
     }
 
-    /// Faza 1 (TODO): integruje grawitację + ruch wszystkich aktywnych
-    /// `FallingBody`, obsługuje wejście w wodę i skamienienie w spoczynku.
-    /// MIEJSCE W PĘTLI GRY: przed `step_gravity_liquid`/`step_gravity_solid`
-    /// — żeby `falling_body_mask` był aktualny, gdy te kroki się wykonają, i
-    /// żeby woda wyparta w tym ticku zdążyła zacząć się rozchodzić jeszcze w
-    /// tym samym ticku.
+    /// Phase 1 (TODO): integrates gravity + motion of all active `FallingBody`s,
+    /// handles entering water and petrification at rest.
+    /// PLACE IN THE GAME LOOP: before `step_gravity_liquid`/`step_gravity_solid`, so
+    /// that `falling_body_mask` is current when those steps run, and so water
+    /// displaced this tick can start spreading in the same tick.
     pub fn step_falling_bodies(&mut self, dt: f32) {
         self.falling_body_mask.iter_mut().for_each(|b| *b = false);
         if self.falling_bodies.is_empty() {
@@ -227,18 +225,16 @@ impl Grid {
                 body.vel_y = -TERMINAL_VELOCITY_M_S;
             }
 
-            // Siła normalna: jeśli bryła TU I TERAZ ma podparcie bezpośrednio
-            // pod sobą, grawitacja jest znoszona natychmiast — bez tego
-            // vel_y rosłaby bez końca, a jej wpływ na pozycję ujawniałby się
-            // dopiero leniwie, gdy ułamkowa część pozycji w końcu przekroczy
-            // granicę komórki (patrz `falling_body_step_axis`, gałąź "ten
-            // sam komórkowy krok"). To dawało piłowany ("sawtooth") przebieg
-            // prędkości: rosła aż do przekroczenia granicy, wtedy się zerowała
-            // i cykl zaczynał od nowa — `rest_ticks` nigdy nie doliczał do
-            // `REST_TICKS`, bo prędkość w danym ticku prawie zawsze była
-            // powyżej `REST_SPEED_M_S`, mimo że wizualnie bryła stała w
-            // miejscu. Sprawdzenie podparcia PRZED integracją pozycji usuwa
-            // ten efekt u źródła, zamiast łatać objaw.
+            // Normal force: if the body has support directly below it RIGHT NOW, gravity is
+            // cancelled immediately. Without it vel_y would grow forever, and its effect on
+            // the position would show only lazily, when the fractional part of the position
+            // finally crossed a cell boundary (see `falling_body_step_axis`, the "same cell
+            // step" branch). That gave a sawtooth velocity trace: it grew until the
+            // boundary was crossed, then reset to zero and the cycle started over;
+            // `rest_ticks` never reached `REST_TICKS`, because the velocity in a given tick
+            // was almost always above `REST_SPEED_M_S`, even though the body visually stood
+            // still. Checking support BEFORE integrating the position removes the effect at
+            // its source instead of patching the symptom.
             let cur_ax = body.pos_x.floor() as isize;
             let cur_ay = body.pos_y.floor() as isize;
             if body.vel_y >= 0.0 && !self.falling_body_fits_at(&body, cur_ax, cur_ay + 1) {
@@ -283,12 +279,12 @@ impl Grid {
             if body.rest_ticks < REST_TICKS {
                 still_falling.push(body);
             }
-            // Skamienienie (rest_ticks >= REST_TICKS): komórki są JUŻ w
-            // grid.material (zapisane wyżej) — nic więcej do zrobienia poza
-            // przestaniem śledzić bryłę. Jej falling_body_mask wróci na
-            // `false` od następnego ticku (przeliczane od zera na starcie
-            // tej funkcji), więc step_cell_solid/step_cell_liquid od razu
-            // przejmą te komórki, jeśli materiał się kwalifikuje.
+            // Petrification (rest_ticks >= REST_TICKS): the cells are ALREADY in
+            // grid.material (written above), nothing more to do except stop tracking the
+            // body. Its falling_body_mask goes back to `false` from the next tick
+            // (recomputed from scratch at the start of this function), so
+            // step_cell_solid/step_cell_liquid take over those cells right away if the
+            // material qualifies.
         }
 
         self.falling_bodies = still_falling;

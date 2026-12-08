@@ -1,32 +1,32 @@
-//! Przepływ cieczy napędzany ciśnieniem i wypieranie cieczy przez bryły.
+//! Pressure-driven liquid flow and displacement of liquid by bodies.
 //!
-//! Ciecz jest nieściśliwa i porusza się automatem komórkowym (grawitacja),
-//! ale przez to sama z siebie nie czuje ciśnienia gazu. Tu dla każdego
-//! połączonego zbiornika cieczy (ciecz + otwarte zawory jako łączniki)
-//! liczymy na każdej granicy ciecz–gaz ciśnienie sprowadzone do wspólnego
-//! poziomu: p_ref = p_gazu − ρ·g·y. W równowadze p_ref jest wszędzie równe
-//! (naczynia połączone, także pod różnym ciśnieniem gazu); różnica przenosi
-//! ciecz z granicy o najwyższym p_ref (gaz pcha — np. zbiornik pod
-//! ciśnieniem, powierzchnia wysoko) na granicę o najniższym (podciśnienie,
-//! nisko położone puste miejsce). Komórka gazu z celu wędruje na miejsce
-//! źródła (bąbel wraca na powierzchnię) — masa obu płynów zachowana.
+//! Liquid is incompressible and moves by a cellular automaton (gravity), but
+//! that way it does not feel gas pressure by itself. Here, for each connected
+//! liquid reservoir (liquid + open valves as connectors), we compute at every
+//! liquid–gas boundary the pressure reduced to a common level:
+//! p_ref = p_gas − ρ·g·y. At equilibrium p_ref is equal everywhere
+//! (communicating vessels, also under different gas pressures); a difference
+//! moves liquid from the boundary with the highest p_ref (the gas pushes, e.g. a
+//! pressurised tank, a high surface) to the one with the lowest (underpressure,
+//! a low empty spot). The target's gas cell moves to the source's place (the
+//! bubble returns to the surface); the mass of both fluids is conserved.
 //!
-//! Zawory: zamknięty blokuje, otwarty łączy w obie strony, zwrotny tylko w
-//! swoim kierunku (dla cieczy działa jak zaworek płytkowy: otwiera go sam
-//! przepływ, więc liczy się kierunek, nie stan otwarcia).
+//! Valves: a closed one blocks, an open one connects both ways, a check valve
+//! only in its direction (for liquid it acts like a reed valve: the flow itself
+//! opens it, so the direction matters, not the open state).
 
 use super::*;
 use std::collections::VecDeque;
 
-/// Maks. przeniesień komórek cieczy na zbiornik na tick (≈ opór przepływu).
+/// Max liquid cell transfers per reservoir per tick (≈ flow resistance).
 const MAX_TRANSFERS_PER_TICK: usize = 12;
-/// Zbiorniki większe od tego (komórki) są pomijane (koszt przeszukiwania).
+/// Reservoirs larger than this (cells) are skipped (search cost).
 const MAX_REGION_CELLS: usize = 12_000;
-/// Ciśnienie pary nad zimną wodą [Pa] — gaz rzadszy od tego (pustka, którą
-/// zaraz zaleje ciecz) nie jest celem parowania.
+/// Vapour pressure above cold water [Pa]; gas thinner than this (a void about
+/// to be flooded by liquid) is not an evaporation target.
 pub const CAVITATION_PRESSURE_PA: f64 = 2_300.0;
-/// Liczba komórek gazu, po których rozkładany jest gaz wypierany przez
-/// ciecz (albo dobierany na miejsce cieczy).
+/// Number of gas cells over which gas displaced by liquid (or drawn in to replace
+/// liquid) is spread.
 const SPREAD_CELLS: usize = 16;
 
 fn is_valve_cell(m: Material) -> bool {
@@ -38,8 +38,8 @@ impl Grid {
         self.rotating_body_mask[i] || self.falling_body_mask[i]
     }
 
-    /// Czy ciecz może przejść z komórki `a` do sąsiedniej `b` (krok (dx, dy)).
-    /// Komórki zaworu zwrotnego przepuszczają tylko w swoim kierunku.
+    /// Whether liquid can pass from cell `a` to the neighbouring `b` (step (dx, dy)).
+    /// Check valve cells pass only in their direction.
     fn liquid_step_allowed(&self, a: usize, b: usize, dx: isize, dy: isize) -> bool {
         for c in [a, b] {
             if matches!(self.material[c], Material::CheckValve | Material::CheckValveOpen) {
@@ -52,8 +52,8 @@ impl Grid {
         true
     }
 
-    /// Węzeł, przez który ciecz danego rodzaju płynie: ta ciecz albo otwarty
-    /// zawór / zawór zwrotny (łącznik). Bryła blokuje.
+    /// A node liquid of a given kind flows through: that liquid or an open valve /
+    /// check valve (a connector). A body blocks.
     fn liquid_passable(&self, i: usize, liquid: Material) -> bool {
         if self.cell_body_masked(i) {
             return false;
@@ -71,30 +71,29 @@ impl Grid {
         })
     }
 
-    /// Komórka gazu, do której może wpłynąć ciecz (nie zawór, nie pod bryłą).
+    /// A gas cell liquid can flow into (not a valve, not under a body).
     fn liquid_target_gas(&self, i: usize) -> bool {
         let m = self.material[i];
         properties(m).is_gas && !is_valve_cell(m) && !self.cell_body_masked(i) && self.gas_open(i)
     }
 
-    /// Ciśnienie sprowadzone do poziomu y = 0 dla granicy w komórce gazu `g`.
+    /// Pressure reduced to level y = 0 for a boundary in gas cell `g`.
     fn liquid_p_ref(&self, g: usize, rho: f64) -> f64 {
         let y = (g / self.width) as f64;
         self.pressure[g] as f64 - rho * self.gravity_m_s2 as f64 * y * heat::CELL_SIZE_M as f64
     }
 
-    /// Dziura: pustka po cieczy, z której bryła już wyjechała — cel cieczy.
+    /// Hole: a void left by liquid that a body has already moved out of; a liquid target.
     pub(super) fn is_hole(&self, i: usize) -> bool {
         self.material[i] == Material::BodyVoid && !self.cell_body_masked(i)
     }
 
-    /// Cel, do którego może wpłynąć ciecz: gaz (patrz `liquid_target_gas`)
-    /// albo dziura.
+    /// A target liquid can flow into: gas (see `liquid_target_gas`) or a hole.
     fn liquid_target(&self, i: usize) -> bool {
         self.liquid_target_gas(i) || self.is_hole(i)
     }
 
-    /// p_ref celu: dziura ma ciśnienie pary (kawitacja — ssie ciecz).
+    /// Target p_ref: a hole has vapour pressure (cavitation: it sucks liquid).
     fn target_p_ref(&self, t: usize, rho: f64) -> f64 {
         if self.is_hole(t) {
             let y = (t / self.width) as f64;
@@ -104,8 +103,8 @@ impl Grid {
         }
     }
 
-    /// Zbiorniki cieczy (komórki cieczy + łączniki-zawory) w obszarze
-    /// przetwarzanym; zbyt duże pominięte.
+    /// Liquid reservoirs (liquid cells + valve connectors) in the processed area;
+    /// too large ones skipped.
     fn liquid_regions(&self) -> Vec<(Material, Vec<usize>)> {
         let n = self.width * self.height;
         let mut seen = vec![false; n];
@@ -143,7 +142,7 @@ impl Grid {
         out
     }
 
-    /// Wołane raz na tick, po automacie cieczy.
+    /// Called once per tick, after the liquid automaton.
     pub fn step_liquid_pressure_flow(&mut self) {
         for v in self.liquid_pending_chunks.iter_mut() {
             *v = false;
@@ -155,20 +154,20 @@ impl Grid {
                 moved += 1;
             }
             if moved == MAX_TRANSFERS_PER_TICK {
-                // Zostało więcej do przeniesienia: chunki zbiornika nie
-                // zasypiają (sama ciecz w spoczynku wygląda na nieaktywną).
+                // More left to transfer: the reservoir's chunks do not go to sleep (liquid at
+                // rest alone looks inactive).
                 for &i in &region {
                     let c = self.chunk_of(i % self.width, i / self.width);
                     self.liquid_pending_chunks[c] = true;
                 }
             }
         }
-        // Świeża hydrostatyka dla sił na bryły w następnym ticku.
+        // Fresh hydrostatics for the forces on bodies in the next tick.
         self.refresh_liquid_refs();
     }
 
-    /// Jedno przeniesienie komórki cieczy w zbiorniku `region` (jeśli jest
-    /// różnica ciśnień). Zwraca, czy coś przeniesiono.
+    /// One liquid cell transfer in reservoir `region` (if there is a pressure
+    /// difference). Returns whether anything was moved.
     fn liquid_transfer_once(&mut self, region: &[usize], liquid: Material) -> bool {
         let rho = properties(liquid).density as f64;
         let cs = heat::CELL_SIZE_M as f64;
@@ -201,10 +200,10 @@ impl Grid {
         if sources[0].2 - min_ref <= threshold {
             return false;
         }
-        // Źródła od najmocniej pchającego: skierowane przeszukiwanie od
-        // komórki cieczy przy źródle do najsłabszego osiągalnego celu. Źródło
-        // leżące w części już przeszukanej (ta sama część układu za zaworami)
-        // jest pomijane — kolejne próby sprawdzają inne odcinki.
+        // Sources from the strongest pusher: a directed search from the liquid cell at
+        // the source to the weakest reachable target. A source lying in an already
+        // searched part (the same part of the system behind valves) is skipped; later
+        // attempts check other sections.
         let mut covered: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut tried = 0;
         for &(src_liq, _src_gas, src_ref) in &sources {
@@ -228,9 +227,8 @@ impl Grid {
         false
     }
 
-    /// Skierowane BFS od komórki cieczy `from`: najsłabszy (najniższe p_ref)
-    /// osiągalny cel gazowy. Zwraca (cel, dodatkowy próg — otwarcie zaworów
-    /// zwrotnych na drodze).
+    /// Directed BFS from liquid cell `from`: the weakest (lowest p_ref) reachable
+    /// gas target. Returns (target, extra threshold: opening check valves on the way).
     fn liquid_best_target(&self, from: usize, liquid: Material, rho: f64) -> (Option<(usize, f64)>, Vec<usize>) {
         let mut seen = std::collections::HashMap::new();
         let mut q = VecDeque::new();
@@ -243,8 +241,8 @@ impl Grid {
                 if !self.liquid_step_allowed(i, nb, dx, dy) {
                     continue;
                 }
-                // Cel: gaz przy cieczy (nie przy samym zaworze — ciecz wpływa
-                // do gazu z komórki cieczy albo z wylotu zaworu).
+                // Target: gas next to liquid (not next to the valve itself: liquid flows into
+                // gas from a liquid cell or from a valve outlet).
                 if nb != from && self.liquid_target(nb) {
                     let r = self.target_p_ref(nb, rho);
                     if best.is_none_or(|(_, br, _)| r < br) {
@@ -267,13 +265,13 @@ impl Grid {
         (best, seen.into_keys().collect())
     }
 
-    /// Ciecz z komórki `liq` do komórki gazu `gas`; gaz celu trafia na
-    /// miejsce cieczy (bąbel). Obie komórki budzone, ścianki celu zerowane.
+    /// Liquid from cell `liq` into gas cell `gas`; the target's gas goes to the
+    /// liquid's place (a bubble). Both cells woken, the target's faces zeroed.
     fn move_liquid_cell(&mut self, liq: usize, gas: usize) {
         let (lx, ly) = ((liq % self.width) as isize, (liq / self.width) as isize);
         let (gx, gy) = ((gas % self.width) as isize, (gas / self.width) as isize);
         if self.is_hole(gas) {
-            // Dziura zalana cieczą; na miejscu źródła (przy gazie) — gaz.
+            // Hole flooded with liquid; at the source's place (next to gas): gas.
             self.material[gas] = self.material[liq];
             self.temperature[gas] = self.temperature[liq];
             self.fuel_fraction[gas] = self.fuel_fraction[liq];
@@ -287,11 +285,11 @@ impl Grid {
         }
         self.set_cell_face_velocity(gx as usize, gy as usize, 0.0, 0.0);
         self.phi_prev[liq] = 1.0 - self.body_fraction[liq];
-        // Miejsce zwolnione przez ciecz wypełnia gaz z sąsiedztwa (rozpręża
-        // się), a nie przeniesiona pustka — próżnia obok gazu pod ciśnieniem
-        // dawała w solverze gwałtowny napływ z przestrzeleniem.
-        // Gaz dobierany z kilkunastu najbliższych komórek (nie tylko z
-        // sąsiadów — ci dostawali chwilowe podciśnienie przy bryłach).
+        // The place freed by the liquid is filled by gas from the neighbourhood (which
+        // expands), not a moved void: vacuum next to pressurised gas gave a violent
+        // inflow with overshoot in the solver. Gas is drawn from a dozen or so of the
+        // nearest cells (not only the neighbours, which got momentary underpressure
+        // next to bodies).
         let near = self.gas_neighbourhood(liq, SPREAD_CELLS);
         if !near.is_empty() {
             let rho_ref = near.iter().map(|&n| self.cell_gas_density(n)).sum::<f64>() / near.len() as f64;
@@ -316,19 +314,19 @@ impl Grid {
         self.wake_cell(gx as usize, gy as usize);
     }
 
-    /// Próżnia obok gazu: komórka gazu (prawie) bez masy, której otwarci
-    /// sąsiedzi mają zwykłą gęstość — zostaje po cieczy i bryłach
-    /// (odsłonięcia, zamiany komórek). Dla solvera to skok ciśnienia do zera,
-    /// a gwałtowny napływ przestrzeliwał (pojedyncze komórki ~40 kg/m³,
-    /// dziesiątki MPa). Naprawdę gaz wypełnia ją od razu, więc dostaje gaz z
-    /// kilkunastu najbliższych komórek (gęstość otoczenia × objętość otwarta).
+    /// Vacuum next to gas: a gas cell with (almost) no mass whose open neighbours
+    /// have normal density; left behind by liquid and bodies (uncoverings, cell
+    /// swaps). For the solver it is a pressure jump to zero, and the violent inflow
+    /// overshot (single cells ~40 kg/m³, tens of MPa). In reality gas fills it at
+    /// once, so it gets gas from a dozen or so of the nearest cells (ambient density
+    /// × open volume).
     pub(super) fn fill_vacuum_cells(&mut self) {
         let n = self.width * self.height;
-        // Kandydaci (prawie pusta komórka gazu) szukani równolegle — w
-        // typowej scenie nie ma żadnego, a pełny przegląd kosztował ~1 ms
-        // na podkrok. Warunek sprawdzany ponownie niżej, na bieżącym stanie.
+        // Candidates (an almost empty gas cell) are searched in parallel: a typical
+        // scene has none, and a full scan cost ~1 ms per substep. The condition is
+        // checked again below, on the current state.
         let me = &*self;
-        // Gęstość (NaN — komórka zamknięta dla gazu) raz na komórkę.
+        // Density (NaN: a cell closed to gas) once per cell.
         let dens: Vec<f64> = (0..n).into_par_iter().map(|i| if me.gas_open(i) { species::total_density(&me.gas[i]) } else { f64::NAN }).collect();
         let is_vacuum = |i: usize| -> bool {
             if dens[i].is_nan() || !me.process_mask[i] {
@@ -362,9 +360,9 @@ impl Grid {
             if cnt == 0 || have >= 0.05 * phi * sum / cnt as f64 {
                 continue;
             }
-            // Przy bryle podciśnienie jest fizyczne (ssanie tłoka — solver
-            // liczy je ze zmiany objętości φ − φ_prev); napełnianie gazem
-            // przeciekającym przez komórki przecięte osłabiało pompy.
+            // Next to a body underpressure is physical (piston suction: the solver computes
+            // it from the volume change φ − φ_prev); filling with gas leaking through cut
+            // cells weakened the pumps.
             if self.body_fraction[i] > 0.0 || self.neighbors4(i).any(|(nb, _, _)| self.body_fraction[nb] > 0.0) {
                 continue;
             }
@@ -391,15 +389,15 @@ impl Grid {
         }
     }
 
-    /// Gaz z komórki zalewanej cieczą do jednego sąsiada najlepiej
-    /// połączonego z resztą gazu (najwięcej otwartych sąsiadów; remis — w
-    /// górę). Zwraca false, gdy gaz nie ma ujścia (komórka nie może być celem).
+    /// Gas from a cell being flooded by liquid into the one neighbour best connected
+    /// to the rest of the gas (most open neighbours; on a tie, upwards). Returns
+    /// false when the gas has no outlet (the cell cannot be a target).
     pub(super) fn push_gas_out(&mut self, t: usize) -> bool {
         if self.gas_outlet(t).is_none() {
             return false;
         }
-        // Rozłożony po najbliższym otoczeniu gazu: wepchnięty do jednego
-        // sąsiada dawał przy bryle chwilowe ~2 bar (kopnięcia siły).
+        // Spread over the nearest gas neighbourhood: pushed into one neighbour it gave
+        // a momentary ~2 bar next to a body (force kicks).
         let near = self.gas_neighbourhood(t, SPREAD_CELLS);
         let k = near.len();
         for (c, &n) in near.iter().enumerate() {
@@ -407,17 +405,17 @@ impl Grid {
             self.move_gas(t, n, (1.0 / k as f32 / rem.max(1e-6)).min(1.0));
         }
         self.gas[t] = species::NO_GAS;
-        // Ciśnienie od razu (nie dopiero po kroku gazu): kolejne wypierania w
-        // tym samym podkroku widzą sprężoną kieszeń i wybierają inny cel —
-        // inaczej mała kieszeń zapadała się do jednej komórki (dziesiątki bar).
+        // Pressure right away (not only after the gas step): further displacements in
+        // the same substep see the compressed pocket and pick another target; otherwise
+        // a small pocket collapsed into one cell (tens of bar).
         for &n in &near {
             self.pressure[n] = self.cell_gas_pressure(n) as f32;
         }
         true
     }
 
-    /// Do `max` najbliższych komórek gazu połączonych z komórką `t` (BFS po
-    /// otwartym gazie, bez komórek pod bryłą i zaworów; bez samej `t`).
+    /// Up to `max` nearest gas cells connected to cell `t` (BFS over open gas,
+    /// without cells under a body and valves; without `t` itself).
     fn gas_neighbourhood(&self, t: usize, max: usize) -> Vec<usize> {
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -454,11 +452,11 @@ impl Grid {
         best.map(|(n, _)| n)
     }
 
-    /// Bryła zajęła komórkę cieczy `i`: ciecz przesuwa się (przez ciecz i
-    /// zawory, zgodnie z ich kierunkiem) do dziury — najpierw z tego samego
-    /// ruchu (`holes`, opływ) — a gdy żadnej nie ma w zasięgu, do najbliższego
-    /// gazu z ujściem. Komórka staje się pustką (`BodyVoid`). Zwraca false przy
-    /// blokadzie hydraulicznej (ciecz zostaje pod bryłą).
+    /// A body has taken liquid cell `i`: the liquid moves (through liquid and
+    /// valves, following their direction) to a hole, first one from the same move
+    /// (`holes`, flowing around), and when none is in range, to the nearest gas
+    /// with an outlet. The cell becomes a void (`BodyVoid`). Returns false on a
+    /// hydraulic lock (the liquid stays under the body).
     pub(super) fn displace_liquid_from(&mut self, i: usize, holes: &mut std::collections::HashSet<usize>) -> bool {
         let liquid = self.material[i];
         let rho = properties(liquid).density as f64;
@@ -482,9 +480,8 @@ impl Grid {
                     continue;
                 }
                 if self.liquid_target_gas(nb) {
-                    // Ciecz idzie tam, gdzie najłatwiej: najniższe p_ref
-                    // (swobodne lustro), a nie do najbliższego gazu — mała
-                    // kieszeń uwięziona przy bryle byłaby sprężana bez końca.
+                    // Liquid goes where it is easiest: the lowest p_ref (the free surface), not the
+                    // nearest gas; a small pocket trapped next to a body would be compressed forever.
                     let r = self.liquid_p_ref(nb, rho);
                     if gas_t.is_none_or(|(_, br)| r < br) && self.gas_outlet(nb).is_some() {
                         gas_t = Some((nb, r));
@@ -526,10 +523,10 @@ impl Grid {
         true
     }
 
-    /// Dziura `h` za bryłą od razu zalewana cieczą z najbliższej swobodnej
-    /// powierzchni połączonej cieczą (woda wpływa za wynurzającym się ciałem,
-    /// lustro opada). Zwraca false, gdy ciecz nie ma dojścia — wtedy to
-    /// prawdziwa pustka (kawitacja, ssanie tłoka).
+    /// Hole `h` behind a body is flooded at once with liquid from the nearest free
+    /// surface connected by liquid (water flows in behind an emerging body, the
+    /// surface drops). Returns false when the liquid has no access; then it is a
+    /// real void (cavitation, piston suction).
     pub(super) fn fill_hole_from_surface(&mut self, h: usize) -> bool {
         let Some(liquid) = self.neighbors4(h).map(|(n, _, _)| self.material[n]).find(|&m| is_liquid(m)) else { return false };
         let rho = properties(liquid).density as f64;
@@ -540,14 +537,14 @@ impl Grid {
         let mut source = None;
         'bfs: while let Some(c) = q.pop_front() {
             for (nb, dx, dy) in self.neighbors4(c) {
-                // Ciecz płynie nb → c (wstecz po kierunku przeszukiwania).
+                // Liquid flows nb → c (backwards along the search direction).
                 if seen.contains(&nb) || !self.liquid_step_allowed(nb, c, -dx, -dy) || !self.liquid_passable(nb, liquid) {
                     continue;
                 }
                 seen.insert(nb);
                 if self.material[nb] == liquid {
-                    // Źródło: ciecz przy gazie (jej miejsce zajmie gaz), która
-                    // pcha mocniej niż pustka ssie.
+                    // Source: liquid next to gas (gas takes its place) that pushes harder than the
+                    // void sucks.
                     let gas = self.neighbors4(nb).map(|(g, _, _)| g).find(|&g| self.liquid_target_gas(g));
                     if let Some(g) = gas {
                         if self.liquid_p_ref(g, rho) > self.target_p_ref(h, rho) {
@@ -567,11 +564,11 @@ impl Grid {
         true
     }
 
-    /// Hydrostatyka: p_ref każdego zbiornika i ciśnienie gazu nad nim
-    /// (mediany granic z gazem, granice przy bryłach pomijane, jeśli są
-    /// inne — przy poruszającej się bryle gaz ma chwilowe skoki), a dla
-    /// każdej bryły dotykającej cieczy: (p_ref, gęstość, p gazu) tej cieczy —
-    /// pustki pod bryłą dostają ciśnienie otaczającej cieczy.
+    /// Hydrostatics: p_ref of each reservoir and the gas pressure above it (medians
+    /// of the gas boundaries; boundaries next to bodies skipped if there are others,
+    /// since next to a moving body the gas has momentary spikes), and for each body
+    /// touching liquid: (p_ref, density, gas p) of that liquid; voids under a body
+    /// get the pressure of the surrounding liquid.
     pub(super) fn refresh_liquid_refs(&mut self) -> Vec<(Material, Vec<usize>)> {
         let n = self.width * self.height;
         if self.liquid_ref.len() != n {
@@ -582,17 +579,17 @@ impl Grid {
             *v = f32::NAN;
         }
         let regions = self.liquid_regions();
-        // Poziom cieczy tylko z granic z dużymi obszarami gazu: mała kieszeń
-        // przy bryle (sprężana albo rozprężana przez ruch bryły) dawała
-        // grupie wody ciśnienie rzędu 10–40 bar.
-        // Bryły mokre w poprzednim odświeżeniu (suche — np. tłoki silników w
-        // samym gazie — bez kosztu przeszukiwania).
+        // Liquid level only from boundaries with large gas areas: a small pocket next to
+        // a body (compressed or expanded by the body's motion) gave a group of water a
+        // pressure of 10–40 bar.
+        // Bodies wet in the previous refresh (dry ones, e.g. engine pistons in gas
+        // only, cost no search).
         let wet: Vec<usize> = (0..self.rotating_bodies.len()).filter(|&b| self.body_liquid.get(b).is_some_and(|l| l.0.is_finite())).collect();
         let pockets = if wet.is_empty() { vec![0u8; n] } else { self.small_gas_pockets(&wet) };
-        // Hydrostatyka tylko dla cieczy podpartej: komórka cieczy z gazem
-        // pod spodem spada (strumień z rynny), więc nie należy do lustra
-        // zbiornika, a jej boki zawyżały medianę p_ref wody w czerpaku, na
-        // który spada. Zbiornik dzielony na grupy połączone bez takich komórek.
+        // Hydrostatics only for supported liquid: a liquid cell with gas below falls (a
+        // stream from a gutter), so it is not part of the reservoir's surface, and its
+        // sides inflated the p_ref median of the water in the scoop it falls into. The
+        // reservoir is split into groups connected without such cells.
         let mut in_region = vec![false; n];
         let mut done = vec![false; n];
         for (liquid, region) in &regions {
@@ -618,9 +615,9 @@ impl Grid {
                         }
                     }
                 }
-                // Granice w trzech klasach: z dala od brył, przy bryle w
-                // komórce czystej, w komórce przeciętej przez bryłę (tam gaz
-                // bywa chwilowo ściśnięty) — brana pierwsza niepusta.
+                // Boundaries in three classes: away from bodies, next to a body in a clean cell,
+                // in a cell cut by a body (gas there is sometimes momentarily compressed); the
+                // first non-empty one is taken.
                 let mut tiers: [(Vec<f64>, Vec<f64>); 3] = Default::default();
                 for &i in &group {
                     if self.material[i] != *liquid {

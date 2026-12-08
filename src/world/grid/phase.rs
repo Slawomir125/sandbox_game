@@ -1,38 +1,38 @@
-//! Przemiany fazowe (krok 6, M2) i destrukcja falą ciśnienia.
+//! Phase changes (step 6, M2) and destruction by pressure waves.
 //!
-//! Ciecz ↔ para ↔ mgła dla substancji lotnych (`species::Volatile`):
-//! - **parowanie/skraplanie na granicy ciecz–gaz**: gaz przy powierzchni
-//!   cieczy dąży do ciśnienia cząstkowego równowagowego xᵢ·p_sat,ᵢ(T_cieczy)
-//!   (prawo Raoulta, p_sat z równania Antoine'a), ciepło utajone pobierane z
-//!   cieczy / oddawane do niej,
-//! - **wrzenie**: ciecz cieplejsza niż jej temperatura wrzenia pod lokalnym
-//!   ciśnieniem zamienia nadwyżkę ciepła jawnego w parę (temperatura stoi na
-//!   punkcie wrzenia — "plateau"),
-//! - **para ↔ mgła w gazie**: przesycona para skrapla się w krople (mgła),
-//!   mgła w nienasyconym gazie paruje,
-//! - **opadanie mgły**: krople opadają względem gazu, zbierają się na
-//!   powierzchniach i w końcu tworzą komórkę cieczy (skraplacz destylacji).
+//! Liquid ↔ vapour ↔ mist for volatile substances (`species::Volatile`):
+//! - **evaporation/condensation at the liquid–gas boundary**: gas at the liquid
+//!   surface tends to the equilibrium partial pressure xᵢ·p_sat,ᵢ(T_liquid)
+//!   (Raoult's law, p_sat from the Antoine equation), latent heat taken from /
+//!   given to the liquid,
+//! - **boiling**: liquid warmer than its boiling point at the local pressure
+//!   turns the excess sensible heat into vapour (the temperature stays at the
+//!   boiling point, a "plateau"),
+//! - **vapour ↔ mist in gas**: supersaturated vapour condenses into droplets
+//!   (mist), mist in unsaturated gas evaporates,
+//! - **mist settling**: droplets fall relative to the gas, collect on surfaces
+//!   and eventually form a liquid cell (a distillation condenser).
 //!
-//! Komórka cieczy niesie ułamek wypełnienia w `fuel_fraction` (1 = pełna);
-//! skład mieszaniny woda/etanol w `composition` (udziały masowe).
+//! A liquid cell carries its fill fraction in `fuel_fraction` (1 = full); the
+//! water/ethanol mixture composition in `composition` (mass fractions).
 
 use super::*;
 use crate::simulation::species::{volatile_props, Volatile, ALL_VOLATILES};
 
-/// Ułamek odchyłki od równowagi parowania niwelowany na tick (współczynnik
-/// wymiany masy przy powierzchni — gaz przy granicy szybko się nasyca, dalszy
-/// transport robi dyfuzja/konwekcja).
+/// Fraction of the deviation from evaporation equilibrium removed per tick (the
+/// surface mass transfer coefficient: gas at the boundary saturates quickly,
+/// further transport is done by diffusion/convection).
 const INTERFACE_RELAXATION: f64 = 0.2;
-/// Jw. dla pary ↔ mgły wewnątrz komórki gazu (zarodkowanie kropel).
+/// Same as above for vapour ↔ mist inside a gas cell (droplet nucleation).
 const MIST_RELAXATION: f64 = 0.5;
-/// Prędkość opadania kropel względem gazu [m/s] (mżawka, ~100 µm).
+/// Droplet settling speed relative to the gas [m/s] (drizzle, ~100 µm).
 const MIST_SETTLING_SPEED: f32 = 0.25;
-/// Udział objętościowy cieczy w komórce, przy którym mgła zlewa się w ciecz.
+/// Volume fraction of liquid in a cell at which mist merges into liquid.
 const MIST_COALESCE_VOLUME_FRACTION: f64 = 0.5;
-/// Komórka cieczy z mniejszym wypełnieniem znika (staje się gazem).
+/// A liquid cell with a smaller fill disappears (becomes gas).
 const MIN_LIQUID_FILL: f32 = 1e-4;
 
-/// Składniki lotne cieczy w komórce: (substancja, udział masowy).
+/// Volatile components of the liquid in a cell: (substance, mass fraction).
 fn liquid_components(m: Material, comp: &Composition) -> ([(Volatile, f64); 2], usize) {
     let mut out = [(Volatile::Water, 0.0); 2];
     match m {
@@ -77,7 +77,7 @@ fn liquid_components(m: Material, comp: &Composition) -> ([(Volatile, f64); 2], 
     }
 }
 
-/// Gęstość mieszaniny cieczy (objętości addytywne).
+/// Density of the liquid mixture (additive volumes).
 fn mixture_liquid_density(c: &[(Volatile, f64)]) -> f64 {
     let inv: f64 = c.iter().map(|(v, w)| w / volatile_props(*v).liquid_density).sum();
     if inv <= 0.0 { 1000.0 } else { 1.0 / inv }
@@ -87,7 +87,7 @@ fn mixture_liquid_cp(c: &[(Volatile, f64)]) -> f64 {
     c.iter().map(|(v, w)| w * volatile_props(*v).liquid_cp).sum::<f64>().max(1.0)
 }
 
-/// Udziały molowe składników cieczy.
+/// Mole fractions of the liquid components.
 fn mole_fractions(c: &[(Volatile, f64)]) -> [f64; 2] {
     let mut x = [0.0; 2];
     let total: f64 = c
@@ -103,7 +103,7 @@ fn mole_fractions(c: &[(Volatile, f64)]) -> [f64; 2] {
     x
 }
 
-/// Temperatura wrzenia mieszaniny pod ciśnieniem p: Σ xᵢ·p_sat,ᵢ(T) = p.
+/// Boiling point of the mixture at pressure p: Σ xᵢ·p_sat,ᵢ(T) = p.
 fn mixture_boiling_point(c: &[(Volatile, f64)], pressure: f64) -> f64 {
     if c.len() == 1 {
         return species::boiling_temperature(c[0].0, pressure);
@@ -143,8 +143,8 @@ fn composition_from_components(c: &[(Volatile, f64)]) -> Composition {
 }
 
 impl Grid {
-    /// Temperatura wrzenia cieczy w komórce pod ciśnieniem `pressure` [K]
-    /// (None dla nie-cieczy).
+    /// Boiling point of the liquid in a cell at pressure `pressure` [K] (None for
+    /// non-liquids).
     pub(super) fn liquid_boiling_point_at(&self, i: usize, pressure: f64) -> Option<f64> {
         let (c, n) = liquid_components(self.material[i], &self.composition[i]);
         if n == 0 {
@@ -153,7 +153,7 @@ impl Grid {
         Some(mixture_boiling_point(&c[..n], pressure.max(1.0)))
     }
 
-    /// Masa cieczy w komórce [kg] i jej składniki.
+    /// Liquid mass in a cell [kg] and its components.
     fn liquid_state(&self, i: usize) -> (f64, [(Volatile, f64); 2], usize) {
         let (c, n) = liquid_components(self.material[i], &self.composition[i]);
         let rho = mixture_liquid_density(&c[..n]);
@@ -161,7 +161,7 @@ impl Grid {
         (mass, c, n)
     }
 
-    /// Zapisuje masy składników z powrotem jako wypełnienie + skład.
+    /// Writes the component masses back as fill + composition.
     fn store_liquid(&mut self, i: usize, masses: &[(Volatile, f64)]) {
         let total: f64 = masses.iter().map(|(_, m)| m.max(0.0)).sum();
         if total <= 0.0 {
@@ -176,14 +176,14 @@ impl Grid {
         }
     }
 
-    /// Komórka zwolniona (ciecz wyparowała, paliwo się wypaliło) staje się
-    /// gazem; jej objętość wypełnia gaz od sąsiadów (masa zachowana —
-    /// każdy gazowy sąsiad oddaje część swojego gazu).
+    /// A freed cell (liquid evaporated, fuel burnt out) becomes gas; gas from the
+    /// neighbours fills its volume (mass conserved: each gaseous neighbour gives
+    /// part of its gas).
     pub(super) fn convert_to_gas_from_neighbors(&mut self, i: usize) {
         self.convert_to_gas_from_neighbors_as(i, Material::Empty);
     }
 
-    /// Jak wyżej, z wybranym materiałem gazowym (np. otwarty zawór).
+    /// As above, with a chosen gaseous material (e.g. an open valve).
     pub(super) fn convert_to_gas_from_neighbors_as(&mut self, i: usize, gas_material: Material) {
         let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
         self.material[i] = gas_material;
@@ -202,8 +202,8 @@ impl Grid {
             }
         }
         if nbs.is_empty() {
-            // Brak gazu obok (np. zamknięta komórka) — próżnia o temperaturze
-            // poprzedniej zawartości; wypełni się, gdy coś się otworzy.
+            // No gas nearby (e.g. an enclosed cell): vacuum at the temperature of the
+            // previous contents; it fills when something opens.
             return;
         }
         let share = 1.0 / (nbs.len() as f32 + 1.0);
@@ -218,10 +218,10 @@ impl Grid {
         self.wake_cell(x as usize, y as usize);
     }
 
-    /// Komórka gazowa `i` (zwolniona przez bryłę, otwarty pusty zawór)
-    /// dostaje gaz od sąsiadów do ich gęstości. Masa zabrana z sąsiedztwa;
-    /// pustej komórki nie zostawiamy — solver linearyzuje ją przy p* ≈ 0 i
-    /// wciąga do niej dziesiątki bar. `phi_prev[i]` musi być już aktualne.
+    /// Gas cell `i` (freed by a body, an open empty valve) gets gas from the
+    /// neighbours up to their density. Mass is taken from the neighbourhood; we do
+    /// not leave an empty cell, because the solver linearises it at p* ≈ 0 and pulls
+    /// tens of bar into it. `phi_prev[i]` must already be current.
     pub(super) fn fill_to_neighbour_density(&mut self, i: usize) {
         let refs: Vec<usize> = self
             .neighbors4(i)
@@ -229,7 +229,7 @@ impl Grid {
             .filter(|&n| self.gas_open(n) && species::total_density(&self.gas[n]) > 0.0)
             .collect();
         if refs.is_empty() {
-            return; // brak gazu obok — wypełni się, gdy coś się otworzy
+            return; // no gas nearby; it fills when something opens
         }
         let have = species::total_density(&self.gas[i]);
         if have <= 0.0 {
@@ -243,9 +243,8 @@ impl Grid {
         self.wake_cell(i % self.width, i / self.width);
     }
 
-    /// Dodaje masę `dm` [kg] gatunku `s` do komórki gazu, wnoszoną w
-    /// temperaturze `t_src` (energia jawna dodawanej masy), plus `extra_j`
-    /// dżuli ciepła.
+    /// Adds mass `dm` [kg] of species `s` to a gas cell, brought in at temperature
+    /// `t_src` (sensible energy of the added mass), plus `extra_j` joules of heat.
     pub(super) fn add_species_mass(&mut self, i: usize, s: Species, dm: f64, t_src: f64, extra_j: f64) {
         let v = combustion::CELL_VOLUME_M3 as f64;
         let mut added = species::NO_GAS;
@@ -282,18 +281,17 @@ impl Grid {
                     continue;
                 }
                 let n = ny as usize * self.width + nx as usize;
-                // Kieszeń pod bryłą (objętość bryły) nie jest powierzchnią
-                // swobodną — bez parowania do niej.
-                // Pustka kawitacyjna (gaz prawie bez masy, zaraz zaleje ją
-                // ciecz) też nie: wrzenie liczone do ~0 Pa zamieniałoby w parę
-                // dużą część komórki cieczy naraz.
+                // The pocket under a body (the body's volume) is not a free surface: no
+                // evaporation into it. A cavitation void (gas with almost no mass, about to be
+                // flooded by liquid) neither: boiling computed down to ~0 Pa would turn a large
+                // part of the liquid cell into vapour at once.
                 if self.gas_open(n) && !self.rotating_body_mask[n] && self.cell_gas_pressure(n) >= 1.5 * super::liquid_flow::CAVITATION_PRESSURE_PA {
                     gas_nbs[n_gas] = n;
                     n_gas += 1;
                 }
             }
             if n_gas == 0 {
-                continue; // ciecz bez kontaktu z gazem — nic nie paruje
+                continue; // liquid without contact with gas: nothing evaporates
             }
             let (mass, comps, nc) = self.liquid_state(i);
             if mass <= 0.0 {
@@ -305,16 +303,16 @@ impl Grid {
             let cp_l = mixture_liquid_cp(comps);
             let mut t_l = self.temperature[i] as f64;
 
-            // Wrzenie liczone względem ciśnienia gazu PRZED wymianą w tym
-            // kroku (solver gazu rozładuje parę w następnym), potem wymiana
-            // masy na granicy, a na końcu ponowne przycięcie do tego samego
-            // punktu wrzenia — ciepło utajone ze skraplania na cieczy nie może
-            // jej przegrzać ponad punkt wrzenia (nadwyżka wraca jako para).
+            // Boiling computed against the gas pressure BEFORE this step's exchange (the
+            // gas solver will relieve the vapour in the next one), then the mass exchange
+            // at the boundary, and finally clipping again to the same boiling point: latent
+            // heat from condensation on the liquid must not superheat it above the boiling
+            // point (the excess goes back as vapour).
             let p_loc: f64 =
                 gas_nbs[..n_gas].iter().map(|&n| self.cell_gas_pressure(n)).sum::<f64>() / n_gas as f64;
             for pass in 0..2 {
                 if pass == 1 {
-                // ── Parowanie / skraplanie do równowagi przy powierzchni ─────
+                // ── Evaporation / condensation to equilibrium at the surface ─────
                 let liquid_total: f64 = masses.iter().map(|(_, m)| m).sum();
                 if liquid_total > 0.0 {
                     let comps_now: Vec<(Volatile, f64)> =
@@ -336,8 +334,8 @@ impl Grid {
                                     continue;
                                 }
                                 masses[k].1 -= dm;
-                                // Ciepło utajone z cieczy; para wnosi swoją
-                                // energię jawną w temperaturze cieczy.
+                                // Latent heat from the liquid; the vapour brings its sensible energy at the
+                                // liquid temperature.
                                 t_l -= dm * vp.latent_heat / (liquid_total * cp_l).max(1e-9);
                                 self.add_species_mass(n, vp.vapor, dm, t_l, 0.0);
                             } else if dm < 0.0 && !fill_full {
@@ -345,8 +343,8 @@ impl Grid {
                                 if take <= 0.0 {
                                     continue;
                                 }
-                                // Para opuszcza gaz (w jego temperaturze), ciecz
-                                // zyskuje masę + ciepło utajone.
+                                // Vapour leaves the gas (at its temperature), the liquid gains mass + latent
+                                // heat.
                                 let mut removed = species::NO_GAS;
                                 removed[vp.vapor as usize] = (take / v_cell) as f32;
                                 let e_g = species::internal_energy(&self.gas[n], t_g)
@@ -365,9 +363,9 @@ impl Grid {
                     }
                 }
                 }
-                // ── Wrzenie ──────────────────────────────────────────────────
-                // Na końcu (po wymianie na granicy, która może ciecz dogrzać
-                // skraplaniem): nadwyżka ponad punkt wrzenia → para.
+                // ── Boiling ──────────────────────────────────────────────────
+                // At the end (after the boundary exchange, which can heat the liquid by
+                // condensation): the excess above the boiling point → vapour.
                 let mass: f64 = masses.iter().map(|(_, m)| m).sum();
                 let comps_b: Vec<(Volatile, f64)> = if mass > 0.0 {
                     masses.iter().map(|(v, m)| (*v, m / mass)).collect()
@@ -379,7 +377,7 @@ impl Grid {
                 let t_boil = mixture_boiling_point(comps, p_loc.max(1.0));
                 if t_l > t_boil && mass > 0.0 {
                     let x_mol = mole_fractions(comps);
-                    // Skład pary w równowadze (udziały molowe ∝ xᵢ·p_sat,ᵢ).
+                    // Equilibrium vapour composition (mole fractions ∝ xᵢ·p_sat,ᵢ).
                     let mut y_mass = [0.0f64; 2];
                     let mut tot = 0.0;
                     for (k, (v, _)) in comps.iter().enumerate() {
@@ -423,8 +421,8 @@ impl Grid {
         }
     }
 
-    /// Para ↔ mgła wewnątrz komórek gazu (przesycenie → krople, krople w
-    /// nienasyconym gazie → para), z ciepłem utajonym.
+    /// Vapour ↔ mist inside gas cells (supersaturation → droplets, droplets in
+    /// unsaturated gas → vapour), with latent heat.
     pub(super) fn step_vapor_mist(&mut self, _dt: f32) {
         let gas = &mut self.gas;
         let temperature = &mut self.temperature;
@@ -439,8 +437,8 @@ impl Grid {
                     return;
                 }
                 let tk = *t as f64;
-                // Energia liczona dopiero przy pierwszej przemianie (zwykle
-                // żadnej — w większości komórek nie ma par ani mgieł).
+                // Energy computed only at the first phase change (usually none: most cells
+                // have no vapours or mists).
                 let mut e: Option<f64> = None;
                 for v in ALL_VOLATILES {
                     let vp = volatile_props(v);
@@ -455,7 +453,7 @@ impl Grid {
                     let d = if rho_v > rho_sat {
                         MIST_RELAXATION * (rho_v - rho_sat) // skraplanie (+)
                     } else {
-                        -(MIST_RELAXATION * (rho_sat - rho_v)).min(rho_m) // parowanie mgły (−)
+                        -(MIST_RELAXATION * (rho_sat - rho_v)).min(rho_m) // mist evaporation (−)
                     };
                     if d == 0.0 {
                         continue;
@@ -474,7 +472,7 @@ impl Grid {
             });
     }
 
-    /// Opadanie kropel, osiadanie na cieczy, zlewanie się w nową ciecz.
+    /// Droplet settling, deposition on liquid, merging into new liquid.
     pub(super) fn step_mist_settling(&mut self, dt: f32) {
         let w = self.width;
         let h = self.height;
@@ -485,11 +483,10 @@ impl Grid {
             (Species::GasolineMist, Volatile::Gasoline),
             (Species::DieselMist, Volatile::Diesel),
         ];
-        // Od dołu do góry: komórka oddaje krople w dół, zanim sama dostanie
-        // krople z góry (każda kropla przesuwa się najwyżej o 1 komórkę/tick).
-        // Komórka dostaje krople dopiero od komórki nad nią — przetwarzanej
-        // później — więc wystarczy przejść po komórkach, które mają mgłę już
-        // na początku (zbieranych równolegle, w tej samej kolejności).
+        // Bottom to top: a cell passes droplets down before it gets droplets from above
+        // (each droplet moves at most 1 cell/tick). A cell gets droplets only from the
+        // cell above it, which is processed later, so it is enough to walk the cells
+        // that have mist at the start (gathered in parallel, in the same order).
         let with_mist: Vec<usize> = (0..h)
             .into_par_iter()
             .rev()
@@ -523,8 +520,8 @@ impl Grid {
                         let (mass, comps, nc) = self.liquid_state(below);
                         let mut masses: Vec<(Volatile, f64)> =
                             comps[..nc].iter().map(|(v, wf)| (*v, wf * mass)).collect();
-                        // Tylko do wolnej pojemności komórki cieczy (reszta
-                        // kropel zostaje w gazie — masa zachowana).
+                        // Only up to the free capacity of the liquid cell (the remaining droplets stay
+                        // in the gas: mass conserved).
                         let v_cell = combustion::CELL_VOLUME_M3 as f64;
                         let free_vol = (1.0 - self.fuel_fraction[below] as f64).max(0.0) * v_cell;
                         let dm = (moving as f64 * v_cell).min(free_vol * volatile_props(vol).liquid_density);
@@ -542,7 +539,7 @@ impl Grid {
                         self.fuel_fraction[below] = self.fuel_fraction[below].min(1.0);
                     }
                 }
-                // Zlewanie: dużo kropel w jednej komórce → ciecz.
+                // Merging: many droplets in one cell → liquid.
                 let mut liquid_vol = 0.0f64;
                 for (ms, vol) in mists {
                     liquid_vol += self.gas[i][ms as usize] as f64 / volatile_props(vol).liquid_density;
@@ -573,8 +570,8 @@ impl Grid {
         } else {
             (Material::Diesel, vec![(Volatile::Diesel, diesel)])
         };
-        // Zlewana mgła znika z gazu; pozostały gaz wypychamy do sąsiada
-        // (najpierw w górę).
+        // The merged mist leaves the gas; the remaining gas is pushed into a neighbour
+        // (upwards first).
         let mut rest = g;
         match material {
             Material::Water => {
@@ -610,7 +607,7 @@ impl Grid {
         self.wake_cell(ux, uy);
     }
 
-    /// Lód topi się przy 273.15 K pobierając ciepło utajone (334 kJ/kg).
+    /// Ice melts at 273.15 K absorbing latent heat (334 kJ/kg).
     pub(super) fn step_ice_melting(&mut self) {
         for i in 0..self.material.len() {
             if !self.process_mask[i] || self.material[i] != Material::Ice {
@@ -631,7 +628,7 @@ impl Grid {
                 self.material[i] = Material::Water;
                 self.composition[i] = composition::pure(SubstanceId::Water);
                 self.latent_energy_buffer[i] = 0.0;
-                // Lód (917 kg/m³) → woda (1000 kg/m³): mniejsza objętość.
+                // Ice (917 kg/m³) → water (1000 kg/m³): a smaller volume.
                 self.fuel_fraction[i] = ice_props.density / water_props.density;
                 let water_hc = water_props.specific_heat * water_props.density * combustion::CELL_VOLUME_M3;
                 self.temperature[i] = 273.15 + overflow_e / water_hc.max(1.0);
@@ -639,10 +636,10 @@ impl Grid {
         }
     }
 
-    /// Próg zniszczeń: ciało stałe ze skończonym `destruction_threshold_pa`
-    /// pęka w gruz, gdy nadciśnienie gazu przy nim (szczyt z ostatniego
-    /// kroku, patrz `pressure_peak`) przekroczy próg materiału.
-    /// Liczba stałych (niesypkich, nie-płynnych) komórek w otoczeniu 5×5.
+    /// Damage threshold: a solid with a finite `destruction_threshold_pa` cracks
+    /// into rubble when the gas overpressure next to it (the peak from the last
+    /// step, see `pressure_peak`) exceeds the material's threshold.
+    /// Number of solid (non-granular, non-fluid) cells in the 5×5 neighbourhood.
     fn solid_backing(&self, x: isize, y: isize) -> usize {
         let mut n = 0;
         for dy in -2..=2isize {
@@ -687,17 +684,16 @@ impl Grid {
                         }
                     }
                 }
-                // Podparcie: komórka otoczona innymi ciałami stałymi (gruba
-                // zatyczka, mur) przenosi obciążenie na sąsiadów — próg rośnie
-                // z liczbą stałych komórek w otoczeniu 5×5. Pojedyncza cegła w
-                // fali uderzeniowej zostaje tak samo krucha jak dotąd, ale
-                // 15-centymetrowa zatyczka kanału nie pęka od ~1 bar.
+                // Support: a cell surrounded by other solids (a thick plug, a wall) transfers
+                // the load to its neighbours, so the threshold grows with the number of solid
+                // cells in the 5×5 neighbourhood. A single brick in a shock wave stays as
+                // brittle as before, but a 15 cm port plug does not crack at ~1 bar.
                 if max_neighbor_pressure > threshold && max_neighbor_pressure > threshold * (1.0 + self.solid_backing(xi, yi) as f32) {
                     self.set_material(x, y, Material::Rubble);
                 }
             }
         }
-        // Szczyty odczytane — od następnego kroku zbieramy od nowa.
+        // Peaks read: from the next step we collect afresh.
         for i in 0..self.material.len() {
             if self.process_mask[i] {
                 self.pressure_peak[i] = self.ambient_pressure_row((i / self.width) as isize) as f32;

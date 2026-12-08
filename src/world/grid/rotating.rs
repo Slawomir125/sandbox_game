@@ -1,5 +1,5 @@
-//! Bryły sztywne: tworzenie, krok fizyki (podkroki, kontakty, więzy),
-//! rasteryzacja do siatki.
+//! Rigid bodies: creation, physics step (substeps, contacts, constraints),
+//! rasterisation into the grid.
 
 use super::*;
 use crate::simulation::rotating_body::{
@@ -7,13 +7,13 @@ use crate::simulation::rotating_body::{
     SOLVER_ITERATIONS,
 };
 
-/// Kontakt punktowy: bryła `a` wypychana wzdłuż `n` od przeszkody (teren
-/// albo bryła `b`).
+/// Point contact: body `a` pushed along `n` away from an obstacle (terrain or
+/// body `b`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Contact {
     pub a: usize,
     pub b: Option<usize>,
-    /// Ramiona od środków mas do punktu kontaktu [m, w świecie].
+    /// Arms from the centres of mass to the contact point [m, in the world].
     pub ra: (f32, f32),
     pub rb: (f32, f32),
     pub n: (f32, f32),
@@ -25,9 +25,9 @@ pub(super) struct Contact {
     pub lambda_t: f32,
 }
 
-/// Rozmaitość kontaktu: do 2 punktów jednej pary (bryła, przeszkoda) o
-/// wspólnej normalnej — impulsy normalne liczone blokowo (2×2 LCP jak w
-/// Box2D), żeby symetryczne uderzenie dawało symetryczną reakcję.
+/// Contact manifold: up to 2 points of one (body, obstacle) pair with a common
+/// normal; normal impulses solved as a block (2×2 LCP as in Box2D), so a
+/// symmetric impact gives a symmetric response.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Manifold {
     pub a: usize,
@@ -37,7 +37,7 @@ pub(super) struct Manifold {
     pub count: usize,
 }
 
-/// Nadpróbkowanie rasteryzacji (na oś).
+/// Rasterisation supersampling (per axis).
 const RASTER_SAMPLES: usize = 8;
 
 #[inline]
@@ -46,8 +46,8 @@ fn cross(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
 }
 
 impl Grid {
-    /// Tworzy bryłę z komórek (kotwica = lewy-górny róg w świecie). Zwraca
-    /// indeks bryły albo None (limity, pusta lista, zerowa masa).
+    /// Creates a body from cells (anchor = top-left corner in the world). Returns
+    /// the body index or None (limits, empty list, zero mass).
     pub fn spawn_rotating_body(
         &mut self,
         anchor_x: f32,
@@ -78,7 +78,7 @@ impl Grid {
         com_dx /= total_mass;
         com_dy /= total_mass;
 
-        // Mapa bitowa kształtu.
+        // Shape bitmap.
         let min_x = cells.iter().map(|c| c.dx).min().unwrap();
         let max_x = cells.iter().map(|c| c.dx).max().unwrap();
         let min_y = cells.iter().map(|c| c.dy).min().unwrap();
@@ -102,7 +102,7 @@ impl Grid {
             let lx = (c.dx as f32 - com_dx) * cell_size;
             let ly = (c.dy as f32 - com_dy) * cell_size;
             let m = properties(c.material).density * cell_volume;
-            // Moment bezwładności kwadratu o boku s: m·(r² + s²/6).
+            // Moment of inertia of a square of side s: m·(r² + s²/6).
             inertia += m * (lx * lx + ly * ly + cell_size * cell_size / 6.0);
             max_r2 = max_r2.max(lx * lx + ly * ly);
             body_cells.push(RotatingBodyCell {
@@ -114,8 +114,8 @@ impl Grid {
             for (ddx, ddy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 if !occupied(c.dx + ddx, c.dy + ddy) {
                     let h = 0.5 * cell_size;
-                    // Środek ścianki i dwa punkty przy jej końcach (krawędzie
-                    // i narożniki też stykają się z terenem).
+                    // The face centre and two points near its ends (edges and corners also touch
+                    // the terrain).
                     for t in [-0.4f32, 0.0, 0.4] {
                         let (px, py) = if ddx != 0 {
                             (lx + ddx as f32 * h, ly + t * cell_size)
@@ -162,9 +162,9 @@ impl Grid {
         Some(idx)
     }
 
-    /// Unieruchamia (przytwierdza do świata) albo uwalnia bryłę.
-    /// Włącza/wyłącza kolizje bryły z terenem i innymi bryłami (gaz i
-    /// ciecz wypiera zawsze).
+    /// Pins (fixes to the world) or frees a body.
+    /// Turns the body's collisions with terrain and other bodies on/off (it always
+    /// displaces gas and liquid).
     pub fn set_body_collides(&mut self, idx: usize, collides: bool) {
         if let Some(b) = self.rotating_bodies.get_mut(idx) {
             b.no_collide = !collides;
@@ -187,9 +187,9 @@ impl Grid {
         }
     }
 
-    /// Rysuje bryły do bufora widoku metodą odwrotną: każda komórka widoku
-    /// w obrysie bryły pyta, która komórka bryły ją pokrywa — bez dziur przy
-    /// obrocie. `tint` dostaje indeks bryły i kolor, zwraca kolor końcowy.
+    /// Draws bodies into the view buffer by the inverse method: each view cell in a
+    /// body's bounds asks which body cell covers it; no holes when rotated. `tint`
+    /// gets the body index and colour, returns the final colour.
     pub fn render_bodies_viewport(
         &self,
         out: &mut [u8],
@@ -215,7 +215,7 @@ impl Grid {
         }
     }
 
-    /// Komórki wszystkich brył do narysowania: (x, y, materiał, temperatura, bryła).
+    /// Cells of all bodies to draw: (x, y, material, temperature, body).
     #[allow(dead_code)]
     pub fn rotating_body_render_cells_owned(&self) -> Vec<(usize, usize, Material, f32, usize)> {
         let mut out = Vec::new();
@@ -236,8 +236,8 @@ impl Grid {
         self.rotating_bodies.len()
     }
 
-    /// Wszystkie bryły zawierające punkt świata [komórki] (narzędzia UI:
-    /// przegub w miejscu nałożenia dwóch brył łączy je ze sobą).
+    /// All bodies containing a world point [cells] (UI tools: a joint where two
+    /// bodies overlap connects them to each other).
     pub fn bodies_at_world(&self, wx: f32, wy: f32) -> Vec<usize> {
         let cs = heat::CELL_SIZE_M;
         (0..self.rotating_bodies.len())
@@ -249,8 +249,8 @@ impl Grid {
             .collect()
     }
 
-    /// Promień "roboczy" bryły [komórki]: średnia odległość punktów brzegu
-    /// od środka masy (dla koła zębatego ≈ promień podziałowy).
+    /// A body's "working" radius [cells]: the mean distance of boundary points from
+    /// the centre of mass (for a gear ≈ the pitch radius).
     pub fn body_radius_cells(&self, idx: usize) -> f32 {
         let cs = heat::CELL_SIZE_M;
         let Some(b) = self.rotating_bodies.get(idx) else { return 1.0 };
@@ -269,9 +269,9 @@ impl Grid {
         self.rotating_bodies.get(idx).map(|b| b.mass_kg).unwrap_or(0.0)
     }
 
-    /// Usuwa bryłę razem z jej więzami i regułami, które jej dotyczą;
-    /// indeksy w pozostałych więzach i regułach są przenumerowane, a odcisk
-    /// bryły w gazie zwolniony (komórki wypełnia gaz od sąsiadów).
+    /// Removes a body together with its constraints and the rules about it; indices
+    /// in the remaining constraints and rules are renumbered, and the body's imprint
+    /// in the gas is released (gas from the neighbours fills the cells).
     pub fn remove_rotating_body(&mut self, idx: usize) {
         if idx >= self.rotating_bodies.len() {
             return;
@@ -323,7 +323,7 @@ impl Grid {
         self.rasterize_bodies();
     }
 
-    /// Bryła zajmująca punkt świata [komórki] (do wybierania w UI).
+    /// Body occupying a world point [cells] (for selection in the UI).
     pub fn body_at_world(&self, wx: f32, wy: f32) -> Option<usize> {
         let cs = heat::CELL_SIZE_M;
         self.rotating_bodies.iter().position(|b| {
@@ -332,13 +332,13 @@ impl Grid {
         })
     }
 
-    /// Kąt bryły [rad] i prędkość kątowa [rad/s] (czujniki).
+    /// Body angle [rad] and angular velocity [rad/s] (sensors).
     pub fn body_kinematics(&self, idx: usize) -> Option<(f32, f32, f32, f32)> {
         self.rotating_bodies.get(idx).map(|b| (b.pos_x, b.pos_y, b.angle, b.angular_vel))
     }
 
-    /// Czy komórka terenu jest dla brył przeszkodą (ciało stałe; gaz i
-    /// ciecz nie — ciecz działa wyporem).
+    /// Whether a terrain cell is an obstacle for bodies (a solid; gas and liquid
+    /// are not; liquid acts by buoyancy).
     fn terrain_solid(&self, x: isize, y: isize) -> bool {
         if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
             return true;
@@ -347,11 +347,11 @@ impl Grid {
         !properties(m).is_gas && !is_liquid(m) && !crate::materials::is_body_void(m)
     }
 
-    /// Kontakt punktu w komórce przeszkody: wybór odsłoniętej ścianki z
-    /// najkrótszą drogą wyjścia (dokładna normala i głębokość); gdy żadna
-    /// ścianka nie jest odsłonięta (wnętrze) — gradient otoczenia i
-    /// szukanie krokowe. `fx, fy` — położenie punktu w komórce (−0.5..0.5),
-    /// `solid(dx, dy)` — czy sąsiad przeszkody też jest przeszkodą.
+    /// Contact of a point in an obstacle cell: picks the exposed face with the
+    /// shortest way out (exact normal and depth); when no face is exposed (the
+    /// interior), the neighbourhood gradient and a stepwise search. `fx, fy`: the
+    /// point's position in the cell (−0.5..0.5), `solid(dx, dy)`: whether the
+    /// obstacle's neighbour is also an obstacle.
     fn cell_exit(fx: f32, fy: f32, solid: impl Fn(i32, i32) -> bool) -> Option<((f32, f32), f32)> {
         let mut best: Option<((f32, f32), f32)> = None;
         for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
@@ -366,8 +366,8 @@ impl Grid {
         best
     }
 
-    /// Kontakt punktu `p` [komórki] z terenem: normala (na zewnątrz
-    /// przeszkody) i głębokość [m], jeśli punkt jest w ciele stałym.
+    /// Contact of point `p` [cells] with the terrain: normal (out of the obstacle)
+    /// and depth [m], if the point is inside a solid.
     fn terrain_contact(&self, px: f32, py: f32) -> Option<((f32, f32), f32)> {
         let (cx, cy) = (px.round() as isize, py.round() as isize);
         if !self.terrain_solid(cx, cy) {
@@ -398,7 +398,7 @@ impl Grid {
         Some(((nx, ny), d * heat::CELL_SIZE_M))
     }
 
-    /// Kontakt punktu świata z bryłą `b`: normala na zewnątrz `b` i głębokość.
+    /// Contact of a world point with body `b`: normal out of `b` and depth.
     fn body_contact(body: &RotatingBody, px: f32, py: f32) -> Option<((f32, f32), f32)> {
         let cs = heat::CELL_SIZE_M;
         let (lx, ly) = body.world_cells_to_local(px, py, cs);
@@ -442,9 +442,8 @@ impl Grid {
         Some(((wnx, wny), depth_cells * cs))
     }
 
-    /// Grupuje surowe kontakty w rozmaitości: ta sama para i podobna
-    /// normalna (cos > 0.9) → jedna grupa, z niej 2 skrajne punkty wzdłuż
-    /// stycznej.
+    /// Groups raw contacts into manifolds: the same pair and a similar normal
+    /// (cos > 0.9) → one group, and from it the 2 extreme points along the tangent.
     fn build_manifolds(raw: &[Contact], out: &mut Vec<Manifold>) {
         out.clear();
         let mut used = vec![false; raw.len()];
@@ -482,8 +481,8 @@ impl Grid {
                 m.pts[1] = p1;
                 m.count = 2;
             }
-            // Głębokość punktów rozmaitości: największa w grupie (najgorsze
-            // wnikanie decyduje o wypychaniu).
+            // Depth of the manifold points: the largest in the group (the worst
+            // penetration decides the push-out).
             let max_depth = group.iter().map(|&k| raw[k].depth_m).fold(0.0f32, f32::max);
             for p in m.pts.iter_mut().take(m.count) {
                 p.depth_m = p.depth_m.max(max_depth * 0.5);
@@ -529,9 +528,9 @@ impl Grid {
         }
     }
 
-    /// Krok fizyki brył: BODY_SUBSTEPS podkroków, w każdym siły zewnętrzne
-    /// (grawitacja, gaz/ciecz), kontakty i więzy (sekwencyjne impulsy),
-    /// integracja pozycji. Na koniec rasteryzacja do siatki.
+    /// Body physics step: BODY_SUBSTEPS substeps, each with external forces
+    /// (gravity, gas/liquid), contacts and constraints (sequential impulses),
+    /// position integration. Finally rasterisation into the grid.
     pub fn step_rotating_bodies(&mut self, dt: f32) {
         if self.rotating_bodies.is_empty() {
             return;
@@ -543,7 +542,7 @@ impl Grid {
         let h = dt / BODY_SUBSTEPS as f32;
         let g = self.gravity_m_s2;
 
-        // Budzenie: więz z budzącą się bryłą, istotna zmiana siły od płynu.
+        // Waking: a constraint with a waking body, a significant change of fluid force.
         for j in &joints {
             let awake = |i: Option<usize>| i.is_some_and(|i| !bodies[i].sleeping);
             if awake(j.body_a) || awake(Some(j.body_b)) {
@@ -568,26 +567,26 @@ impl Grid {
         let mut manifolds: Vec<Manifold> = Vec::new();
         let no_collide = Self::no_collide_pairs(&joints);
         for _ in 0..BODY_SUBSTEPS {
-            // Siły zewnętrzne.
+            // External forces.
             for b in bodies.iter_mut() {
                 if b.fixed || b.sleeping {
                     continue;
                 }
-                // Masa dodana przez ciecz: siły płynu i ciężar rozpędzają
-                // ciało razem z otaczającą je cieczą.
+                // Added mass from the liquid: fluid forces and weight accelerate the body
+                // together with the liquid around it.
                 let im = if b.inv_mass() > 0.0 { 1.0 / (b.mass_kg + b.added_mass) } else { 0.0 };
                 b.vel_x += h * b.force.0 * im;
                 b.vel_y += h * (g * b.mass_kg + b.force.1) * im;
                 let ii = if b.inv_inertia() > 0.0 { 1.0 / (b.moment_of_inertia + b.added_inertia) } else { 0.0 };
                 b.angular_vel += h * b.torque * ii;
-                // Opór płynu, niejawnie (stabilny także dla lekkich brył).
+                // Fluid drag, implicit (stable also for light bodies).
                 let speed = (b.vel_x * b.vel_x + b.vel_y * b.vel_y).sqrt();
                 let damp = 1.0 / (1.0 + b.drag_k * speed * h * im);
                 b.vel_x *= damp;
                 b.vel_y *= damp;
                 b.angular_vel /= 1.0 + b.drag_k_ang * b.angular_vel.abs() * h * ii;
             }
-            // Kontakty → rozmaitości.
+            // Contacts → manifolds.
             self.generate_contacts(&bodies, &mut contacts, &no_collide);
             Self::build_manifolds(&contacts, &mut manifolds);
             for c in manifolds.iter_mut().flat_map(|m| m.pts[..m.count].iter_mut()) {
@@ -606,15 +605,15 @@ impl Grid {
                 let rt_b = cross(c.rb.0, c.rb.1, t.0, t.1);
                 let kt = ima + imb + iia * rt_a * rt_a + iib * rt_b * rt_b;
                 c.tangent_mass = if kt > 0.0 { 1.0 / kt } else { 0.0 };
-                // Docelowa prędkość rozdzielania: odbicie (restytucja) albo
-                // wypychanie z wnikania (Baumgarte), co większe.
+                // Target separation velocity: bounce (restitution) or push-out from
+                // penetration (Baumgarte), whichever is larger.
                 let va = a.point_velocity(c.ra.0, c.ra.1);
                 let vb = c.b.map(|b| bodies[b].point_velocity(c.rb.0, c.rb.1)).unwrap_or((0.0, 0.0));
                 let vn = (va.0 - vb.0) * c.n.0 + (va.1 - vb.1) * c.n.1;
                 let bounce = if vn < -RESTITUTION_THRESHOLD_M_S { -RESTITUTION * vn } else { 0.0 };
                 let push = BAUMGARTE / h * (c.depth_m - PENETRATION_SLOP_M).max(0.0);
                 c.velocity_target = bounce.max(push);
-                // Kontakt z budzącą się bryłą budzi śpiącą.
+                // Contact with a waking body wakes a sleeping one.
                 if let Some(b) = c.b {
                     if bodies[c.a].sleeping != bodies[b].sleeping && vn.abs() > 0.05 {
                         bodies[c.a].sleeping = false;
@@ -637,13 +636,13 @@ impl Grid {
                 b.pos_y += b.vel_y * h / cs;
                 b.angle += b.angular_vel * h;
             }
-            // Korekcja pozycji więzów (bez wpływu na prędkości).
+            // Constraint position correction (no effect on velocities).
             for _ in 0..4 {
                 Self::solve_joints_position(&joints, &mut bodies);
             }
         }
 
-        // Usypianie swobodnych brył (bez więzów).
+        // Putting free bodies (without constraints) to sleep.
         for (idx, b) in bodies.iter_mut().enumerate() {
             if b.fixed {
                 continue;
@@ -702,7 +701,7 @@ impl Grid {
                 Self::apply_contact_impulse(bodies, &c, c.n.0 * d, c.n.1 * d);
                 continue;
             }
-            // Blok 2×2 (Box2D): K·x + b ≥ 0, x ≥ 0, komplementarność.
+            // 2×2 block (Box2D): K·x + b ≥ 0, x ≥ 0, complementarity.
             let (c1, c2) = (m.pts[0], m.pts[1]);
             let (ima, iia) = (bodies[m.a].inv_mass(), bodies[m.a].inv_inertia());
             let (imb, iib) = m.b.map(|b| (bodies[b].inv_mass(), bodies[b].inv_inertia())).unwrap_or((0.0, 0.0));
@@ -715,7 +714,7 @@ impl Grid {
             let k12 = ima + imb + iia * rn1a * rn2a + iib * rn1b * rn2b;
             let det = k11 * k22 - k12 * k12;
             if k11 * k11 >= 1000.0 * det {
-                // Źle uwarunkowane (punkty prawie się pokrywają) — po kolei.
+                // Ill-conditioned (the points almost coincide): one by one.
                 for k in 0..2 {
                     let c = m.pts[k];
                     let vn = Self::normal_velocity(bodies, &c);
@@ -778,20 +777,20 @@ impl Grid {
         }
     }
 
-    /// Rasteryzacja brył do siatki: ułamek zajęcia każdej komórki
-    /// (nadpróbkowanie RASTER_SAMPLES²), właściciel i maska (≥ 50%), a
-    /// potem reakcja gazu na zmianę objętości otwartej (sprężanie tłokiem).
+    /// Rasterisation of bodies into the grid: the occupancy fraction of each cell
+    /// (RASTER_SAMPLES² supersampling), owner and mask (≥ 50%), and then the gas
+    /// reaction to the change of open volume (piston compression).
     pub(super) fn rasterize_bodies(&mut self) {
         self.rasterize_bodies_impl(false, true);
     }
 
-    /// Rasteryzacja bez reakcji gazu (odtworzenie odcisku po wczytaniu).
+    /// Rasterisation without the gas reaction (rebuilding the imprint after loading).
     pub(super) fn rasterize_bodies_silent(&mut self) {
         self.rasterize_bodies_impl(false, false);
     }
 
-    /// `displace`: bryła pojawiła się skokowo (utworzenie) — gaz z zajętej
-    /// objętości jest wypierany do sąsiadów, a nie sprężany.
+    /// `displace`: the body appeared abruptly (creation); the gas from the occupied
+    /// volume is pushed to the neighbours, not compressed.
     fn rasterize_bodies_impl(&mut self, displace: bool, react: bool) {
         let cs = heat::CELL_SIZE_M;
         // Poprzedni odcisk (do policzenia zmiany φ).
@@ -805,9 +804,8 @@ impl Grid {
         let mut touched = std::mem::take(&mut self.body_cells_touched);
         touched.clear();
         let n = RASTER_SAMPLES as f32;
-        // Próbkowanie odcisków równolegle po bryłach (wiersze bryły też
-        // równolegle), scalanie niżej szeregowo w tej samej kolejności co
-        // dawniej — wynik identyczny.
+        // Imprint sampling in parallel over bodies (a body's rows also in parallel),
+        // merged serially below in the same order as before; identical result.
         let (gw, gh) = (self.width as isize, self.height as isize);
         let footprints: Vec<Vec<(usize, u32)>> = self
             .rotating_bodies
@@ -866,7 +864,7 @@ impl Grid {
         for &i in &touched {
             self.rotating_body_mask[i] = self.body_fraction[i] >= 0.5;
         }
-        // Reakcja gazu i cieczy na zmianę zajęcia.
+        // Gas and liquid reaction to the occupancy change.
         let mut changed: Vec<(usize, f32, f32)> = Vec::new();
         for &(i, f_old) in &prev {
             let f_new = self.body_fraction[i];
@@ -874,8 +872,8 @@ impl Grid {
                 changed.push((i, f_old, f_new));
             }
         }
-        // Komórki nowe w odcisku (nie było ich w poprzednim) — wyszukiwanie
-        // binarne zamiast liniowego (koło zamachowe to tysiące komórek).
+        // Cells new in the imprint (not in the previous one): binary search instead
+        // of linear (a flywheel is thousands of cells).
         let mut prev_sorted: Vec<usize> = prev.iter().map(|&(j, _)| j).collect();
         prev_sorted.sort_unstable();
         for &i in &touched {
@@ -894,11 +892,11 @@ impl Grid {
             }
             return;
         }
-        // Ciecz jest nieściśliwa: wjazd bryły w ciecz ją wypiera (komórka →
-        // pustka `BodyVoid`), wyjazd z pustki zostawia gaz (gdy obok jest gaz)
-        // albo dziurę, którą zaleje ciecz. Najpierw odsłonięcia (dziury z tego
-        // samego ruchu), potem wypieranie — ciecz najpierw wypełnia dziury
-        // (opływ ciała), dopiero potem idzie na wolną powierzchnię.
+        // Liquid is incompressible: a body moving into liquid displaces it (cell → void
+        // `BodyVoid`), moving out of a void leaves gas (when gas is nearby) or a hole
+        // that liquid floods. Uncoverings first (holes from the same move), then
+        // displacement: the liquid first fills the holes (flow around the body), only
+        // then goes to the free surface.
         let mut covers: Vec<usize> = Vec::new();
         let mut holes: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for (i, f_old, f_new) in changed {
@@ -906,8 +904,8 @@ impl Grid {
             if is_liquid(m) && f_new >= 0.5 && f_old < 0.5 {
                 covers.push(i);
             } else if m == Material::BodyVoid && f_old >= 0.5 && f_new < 0.5 {
-                // Przy gazie — gaz z sąsiadów; bez gazu obok — dziura,
-                // którą zaleje ciecz.
+                // Next to gas: gas from the neighbours; with no gas nearby: a hole that liquid
+                // floods.
                 if !self.void_to_gas(i, f_new) {
                     holes.insert(i);
                 }
@@ -919,8 +917,8 @@ impl Grid {
         for i in covers {
             self.displace_liquid_from(i, &mut holes);
         }
-        // Dziury, których nie wypełniła wyparta ciecz (np. ciało wynurza się
-        // przez lustro) — od razu z powierzchni.
+        // Holes the displaced liquid did not fill (e.g. a body emerging through the
+        // surface): filled straight from the surface.
         let mut left: Vec<usize> = holes.into_iter().collect();
         left.sort_unstable();
         for h in left {
@@ -930,8 +928,8 @@ impl Grid {
         }
     }
 
-    /// Pustka odsłonięta przez bryłę przy gazie: staje się gazem z sąsiadów
-    /// (gęstość sąsiadów × objętość otwarta). False — brak gazu obok (dziura).
+    /// A void uncovered by a body next to gas becomes gas from the neighbours
+    /// (neighbour density × open volume). False: no gas nearby (a hole).
     fn void_to_gas(&mut self, i: usize, f_new: f32) -> bool {
         let refs: Vec<usize> = self.open_gas_neighbors(i).into_iter().filter(|&n| !self.rotating_body_mask[n]).collect();
         if refs.is_empty() {
@@ -949,15 +947,13 @@ impl Grid {
         true
     }
 
-    /// Gaz w komórce, której objętość otwarta zmieniła się z (1−f_old)·V na
-    /// (1−f_new)·V.
+    /// Gas in a cell whose open volume changed from (1−f_old)·V to (1−f_new)·V.
     fn on_body_fraction_changed(&mut self, i: usize, f_old: f32, f_new: f32, displace: bool) {
         let m = self.material[i];
-        // Ciecz pod bryłą zostaje na miejscu (zamrożona, dopóki bryła jej
-        // nie odsłoni): wypór liczy się z ciśnienia hydrostatycznego wokół
-        // bryły, więc przesuwanie cieczy nie jest potrzebne, a wcześniejsze
-        // "wypychanie" teleportowało wodę nad powierzchnię i zostawiało pod
-        // bryłą próżnię.
+        // Liquid under a body stays in place (frozen until the body uncovers it):
+        // buoyancy comes from the hydrostatic pressure around the body, so moving the
+        // liquid is not needed, and the earlier "pushing out" teleported water above
+        // the surface and left a vacuum under the body.
         if !properties(m).is_gas {
             return;
         }
@@ -966,8 +962,8 @@ impl Grid {
         let open_old = phi_old >= fluid::PHI_MIN;
         let open_new = phi_new >= fluid::PHI_MIN;
         if displace {
-            // Postawienie bryły (jak postawienie ściany): gaz z zajętej
-            // objętości znika, ciśnienie w pozostałej części komórki bez zmian.
+            // Placing a body (like placing a wall): the gas from the occupied volume
+            // vanishes, the pressure in the rest of the cell is unchanged.
             if phi_new < phi_old {
                 let keep = if open_new { phi_new / phi_old } else { 0.0 };
                 for v in self.gas[i].iter_mut() {
@@ -979,13 +975,13 @@ impl Grid {
             }
             self.phi_prev[i] = phi_new;
         } else if open_old && open_new {
-            // Zwykły ruch bryły: masa zostaje, zmiana objętości (φ − φ_prev)
-            // wchodzi do równania ciśnienia w najbliższym kroku gazu jako
-            // źródło dywergencji (solver rozkłada sprężenie na odpływ i wzrost
-            // ciśnienia, praca −p·ΔV trafia do energii w transporcie).
+            // Ordinary body motion: the mass stays, the volume change (φ − φ_prev) enters
+            // the pressure equation in the next gas step as a divergence source (the
+            // solver splits the compression into outflow and pressure rise, the work
+            // −p·ΔV goes into the energy in transport).
         } else if open_old && !open_new {
-            // Komórka się zamyka (zostało < 5% objętości): resztka gazu z
-            // pracą sprężania odpływa do sąsiadów.
+            // The cell closes (< 5% of the volume left): the remaining gas flows to the
+            // neighbours with the compression work.
             let t = self.temperature[i] as f64;
             let p = species::pressure(&self.gas[i], t) / self.phi_prev[i].max(fluid::PHI_MIN) as f64;
             let work = p * self.phi_prev[i] as f64 * combustion::CELL_VOLUME_M3 as f64;
@@ -1000,8 +996,8 @@ impl Grid {
             }
             self.phi_prev[i] = phi_new;
         } else if !open_old && open_new {
-            // Komórka się otwiera: wypełnia ją gaz od sąsiadów (gęstość dużych
-            // sąsiadów × nowa objętość), z pracą rozprężania pobraną od nich.
+            // The cell opens: gas from the neighbours fills it (density of the large
+            // neighbours × new volume), with the expansion work taken from them.
             let refs = self.exchange_targets(i);
             if !refs.is_empty() {
                 if species::total_density(&self.gas[i]) <= 0.0 {
@@ -1029,16 +1025,15 @@ impl Grid {
         self.pressure[i] = if open_new { self.cell_gas_pressure(i) as f32 } else { 0.0 };
     }
 
-    /// Komórki gazu, z którymi komórka przy brzegu bryły wymienia gaz:
-    /// sąsiedzi o dużej objętości otwartej, a gdy ich brak — najbliższe
-    /// duże komórki w promieniu 3 (szczelina), w ostateczności dowolni
-    /// otwarci sąsiedzi.
+    /// Gas cells a cell at the body's edge exchanges gas with: neighbours with a
+    /// large open volume, and if there are none, the nearest large cells within
+    /// radius 3 (a gap), as a last resort any open neighbours.
     fn exchange_targets(&self, i: usize) -> Vec<usize> {
         let all = self.open_gas_neighbors(i);
         let mut nbs: Vec<usize> = all.iter().copied().filter(|&n| self.cell_phi(n) >= 0.5).collect();
         if nbs.is_empty() {
-            // Szczelina przy brzegu bryły: najbliższe duże komórki gazu w
-            // promieniu 3 (gaz przepływa wzdłuż szczeliny).
+            // A gap at the body's edge: the nearest large gas cells within radius 3 (gas
+            // flows along the gap).
             let (x, y) = ((i % self.width) as isize, (i / self.width) as isize);
             'search: for r in 2..=3isize {
                 for dy in -r..=r {
@@ -1067,8 +1062,8 @@ impl Grid {
         nbs
     }
 
-    /// Wymiana masy gazu komórki z sąsiadami o dużej objętości otwartej:
-    /// `delta` > 0 — pobierz tyle [kg/m³ pełnej komórki], < 0 — oddaj.
+    /// Exchange of a cell's gas mass with neighbours with a large open volume:
+    /// `delta` > 0: take this much [kg/m³ of a full cell], < 0: give.
     pub(super) fn exchange_with_open_neighbors(&mut self, i: usize, delta: f64) -> Vec<usize> {
         if delta.abs() < 1e-12 {
             return Vec::new();
@@ -1117,10 +1112,9 @@ impl Grid {
         out
     }
 
-    /// Siły i momenty od gazu i cieczy na każdą bryłę:
-    /// F = Σ p·∇f·V (dyskretne twierdzenie o dywergencji: przy stałym
-    /// ciśnieniu suma daje dokładnie zero; wypór i różnica ciśnień po obu
-    /// stronach tłoka wynikają same).
+    /// Forces and torques from gas and liquid on each body: F = Σ p·∇f·V (the
+    /// discrete divergence theorem: at constant pressure the sum is exactly zero;
+    /// buoyancy and the pressure difference across a piston come out by themselves).
     pub(super) fn compute_body_fluid_forces(&mut self) {
         self.refresh_bubble_pressures();
         let cs = heat::CELL_SIZE_M as f64;
@@ -1147,8 +1141,8 @@ impl Grid {
                         continue;
                     }
                     let p = self.effective_pressure(x, y, g);
-                    // ∮p·n dA = −∫p·∇χ dV (∇χ wskazuje do wnętrza), więc
-                    // siła od płynu F = −∮p·n dA = +∫p·∇χ dV.
+                    // ∮p·n dA = −∫p·∇χ dV (∇χ points inwards), so the force from the fluid
+                    // F = −∮p·n dA = +∫p·∇χ dV.
                     let (cfx, cfy) = (p * gx * v, p * gy * v);
                     fx += cfx;
                     fy += cfy;
@@ -1159,7 +1153,7 @@ impl Grid {
             }
             forces[bi] = ((fx, fy), tq);
         }
-        // Masa dodana: ciecz wyparta przez bryłę (pustki pod nią).
+        // Added mass: liquid displaced by the body (the voids under it).
         let mut added = vec![(0.0f64, 0.0f64); self.rotating_bodies.len()];
         for k in 0..self.body_cells_touched.len() {
             let i = self.body_cells_touched[k];
@@ -1183,10 +1177,10 @@ impl Grid {
             b.added_mass = m as f32;
             b.added_inertia = j as f32;
         }
-        // Opór ciśnieniowy: punkty powierzchni w płynie (½·ρ·C_d·A każdy,
-        // A = ścianka/3), tylko ścianki natarcia (waga cos kąta między
-        // normalną a prędkością punktu). Za ścianką płyn nie hamuje — woda
-        // niesiona w czerpaku koła leży na tylnych ściankach łopatek.
+        // Pressure drag: surface points in the fluid (½·ρ·C_d·A each, A = face/3),
+        // only leading faces (weighted by the cos of the angle between the normal and
+        // the point's velocity). Behind a face the fluid does not brake: water carried
+        // in a wheel's scoop lies on the back faces of the blades.
         let mut drags = vec![(0.0f32, 0.0f32); self.rotating_bodies.len()];
         let area = (cs * cs) as f32 / 3.0;
         for (bi, body) in self.rotating_bodies.iter().enumerate() {
@@ -1212,8 +1206,8 @@ impl Grid {
                 };
                 let c = 0.5 * rho * crate::simulation::rotating_body::DRAG_COEFFICIENT * area;
                 let r = (lx * lx + ly * ly).sqrt();
-                // Normalna i promień w układzie świata; prędkość punktu od
-                // obrotu ma kierunek ω×r = sign(ω)·(−r_y, r_x).
+                // Normal and radius in the world frame; the point's velocity from rotation has
+                // the direction ω×r = sign(ω)·(−r_y, r_x).
                 let (wnx, wny) = body.rotate(nx, ny);
                 let (rx, ry) = body.rotate(lx, ly);
                 let w_lin = lin_dir.map_or(0.5, |(dx, dy)| (wnx * dx + wny * dy).max(0.0));
@@ -1234,18 +1228,17 @@ impl Grid {
         }
     }
 
-    /// Ciśnienie działające na powierzchnię bryły w komórce (x, y): gaz —
-    /// z równania stanu; ciecz — hydrostatycznie od powierzchni; komórka
-    /// zamknięta — średnia otwartych sąsiadów.
+    /// Pressure acting on the body surface in cell (x, y): gas from the equation of
+    /// state; liquid hydrostatically from the surface; a closed cell: the mean of
+    /// its open neighbours.
     pub(super) fn effective_pressure(&self, x: isize, y: isize, g: f64) -> f64 {
         let w = self.width as isize;
         let i = (y * w + x) as usize;
         if self.rotating_body_mask[i] {
-            // Komórka pod bryłą: ciśnienie najbliższego czystego płynu. Bez
-            // względu na to, czy pod bryłą jest pustka, czy resztka gazu —
-            // inaczej przy każdym przejściu komórki siła skacze.
-            // Tylko bryły dotykające cieczy — w samym gazie (tłoki silników)
-            // zostaje ciśnienie komórek przeciętych.
+            // A cell under a body: the pressure of the nearest clean fluid. Regardless of
+            // whether there is a void or leftover gas under the body; otherwise the force
+            // jumps at every cell crossing. Only bodies touching liquid; in gas alone
+            // (engine pistons) the pressure of the cut cells stays.
             let b = self.body_owner[i];
             let wet = b >= 0 && self.body_liquid.get(b as usize).is_some_and(|l| l.0.is_finite());
             if let Some(p) = wet.then(|| self.masked_fluid_pressure(x, y, g)).flatten() {
@@ -1257,12 +1250,12 @@ impl Grid {
         }
         let m = self.material[i];
         if m == Material::BodyVoid && !self.rotating_body_mask[i] {
-            // Dziura za bryłą: pustka pod ciśnieniem pary (ssanie).
+            // A hole behind a body: a void at vapour pressure (suction).
             return super::liquid_flow::CAVITATION_PRESSURE_PA;
         }
         if m == Material::BodyVoid {
-            // Pustka pod bryłą zanurzoną w cieczy: hydrostatyka tej cieczy,
-            // nad lustrem nie mniej niż gaz nad cieczą.
+            // A void under a body submerged in liquid: that liquid's hydrostatics, above
+            // the surface no less than the gas above the liquid.
             let b = self.body_owner[i];
             if let Some(&(r, rho, pg)) = (b >= 0).then(|| self.body_liquid.get(b as usize)).flatten() {
                 if r.is_finite() && rho > 0.0 {
@@ -1271,7 +1264,7 @@ impl Grid {
             }
         }
         if is_liquid(m) && self.liquid_ref[i].is_finite() {
-            // Hydrostatyka zbiornika (działa też pod przeszkodami i bryłami).
+            // Reservoir hydrostatics (works under obstacles and bodies too).
             let rho = properties(m).density as f64;
             return self.liquid_ref[i] as f64 + rho * g * y as f64 * heat::CELL_SIZE_M as f64;
         }
@@ -1306,7 +1299,7 @@ impl Grid {
         if n > 0 { sum / n as f64 } else { self.ambient_pressure_row(y) }
     }
 
-    /// Ciśnienie gazu w komórce `j` dla sił na bryły.
+    /// Gas pressure in cell `j` for the forces on bodies.
     fn force_gas_pressure(&self, j: usize) -> f64 {
         match self.bubble_p.get(j) {
             Some(&p) if p.is_finite() => p as f64,
@@ -1314,17 +1307,17 @@ impl Grid {
         }
     }
 
-    /// Małe kieszenie gazu przy bryłach `bodies`: komórki gazu (także pod
-    /// bryłą) w obszarze połączonym z co najwyżej `MAX_BUBBLE_CELLS`
-    /// komórkami gazu — zamknięte cieczą, bryłą albo ścianą. Wynik na
-    /// komórkę: 0 — poza przeszukaniem, 1 — duży obszar gazu, 2 — kieszeń.
+    /// Small gas pockets next to bodies `bodies`: gas cells (also under a body) in
+    /// an area connected to at most `MAX_BUBBLE_CELLS` gas cells, enclosed by
+    /// liquid, a body or a wall. Result per cell: 0: outside the search, 1: a large
+    /// gas area, 2: a pocket.
     pub(super) fn small_gas_pockets(&self, bodies: &[usize]) -> Vec<u8> {
         const MAX_BUBBLE_CELLS: usize = 48;
         let n = self.width * self.height;
         let mut state = vec![0u8; n];
         let (w, h) = (self.width as isize, self.height as isize);
-        // Tylko gaz otwarty (φ ≥ PHI_MIN) — jak w solverze; przez komórki
-        // całkiem zakryte bryłą (wnętrze łopatki) gaz nie przepływa.
+        // Only open gas (φ ≥ PHI_MIN), as in the solver; gas does not flow through
+        // cells fully covered by a body (the inside of a blade).
         let is_gas = |s: &Self, j: usize| s.gas_open(j) && !matches!(s.material[j], Material::ValveOpen | Material::CheckValve | Material::CheckValveOpen);
         for &bi in bodies {
             let body = &self.rotating_bodies[bi];
@@ -1375,14 +1368,14 @@ impl Grid {
         state
     }
 
-    /// Małe kieszenie gazu zamknięte cieczą przy mokrych bryłach. Ciecz
-    /// automatu komórkowego nie opływa szybko poruszającej się bryły, więc
-    /// taka kieszeń za łopatką robi się próżnią, a przed nią — bańką
-    /// sprężoną do dziesiątek bar (kopnięcia i hamowanie koła wodnego).
-    /// Naprawdę mały pęcherzyk w cieczy jest w równowadze z cieczą wokół,
-    /// więc w siłach na bryłę działa jej ciśnieniem hydrostatycznym (na
-    /// swojej wysokości). Stan gazu bez zmian; duże komory (poduszka
-    /// powietrzna pod tłokiem) — zwykłe ciśnienie z solvera.
+    /// Small gas pockets enclosed by liquid next to wet bodies. The cellular
+    /// automaton's liquid does not flow quickly around a fast-moving body, so such
+    /// a pocket behind a blade becomes a vacuum, and one in front of it a bubble
+    /// compressed to tens of bar (kicks and braking of a water wheel). In reality a
+    /// small bubble in liquid is in equilibrium with the liquid around it, so in the
+    /// forces on a body it acts with the liquid's hydrostatic pressure (at its
+    /// height). The gas state is unchanged; large chambers (an air cushion under a
+    /// piston) use the normal pressure from the solver.
     pub(super) fn refresh_bubble_pressures(&mut self) {
         let n = self.width * self.height;
         if self.bubble_p.len() != n {
@@ -1404,7 +1397,7 @@ impl Grid {
             if state[start] != 2 || done[start] {
                 continue;
             }
-            // Kieszeń (komórki ze stanem 2 połączone ze `start`).
+            // The pocket (cells with state 2 connected to `start`).
             let mut pocket = vec![start];
             done[start] = true;
             let mut k = 0;
@@ -1418,8 +1411,8 @@ impl Grid {
                     }
                 }
             }
-            // Poziom cieczy wokół kieszeni: średnie p_ref sąsiedniej cieczy
-            // (spoza brył, o znanej hydrostatyce).
+            // Liquid level around the pocket: the mean p_ref of the neighbouring liquid
+            // (outside bodies, with known hydrostatics).
             let (mut sum, mut rho, mut cnt) = (0.0f64, 0.0f64, 0usize);
             for &c in &pocket {
                 for (nb, _, _) in self.neighbors4(c) {
@@ -1442,19 +1435,19 @@ impl Grid {
         }
     }
 
-    /// Ciśnienie płynu dla komórki pod bryłą: średnia z najbliższego
-    /// pierścienia (do 3 komórek) czystych komórek płynu — spoza brył i nie
-    /// przeciętych przez bryłę (tam gaz ma chwilowe skoki). Ciecz:
-    /// hydrostatyka jej zbiornika na wysokości tej komórki (koło wodne dotyka
-    /// naraz wielu czerpaków o różnych poziomach), nie mniej niż gaz nad nią;
-    /// gaz: ciśnienie z solvera. None — wokół tylko ściany i bryły.
+    /// Fluid pressure for a cell under a body: the mean over the nearest ring (up to
+    /// 3 cells) of clean fluid cells, outside bodies and not cut by a body (gas
+    /// there has momentary spikes). Liquid: the hydrostatics of its reservoir at
+    /// this cell's height (a water wheel touches many scoops at different levels at
+    /// once), no less than the gas above it; gas: the pressure from the solver.
+    /// None: only walls and bodies around.
     fn masked_fluid_pressure(&self, x: isize, y: isize, g: f64) -> Option<f64> {
         let (w, h) = (self.width as isize, self.height as isize);
         let cs = heat::CELL_SIZE_M as f64;
-        // Normalna na zewnątrz bryły (−∇f): płyn brany tylko po tej stronie
-        // ścianki. Przez cienką łopatkę pierścień sięgał płynu z obu stron i
-        // nadciśnienie sprzed łopatki trafiało też na jej tył (przy szybkim
-        // obrocie koło samo się rozpędzało).
+        // Outward normal of the body (−∇f): fluid taken only on that side of the face.
+        // Through a thin blade the ring reached fluid on both sides, and the
+        // overpressure in front of the blade also reached its back (at fast rotation
+        // the wheel sped itself up).
         let owner = self.body_owner[(y * w + x) as usize];
         let f = |xx: isize, yy: isize| -> f64 {
             if xx < 0 || yy < 0 || xx >= w || yy >= h {
@@ -1509,7 +1502,7 @@ impl Grid {
         None
     }
 
-    /// Pustka (pod bryłą albo dziura) przy cieczy: rodzaj tej cieczy.
+    /// A void (under a body or a hole) next to liquid: the kind of that liquid.
     fn void_liquid(&self, i: usize) -> Option<Material> {
         if self.material[i] != Material::BodyVoid {
             return None;
@@ -1525,7 +1518,7 @@ impl Grid {
         })
     }
 
-    /// Materiał bryły pokrywającej komórkę (do przewodzenia ciepła).
+    /// Material of the body covering a cell (for heat conduction).
     pub(super) fn body_material_at_cell(&self, i: usize) -> Option<Material> {
         let o = self.body_owner[i];
         if o < 0 {
@@ -1537,8 +1530,8 @@ impl Grid {
         body.cell_at_local(lx, ly, cs).map(|k| body.cells[k].material)
     }
 
-    /// Temperatury komórek brył → komórki siatki, które pokrywają (przed
-    /// przewodzeniem/promieniowaniem).
+    /// Temperatures of body cells → the grid cells they cover (before
+    /// conduction/radiation).
     pub(super) fn body_temps_to_grid(&mut self) {
         let cs = heat::CELL_SIZE_M;
         let mut acc: std::collections::HashMap<usize, (f32, u32)> = std::collections::HashMap::new();
@@ -1564,7 +1557,7 @@ impl Grid {
         }
     }
 
-    /// Komórki siatki → temperatury komórek brył (po przewodzeniu).
+    /// Grid cells → temperatures of body cells (after conduction).
     pub(super) fn grid_temps_to_bodies(&mut self) {
         let cs = heat::CELL_SIZE_M;
         let (w, h) = (self.width, self.height);

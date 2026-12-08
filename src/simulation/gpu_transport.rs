@@ -1,6 +1,6 @@
-//! Transport zachowawczy gazu na GPU (podkroki MUSCL + ogranicznik), 1:1 z
-//! `Grid::transport_conserved`. Wszystkie podkroki w jednym zgłoszeniu,
-//! stan w dwóch buforach na zmianę.
+//! Conservative gas transport on the GPU (MUSCL substeps + limiter), 1:1 with
+//! `Grid::transport_conserved`. All substeps in one submission, state in two
+//! alternating buffers.
 
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -35,8 +35,8 @@ struct Params {
     sealed: u32,
 }
 
-/// Liczba wielkości wyniku na komórkę: 12 gatunków, T, p z równania stanu,
-/// p po rozwiązaniu (wejście aux).
+/// Number of result quantities per cell: 12 species, T, p from the equation of
+/// state, p after the solve (aux input).
 pub const NO: usize = 15;
 
 struct Bufs {
@@ -47,30 +47,30 @@ struct Bufs {
     fu: wgpu::Buffer,
     fv: wgpu::Buffer,
     amb: wgpu::Buffer,
-    #[allow(dead_code)] // stan SoA w grupach wiązań
+    #[allow(dead_code)] // SoA state in the bind groups
     sa: wgpu::Buffer,
     sb: wgpu::Buffer,
     staging: wgpu::Buffer,
     aux: wgpu::Buffer,
     outb: wgpu::Buffer,
     gres: wgpu::Buffer,
-    /// Etap prędkości: pola po adwekcji i lepkość turbulentna.
+    /// Velocity stage: fields after advection and turbulent viscosity.
     fu2: wgpu::Buffer,
     fv2: wgpu::Buffer,
     nut: wgpu::Buffer,
-    /// Ścianki u, v sprzed adwekcji (punkt linearyzacji członu konwekcyjnego).
+    /// u, v faces before advection (linearisation point of the convective term).
     fprev: wgpu::Buffer,
-    /// Przewodzenie: T komórek zamkniętych, właściwości, T po przewodzeniu.
+    /// Conduction: T of closed cells, properties, T after conduction.
     tall: wgpu::Buffer,
     hprop: wgpu::Buffer,
     tnew: wgpu::Buffer,
     bind_ab: Option<wgpu::BindGroup>,
     bind_ba: Option<wgpu::BindGroup>,
-    #[allow(dead_code)] // bufory robocze żyjące przez grupy wiązań
+    #[allow(dead_code)] // working buffers living through the bind groups
     work: (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer),
 }
 
-/// Liczba ścianek u i v siatki w×h.
+/// Number of u and v faces of a w×h grid.
 fn nfaces_uv(w: usize, h: usize) -> usize {
     (w + 1) * h + w * (h + 1)
 }
@@ -96,34 +96,34 @@ pub struct GpuTransport {
     visc_walls: wgpu::ComputePipeline,
     spec: wgpu::Buffer,
     bufs: Option<Bufs>,
-    /// Bufory różnic (rosną w miarę potrzeby; zmiana → nowe grupy wiązań).
+    /// Diff buffers (grow as needed; a change → new bind groups).
     dgas: wgpu::Buffer,
     dcell: wgpu::Buffer,
     dheat: wgpu::Buffer,
-    /// Kopia rekordów przewodzenia na karcie: (T zamkniętej, c, k, wrzenie, htc).
+    /// Copy of the conduction records on the card: (closed T, c, k, boiling, htc).
     mirror_heat: Vec<[f32; 5]>,
-    /// Kopia tego, co leży na karcie: gaz AoS (13/komórkę) i geometria (4).
+    /// Copy of what is on the card: AoS gas (13/cell) and geometry (4).
     mirror_gas: Vec<f32>,
     mirror_cell: Vec<[f32; 4]>,
-    /// `velocity` właśnie wysłał delty, a stan CPU (gaz, T, geometria) się
-    /// od tego czasu nie zmienił — `run` pomija ponowne porównanie.
+    /// `velocity` has just uploaded the deltas, and the CPU state (gas, T,
+    /// geometry) has not changed since; `run` skips the repeated comparison.
     synced: bool,
-    /// Wysłany transport czekający na odczyt: (w, h, bajty, przesunięcie ν_t, kanał mapowania).
+    /// Submitted transport waiting for readback: (w, h, bytes, ν_t offset, mapping channel).
     #[allow(clippy::type_complexity)]
     pending: Option<(usize, usize, u64, u64, Arc<std::sync::atomic::AtomicU32>)>,
-    /// Przesunięcie T po przewodzeniu w buforze odczytu (gdy ciepło na karcie).
+    /// Offset of T after conduction in the readback buffer (when heat is on the card).
     pending_heat: Option<u64>,
     heat_check: bool,
 }
 
-/// Wejście jednego wywołania transportu (z pracą ciśnienia i dyfuzją).
+/// Input of one transport call (with pressure work and diffusion).
 pub struct TransportInput<'a> {
-    /// Gatunki [kg/m³ objętości komórki] i T na komórkę (CPU).
+    /// Species [kg/m³ of cell volume] and T per cell (CPU).
     pub gas: &'a [[f32; 12]],
     pub temperature: &'a [f32],
-    /// Na komórkę: (ciśnienie po rozwiązaniu, ν_t, czynniki gęstości i
-    /// energii rozprężenia — `isentropic::Expansion`). `None` — wypełnione już
-    /// na karcie przez moduł ciśnienia (wraz z poprawionymi ściankami).
+    /// Per cell: (pressure after the solve, ν_t, expansion density and energy
+    /// factors, `isentropic::Expansion`). `None`: already filled on the card by the
+    /// pressure module (along with the corrected faces).
     pub aux: Option<&'a [[f32; 4]]>,
     pub dt: f32,
     pub d_max: f32,
@@ -132,28 +132,27 @@ pub struct TransportInput<'a> {
     pub h: usize,
     pub ys: usize,
     pub ye: usize,
-    /// Na komórkę: (φ_stare, φ, otwarta, przetwarzana).
+    /// Per cell: (φ_old, φ, open, processed).
     pub cell: &'a [[f32; 4]],
-    /// Komórki otwarte (gaz w nich jest wysyłany; reszta = 0).
+    /// Open cells (the gas in them is uploaded; the rest = 0).
     pub open: &'a [bool],
     pub fu: &'a [f32],
     pub fv: &'a [f32],
-    /// Atmosfera wierszy −1..=h, po NQ wielkości.
+    /// Atmosphere of rows −1..=h, NQ quantities each.
     pub amb: &'a [f32],
     pub n_sub: usize,
     pub ratio: f32,
     pub present: u32,
-    /// Przewodzenie ciepła po transporcie (krok następnego podkroku) na
-    /// karcie: na komórkę (T lub −1 — ze stanu gazu, pojemność [J/K] lub < 0
-    /// dla gazu otwartego — liczony na karcie, przewodność, T wrzenia lub −1,
-    /// htc wrzenia).
+    /// Heat conduction after transport (the next substep's step) on the card: per
+    /// cell (T or −1: from the gas state, capacity [J/K] or < 0 for open gas:
+    /// computed on the card, conductivity, boiling T or −1, boiling htc).
     pub heat: Option<&'a [[f32; 5]]>,
-    /// Temperatura otoczenia poza światem [K] (przewodzenie).
+    /// Ambient temperature outside the world [K] (conduction).
     pub t_amb: f32,
-    /// Brzeg świata jest ścianą (`WorldBoundary::Sealed`).
+    /// The world boundary is a wall (`WorldBoundary::Sealed`).
     pub sealed: bool,
-    /// Kontrola (SBX_CHECK_HEAT): przewodzenie policzone, ale nie zapisane
-    /// do stanu na karcie (CPU liczy swoje i porównuje).
+    /// Check (SBX_CHECK_HEAT): conduction computed but not written to the state on
+    /// the card (the CPU computes its own and compares).
     pub heat_check: bool,
 }
 
@@ -219,7 +218,7 @@ impl GpuTransport {
         let (advect_faces, nu_smag, visc_walls) = (mk("advect_faces"), mk("nu_smag"), mk("visc_walls"));
         let mkd = |label: &str| device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size: 1024, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let (dgas, dcell, dheat) = (mkd("t dgas"), mkd("t dcell"), mkd("t dheat"));
-        // Tabela gatunków (stała): współczynniki energii i R/M do EOS.
+        // Species table (constant): energy coefficients and R/M for the EOS.
         let mut tab = [[0.0f32; 4]; 12];
         for (k, sp) in crate::simulation::species::ALL_SPECIES.iter().enumerate() {
             let pr = crate::simulation::species::props(*sp);
@@ -252,7 +251,7 @@ impl GpuTransport {
         let sb = mk("t state b", cells * NQ * 4, st);
         let flux = mk("t flux", nfaces * NQ * 4, st);
         let lim = mk("t lim", cells * NQ * 4, st);
-        // Wynik + ścianki u, v (≈ 2 wartości na komórkę + brzegi).
+        // Result + u, v faces (≈ 2 values per cell + edges).
         let staging = mk("t staging", (cells * (NO + 4) + w + h + 2) * 4, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST);
         let aux = mk("t aux", cells * 16, st);
         let outb = mk("t out", cells * NO * 4, st);
@@ -265,7 +264,7 @@ impl GpuTransport {
         let tall = mk("t heat T", cells * 4, st);
         let hprop = mk("t heat props", cells * 16, st);
         let tnew = mk("t heat T new", cells * 4, st);
-        // Nowe bufory na karcie: kopia CPU nieaktualna — pełne wpisanie.
+        // New buffers on the card: the CPU copy is stale, full write.
         self.mirror_gas.clear();
         self.mirror_cell.clear();
         self.mirror_heat.clear();
@@ -273,7 +272,7 @@ impl GpuTransport {
         self.rebind(old);
     }
 
-    /// Grupy wiązań (oba kierunki ping-pong) dla buforów `b`.
+    /// Bind groups (both ping-pong directions) for buffers `b`.
     fn rebind(&mut self, mut b: Bufs) {
         let d = &self.device;
         let bind = |src: &wgpu::Buffer, dst: &wgpu::Buffer| {
@@ -312,8 +311,8 @@ impl GpuTransport {
         self.bufs = Some(b);
     }
 
-    /// Wejście transportu (p, ν_t) i ν_t etapu prędkości — dla modułu ciśnienia.
-    /// Ścianki sprzed adwekcji (dla członu konwekcyjnego na karcie).
+    /// Transport input (p, ν_t) and the velocity stage's ν_t, for the pressure
+    /// module. Faces before advection (for the convective term on the card).
     pub(crate) fn fprev_buffer(&self) -> &wgpu::Buffer {
         &self.bufs.as_ref().expect("transport buffers").fprev
     }
@@ -327,20 +326,20 @@ impl GpuTransport {
         (&self.device, &self.queue)
     }
 
-    /// Bufory współdzielone z modułem ciśnienia: geometria, ścianki u i v,
-    /// stan gazu (AoS 13).
+    /// Buffers shared with the pressure module: geometry, u and v faces, gas state
+    /// (AoS 13).
     pub(crate) fn shared_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) {
         let b = self.bufs.as_ref().expect("transport buffers");
         (&b.cell, &b.fu, &b.fv, &b.gres)
     }
 
-    /// Różnice stanu gazu (gatunki + T, zero w komórkach zamkniętych)
-    /// względem kopii na karcie (aktualizuje kopię).
+    /// Gas state diffs (species + T, zero in closed cells) against the copy on the
+    /// card (updates the copy).
     fn gas_deltas(&mut self, gas: &[[f32; 12]], temp: &[f32], open: &[bool]) -> (Vec<f32>, usize, usize) {
-        // Bloki po BLK komórek: każdy zbiera swoje różnice lokalnie. Komórka
-        // ze zmienioną tylko temperaturą (przewodzenie zmienia T prawie
-        // wszędzie, skład — tylko przy spalaniu) idzie krótkim rekordem
-        // (indeks, T); pozostałe pełnym (indeks, 12 gatunków, T).
+        // Blocks of BLK cells: each gathers its diffs locally. A cell with only the
+        // temperature changed (conduction changes T almost everywhere, composition only
+        // during combustion) goes as a short record (index, T); the others as a full
+        // one (index, 12 species, T).
         const BLK: usize = 1024;
         let parts: Vec<(Vec<f32>, Vec<f32>)> = self
             .mirror_gas
@@ -383,8 +382,8 @@ impl GpuTransport {
         (out, n_full, n_temp)
     }
 
-    /// Różnice rekordów przewodzenia względem kopii na karcie (aktualizuje
-    /// kopię): [indeks, T (−1 — ze stanu gazu), c, k, wrzenie, htc].
+    /// Conduction record diffs against the copy on the card (updates the copy):
+    /// [index, T (−1: from the gas state), c, k, boiling, htc].
     fn heat_deltas(&mut self, heat: &[[f32; 5]]) -> Vec<f32> {
         const BLK: usize = 1024;
         if self.mirror_heat.len() != heat.len() {
@@ -411,7 +410,7 @@ impl GpuTransport {
             .concat()
     }
 
-    /// Różnice geometrii względem kopii na karcie (aktualizuje kopię).
+    /// Geometry diffs against the copy on the card (updates the copy).
     fn cell_deltas(&mut self, cellv: &[[f32; 4]]) -> Vec<f32> {
         const BLK: usize = 1024;
         self
@@ -435,7 +434,7 @@ impl GpuTransport {
             .concat()
     }
 
-    /// Powiększa bufor różnic, jeśli trzeba (wtedy odtwarza grupy wiązań).
+    /// Grows the diff buffer if needed (then rebuilds the bind groups).
     fn fit_delta_buffers(&mut self, dg_len: usize, dc_len: usize, dh_len: usize) {
         let mut grown = false;
         for (buf, len, label) in [(&mut self.dgas, dg_len, "t dgas"), (&mut self.dcell, dc_len, "t dcell"), (&mut self.dheat, dh_len, "t dheat")] {
@@ -451,20 +450,19 @@ impl GpuTransport {
         }
     }
 
-    /// Etap prędkości jednego kroku gazu: adwekcja ścianek (RK2), lepkość
-    /// turbulentna, lepkość + grawitacja, zamknięte ścianki = 0. Wiersze
-    /// aktywne [y0, y1). Wynik do `fu`, `fv` (w miejscu) i `nu_t` (wiersze
-    /// [y0−1, y1+1)).
+    /// Velocity stage of one gas step: face advection (RK2), turbulent viscosity,
+    /// viscosity + gravity, closed faces = 0. Active rows [y0, y1). Result into
+    /// `fu`, `fv` (in place) and `nu_t` (rows [y0−1, y1+1)).
     #[allow(clippy::too_many_arguments)]
-    /// Stan CPU mógł się zmienić od ostatniego `velocity` (nowy krok) —
-    /// następny `run` porówna stan z kopią na karcie.
+    /// The CPU state may have changed since the last `velocity` (a new step); the
+    /// next `run` will compare the state against the copy on the card.
     pub fn invalidate_sync(&mut self) {
         self.synced = false;
     }
 
-    /// Etap prędkości na karcie (adwekcja, lepkość, ścianki) — bez odczytu:
-    /// wynik zostaje w buforach (człon konwekcyjny i składanie układu też na
-    /// karcie); `read_velocity`, gdy CPU go potrzebuje.
+    /// Velocity stage on the card (advection, viscosity, faces) without readback:
+    /// the result stays in the buffers (the convective term and system assembly are
+    /// also on the card); `read_velocity` when the CPU needs it.
     #[allow(clippy::too_many_arguments)]
     pub fn velocity(&mut self, w: usize, h: usize, gas: (&[[f32; 12]], &[f32], &[bool]), cell: &[[f32; 4]], y0: usize, y1: usize, dt: f32, dx: f32, g: f32, sealed: bool, fu: &[f32], fv: &[f32]) {
         self.ensure(w, h);
@@ -472,8 +470,8 @@ impl GpuTransport {
             self.mirror_gas = vec![f32::NAN; w * h * NQ];
             self.mirror_cell = vec![[f32::NAN; 4]; w * h];
         }
-        // Stan gazu na karcie aktualny już na początku kroku (spalanie i
-        // ciepło zmieniły go na CPU) — potrzebny równaniu stanu na GPU.
+        // The gas state on the card is current already at the start of the step
+        // (combustion and heat changed it on the CPU); the GPU equation of state needs it.
         let (dg, n_dgas, n_dtemp) = self.gas_deltas(gas.0, gas.1, gas.2);
         let dc = self.cell_deltas(cell);
         self.synced = true;
@@ -538,8 +536,8 @@ impl GpuTransport {
         self.queue.submit(Some(enc.finish()));
     }
 
-    /// Odczyt wyniku etapu prędkości (ścianki u*, v* i ν_t w wierszach
-    /// [y0−1, y1+1)) — gdy dalszy krok liczy CPU.
+    /// Readback of the velocity stage result (u*, v* faces and ν_t in rows
+    /// [y0−1, y1+1)), when the CPU computes the rest of the step.
     pub fn read_velocity(&mut self, w: usize, h: usize, y0: usize, y1: usize, fu: &mut [f32], fv: &mut [f32], nu_t: &mut [f32]) {
         let b = self.bufs.as_ref().unwrap();
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read velocity") });
@@ -565,16 +563,16 @@ impl GpuTransport {
         b.staging.unmap();
     }
 
-    /// `n_sub` podkroków transportu, praca ciśnienia i dyfuzja gatunków —
-    /// wysyłane przez `submit`, wynik (AoS w·h·NO: gatunki, T, p, p po
-    /// rozwiązaniu — dla komórek otwartych w wierszach [ys, ye)) przez `finish`.
-    /// Pierwsza połowa:: delty, podkroki transportu i kopia wyniku do
-    /// bufora odczytu (mapowanie zlecone).
+    /// `n_sub` transport substeps, pressure work and species diffusion, submitted by
+    /// `submit`; the result (AoS w·h·NO: species, T, p, p after the solve, for open
+    /// cells in rows [ys, ye)) via `finish`.
+    /// First half: deltas, transport substeps and a copy of the result into the
+    /// readback buffer (mapping requested).
     pub fn submit(&mut self, inp: &TransportInput, want_faces: bool, want_nut: bool) {
         let (w, h) = (inp.w, inp.h);
         self.ensure(w, h);
-        // Różnice względem stanu na karcie (CPU zmienia zwykle kilka-kilkanaście
-        // procent komórek między krokami — reszta już tam jest).
+        // Diffs against the state on the card (the CPU usually changes a few to a dozen
+        // or so percent of cells between steps; the rest is already there).
         let n = w * h;
         let full = self.mirror_gas.len() != n * NQ;
         if full {
@@ -655,7 +653,7 @@ impl GpuTransport {
                 pass.set_pipeline(&self.update);
                 pass.dispatch_workgroups(gc, 1, 1);
             }
-            // Wynik w sa przy parzystej liczbie podkroków (src grupy ab).
+            // Result in sa for an even number of substeps (src of group ab).
             pass.set_bind_group(0, if inp.n_sub.is_multiple_of(2) { b.bind_ab.as_ref().unwrap() } else { b.bind_ba.as_ref().unwrap() }, &[]);
             pass.set_pipeline(&self.finish);
             pass.dispatch_workgroups(gc, 1, 1);
@@ -702,7 +700,7 @@ impl GpuTransport {
         }
         self.queue.submit(Some(enc.finish()));
         let slice = b.staging.slice(..total);
-        // Stan mapowania: 0 — w toku, 1 — gotowe, 2 — błąd.
+        // Mapping state: 0: in progress, 1: done, 2: error.
         let st = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let st2 = st.clone();
         slice.map_async(wgpu::MapMode::Read, move |r| {
@@ -711,9 +709,9 @@ impl GpuTransport {
         self.pending = Some((w, h, total, nut_at, st));
     }
 
-    /// Druga połowa: czeka na wynik i oddaje go (`consume` dostaje
-    /// AoS w·h·NO wprost ze zmapowanego bufora), ścianki i ν_t do wyjść,
-    /// kopia CPU stanu na karcie.
+    /// Second half: waits for the result and hands it over (`consume` gets AoS
+    /// w·h·NO straight from the mapped buffer), faces and ν_t to the outputs, CPU
+    /// copy of the state on the card.
     #[allow(clippy::type_complexity)]
     pub fn finish(&mut self, open: &[bool], ys: usize, ye: usize, faces_out: Option<(&mut [f32], &mut [f32])>, nut_out: Option<(&mut [f32], usize, usize)>, heat_out: Option<&mut [f32]>, consume: impl FnOnce(&[f32])) {
         let Some((w, h, total, nut_at, st)) = self.pending.take() else { return };
@@ -732,28 +730,28 @@ impl GpuTransport {
                 fv.copy_from_slice(&all[o + (w + 1) * h..o + (w + 1) * h + w * (h + 1)]);
             }
             if let Some((nu_t, y0, y1)) = nut_out {
-                // ν_t z etapu prędkości (wiersze jak w `read_velocity`).
+                // ν_t from the velocity stage (rows as in `read_velocity`).
                 let o = nut_at as usize / 4;
                 let ys = y0.saturating_sub(1);
                 let ye = (y1 + 1).min(h);
                 nu_t[ys * w..ye * w].copy_from_slice(&all[o + ys * w..o + ye * w]);
             }
             if let (Some(t_out), Some(at)) = (heat_out, heat_at) {
-                // T po przewodzeniu w wierszach (komórki otwarte — też w
-                // wyniku transportu); kopia T komórek zamkniętych na karcie.
+                // T after conduction in the rows (open cells: also in the transport result);
+                // copy of the closed cells' T on the card.
                 let o = at as usize / 4;
                 let tn = &all[o + ys * w..o + ye * w];
                 t_out[ys * w..ye * w].copy_from_slice(tn);
                 if self.mirror_heat.len() == w * h && !self.heat_check {
                     self.mirror_heat[ys * w..ye * w].par_iter_mut().zip(tn.par_iter()).enumerate().for_each(|(k, (m, &t))| {
-                        // heat_store pisze tall tylko w komórkach zamkniętych.
+                        // heat_store writes tall only in closed cells.
                         if !open[ys * w + k] {
                             m[0] = t;
                         }
                     });
                 }
             }
-            // Kopia CPU tego, co store_back zostawił na karcie.
+            // CPU copy of what store_back left on the card.
             self.mirror_gas[ys * w * NQ..ye * w * NQ].par_chunks_mut(NQ).enumerate().for_each(|(k, m)| {
                 let i = ys * w + k;
                 if open[i] {

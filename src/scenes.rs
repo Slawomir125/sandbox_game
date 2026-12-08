@@ -1,52 +1,51 @@
-//! Sceny referencyjne (krok 6, M6): jednocylindrowe silniki czterosuwowe
-//! zbudowane wyłącznie z tych samych klocków, którymi dysponuje gracz
-//! (materiały, bryły, więzy, reguły automatyki). Służą jako dowód działania
-//! fizyki i testy akceptacyjne; gracz buduje własne.
+//! Reference scenes (step 6, M6): single-cylinder four-stroke engines built only
+//! from the same blocks the player has (materials, bodies, constraints,
+//! automation rules). They serve as proof that the physics works and as
+//! acceptance tests; the player builds their own.
 //!
-//! Wspólny układ (komórka = 5 cm):
-//! - cylinder pionowy, średnica 20 komórek (1 m), skok 24 (1.2 m),
-//!   korbowód 36 komórek, wał w (120.5, 200),
-//! - koło zamachowe z czopem korby (bryła na przegubie ze światem, z
-//!   tarciem łożyska), tłok (bryła na prowadnicy, tarcie pierścieni),
-//!   korbowód (więz odległości),
-//! - głowica z zaworem dolotowym i wydechowym, kanały do atmosfery,
-//! - układ paliwowy: odpowietrzany zbiornik → przewód grawitacyjny →
-//!   pompowtryskiwacz,
-//! - "ECU": reguły automatyki na czujniku kąta wału o okresie 720°
-//!   (wałek rozrządu), z regulatorem obrotów (wtrysk tylko poniżej
-//!   limitu — jak w starych silnikach stacjonarnych "hit-and-miss") i
-//!   rozrusznikiem (silnik przegubu wału poniżej 40 obr/min).
+//! Common layout (cell = 5 cm):
+//! - vertical cylinder, bore 20 cells (1 m), stroke 24 (1.2 m), connecting rod
+//!   36 cells, crankshaft at (120.5, 200),
+//! - flywheel with a crank pin (a body on a joint to the world, with bearing
+//!   friction), piston (a body on a guide, ring friction), connecting rod (a
+//!   distance constraint),
+//! - head with intake and exhaust valves, ports to the atmosphere,
+//! - fuel system: vented tank → gravity line → unit injector,
+//! - "ECU": automation rules on a crank angle sensor with a 720° period
+//!   (camshaft), with a speed governor (injection only below the limit, like old
+//!   "hit-and-miss" stationary engines) and a starter (shaft joint motor below
+//!   40 rpm).
 
 use crate::materials::Material;
 use crate::simulation::automation::{Actuator, AutomationRule, Gate, Sensor, ThresholdMode};
 use crate::simulation::rotating_body::RotatingBodyCellSpec;
 use crate::world::grid::Grid;
 
-/// Szerokość świata scen silnika = szerokość widoku (silnik na środku, x = 120,5);
-/// dalsze pole powietrza tylko kosztowałoby czas solvera gazu.
+/// Width of the engine scenes' world = view width (engine in the middle,
+/// x = 120.5); more air around would only cost gas solver time.
 pub const WORLD_W: usize = 240;
 pub const WORLD_H: usize = 270;
 
-/// Wynik budowy sceny silnika: siatka + indeksy kluczowych elementów.
-#[allow(dead_code)] // piston/crank_joint/starter_rule — używane przez testy akceptacyjne
+/// Result of building an engine scene: the grid + indices of key elements.
+#[allow(dead_code)] // piston/crank_joint/starter_rule: used by the acceptance tests
 pub struct EngineScene {
     pub grid: Grid,
     pub flywheel: usize,
     pub piston: usize,
     pub crank_joint: usize,
-    /// Indeks reguły rozrusznika (testy mogą ją usunąć po rozruchu).
+    /// Index of the starter rule (tests may remove it after start-up).
     pub starter_rule: usize,
     pub camera: (isize, isize),
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Ignition {
-    /// Benzyna, wtrysk do kanału dolotowego, zapłon iskrowy.
+    /// Gasoline, port injection, spark ignition.
     Spark,
-    /// Olej napędowy, wtrysk bezpośredni pod koniec sprężania, samozapłon
-    /// (świeca żarowa grzeje komorę tylko przy rozruchu).
+    /// Diesel fuel, direct injection near the end of compression, auto-ignition
+    /// (the glow plug heats the chamber only during start-up).
     Compression,
-    /// Sprężarka: dolot z powietrza, wylot do zamkniętego zbiornika, cykl 360°.
+    /// Compressor: intake from the air, outlet into a closed tank, 360° cycle.
     Pump,
 }
 
@@ -54,12 +53,12 @@ const CX: f32 = 120.5;
 const CY: f32 = 200.0;
 const CRANK_R: f32 = 12.0;
 const ROD_L: f32 = 36.0;
-const BORE_X0: usize = 111; // wnętrze cylindra x = 111..=130
+const BORE_X0: usize = 111; // cylinder interior x = 111..=130
 const BORE_W: usize = 20;
-/// Regulator obrotów: wtrysk tylko poniżej tej prędkości.
+/// Speed governor: injection only below this speed.
 const MAX_RPM: f32 = 300.0;
-/// Obciążenie wału (silnik "napędza hamulec"): moment tarcia łożyska [N·m].
-/// Z obciążeniem silnik zapala prawie w każdym cyklu przy ~300 obr/min.
+/// Shaft load (the engine "drives a brake"): bearing friction torque [N·m].
+/// With the load the engine fires in almost every cycle at ~300 rpm.
 const CRANK_LOAD_NM: f32 = 600.0;
 
 fn rect(g: &mut Grid, x0: usize, y0: usize, x1: usize, y1: usize, m: Material) {
@@ -82,50 +81,50 @@ pub fn engine_diesel() -> EngineScene {
     build_engine(Ignition::Compression)
 }
 
-/// Części jednego cylindra (moduł silnika).
+/// Parts of one cylinder (engine module).
 pub struct CylinderParts {
     pub flywheel: usize,
     pub piston: usize,
     pub crank_joint: usize,
 }
 
-/// Okno kątowe przesunięte o fazę cyklu (zawija w 720°).
+/// Angle window shifted by the cycle phase (wraps at 720°).
 fn shifted(from: f32, to: f32, phase: f32) -> ThresholdMode {
     ThresholdMode::Window { from: (from + phase).rem_euclid(720.0), to: (to + phase).rem_euclid(720.0) }
 }
 
-/// Moduł cylindra: tuleja, głowica z zaworami i kanałami, układ paliwowy,
-/// tarcza korby z czopem, tłok z korbowodem i reguły rozrządu ("ECU").
-/// `dx` — przesunięcie w poziomie [komórki], `crank_deg` — położenie czopu
-/// korby względem GMP przy kącie tarczy 0, `cycle_deg` — faza w cyklu 720°
-/// (kolejność zapłonów w silniku wielocylindrowym).
+/// Cylinder module: liner, head with valves and ports, fuel system, crank disc
+/// with pin, piston with connecting rod and timing rules ("ECU"). `dx`:
+/// horizontal offset [cells], `crank_deg`: crank pin position relative to TDC
+/// at disc angle 0, `cycle_deg`: phase in the 720° cycle (firing order in a
+/// multi-cylinder engine).
 pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, ignition: Ignition) -> CylinderParts {
     let steel = Material::SteelPipe;
     let ox = |x: usize| (x as isize + dx) as usize;
     let bx0: usize = ox(BORE_X0);
     let cx = CX + dx as f32;
 
-    // Tłok w GMP: górna krawędź na y = 150.
+    // Piston at TDC: top edge at y = 150.
     let tdc_pin_y = CY - CRANK_R - ROD_L; // 152
     let piston_top_tdc = tdc_pin_y - 2.0; // 150
 
-    // Głowica: przestrzeń sprężania nad tłokiem w GMP.
-    //  Otto: 5 wierszy (+½) → stopień sprężania ≈ 5.4.
-    //  Diesel: 1 wiersz (+½) → ≈ 17.
+    // Head: compression space above the piston at TDC.
+    //  Otto: 5 rows (+½) → compression ratio ≈ 5.4.
+    //  Diesel: 1 row (+½) → ≈ 17.
     let chamber_rows: usize = match ignition {
         Ignition::Spark => 5,
         Ignition::Compression | Ignition::Pump => 1,
     };
-    let head_bottom = piston_top_tdc as usize - chamber_rows - 1; // ostatni wiersz głowicy
+    let head_bottom = piston_top_tdc as usize - chamber_rows - 1; // last row of the head
     let head_top = head_bottom - 3;
 
-    // Ścianki cylindra (3 komórki grubości) od głowicy do dołu tulei.
+    // Cylinder walls (3 cells thick) from the head to the bottom of the liner.
     rect(g, bx0 - 3, head_top, bx0 - 1, 181, steel);
     rect(g, bx0 + BORE_W, head_top, bx0 + BORE_W + 2, 181, steel);
-    // Głowica.
+    // Head.
     rect(g, bx0 - 3, head_top, bx0 + BORE_W + 2, head_bottom, steel);
 
-    // Zawory (grupy przez całą grubość głowicy) i kanały do atmosfery.
+    // Valves (groups through the full head thickness) and ports to the atmosphere.
     let intake_x = (bx0 + 2, bx0 + 5);
     let exhaust_x = (bx0 + 14, bx0 + 17);
     rect(g, intake_x.0, head_top, intake_x.1, head_bottom, Material::Valve);
@@ -139,33 +138,33 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
         return build_compressor_cylinder(g, cx, bx0, crank_deg, intake_x, exhaust_x, head_bottom, tdc_pin_y);
     }
 
-    // Zapłon: świeca w głowicy (Otto) albo świeca żarowa + wtryskiwacz w
-    // głowicy (Diesel).
+    // Ignition: a spark plug in the head (Otto) or a glow plug + injector in the
+    // head (Diesel).
     let plug = (bx0 + 9, head_bottom);
     let mut fuel_tank_material = Material::Gasoline;
     let injector;
     match ignition {
         Ignition::Spark => {
             g.set_material(plug.0, plug.1, Material::SparkPlug);
-            // Wtrysk do kanału dolotowego (lewa ścianka kanału).
+            // Injection into the intake port (left wall of the port).
             injector = (intake_x.0 - 1, 125usize);
         }
         _ => {
             fuel_tank_material = Material::Diesel;
-            // Wtryskiwacz w głowicy nad komorą, zasilanie od góry.
+            // Injector in the head above the chamber, fed from above.
             injector = (bx0 + 10, head_bottom);
         }
     }
     g.set_material(injector.0, injector.1, Material::Injector);
 
-    // Układ paliwowy: zbiornik nad przewodem, przewód pionowy do komórki
-    // zasilającej wtryskiwacz.
+    // Fuel system: tank above the line, a vertical line down to the cell feeding
+    // the injector.
     let (supply_x, supply_y) = match ignition {
         Ignition::Spark => (injector.0 - 1, injector.1),
         _ => (injector.0, injector.1 - 1),
     };
     let pipe_top = 81;
-    // Ścianki przewodu (x±1), dno pod komórką zasilającą (Otto).
+    // Line walls (x±1), bottom under the feed cell (Otto).
     for y in pipe_top..=supply_y {
         for x in [supply_x - 1, supply_x + 1] {
             if g.material_at(x, y) == Material::Empty {
@@ -174,7 +173,7 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
         }
     }
     if ignition == Ignition::Spark {
-        // Dno przewodu na całej szerokości (ciecz spływa też po skosie).
+        // Line bottom across the full width (liquid also runs down the slope).
         for x in supply_x - 1..=supply_x {
             g.set_material(x, supply_y + 1, steel);
         }
@@ -220,8 +219,8 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
                 angle,
                 shifted(10.0, 160.0, cycle_deg),
                 0.0,
-                // 4 mm²: ok. stechiometryczna mieszanka w cylindrze (1 mm² dawało
-                // φ ≈ 0,3 — zbyt ubogo, płomień od iskry gasł).
+                // 4 mm²: roughly stoichiometric mixture in the cylinder (1 mm² gave φ ≈ 0.3,
+                // too lean, the flame from the spark died).
                 Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 4.0, rail_pressure_bar: 3.0, dose_g: 0.0 },
                 governor,
             ));
@@ -241,8 +240,7 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
                 Actuator::Injector { x: injector.0, y: injector.1, nozzle_area_mm2: 0.3, rail_pressure_bar: 400.0, dose_g: 0.0 },
                 governor,
             ));
-            // Świeca żarowa przy rozruchu (zimne ścianki odbierają ciepło
-            // sprężonemu powietrzu).
+            // Glow plug during start-up (cold walls take heat from the compressed air).
             g.add_automation_rule(rule(
                 rpm,
                 ThresholdMode::ActivateBelow,
@@ -256,8 +254,8 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
     CylinderParts { flywheel, piston, crank_joint }
 }
 
-/// Koło zamachowe (tarcza R = 14 komórek) na łożysku ze światem w (cx, CY),
-/// z tarciem łożyska jako obciążeniem wału. Zwraca (bryła, przegub).
+/// Flywheel (disc R = 14 cells) on a bearing to the world at (cx, CY), with
+/// bearing friction as the shaft load. Returns (body, joint).
 fn flywheel_on_bearing(g: &mut Grid, cx: f32) -> (usize, usize) {
     let mut fly_cells = Vec::new();
     for wy in (CY as i32 - 15)..=(CY as i32 + 15) {
@@ -273,18 +271,18 @@ fn flywheel_on_bearing(g: &mut Grid, cx: f32) -> (usize, usize) {
     (flywheel, crank_joint)
 }
 
-/// Tarcza korby z czopem, tłok, prowadnica i korbowód cylindra.
+/// Crank disc with pin, piston, guide and connecting rod of a cylinder.
 fn cylinder_bodies(g: &mut Grid, cx: f32, bx0: usize, crank_deg: f32, _tdc_pin_y: f32) -> CylinderParts {
     let (flywheel, crank_joint) = flywheel_on_bearing(g, cx);
 
-    // Tłok 20×4 komórki, środek masy na sworzniu.
+    // Piston 20×4 cells, centre of mass on the gudgeon pin.
     let mut piston_cells = Vec::new();
     for dx in 0..BORE_W as i32 {
         for dy in 0..4 {
             piston_cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 });
         }
     }
-    // Czop korby przesunięty o `crank_deg`; tłok tam, gdzie wypada korbowód.
+    // Crank pin shifted by `crank_deg`; the piston where the connecting rod puts it.
     let c = crank_deg.to_radians();
     let pin = (cx + CRANK_R * c.sin(), CY - CRANK_R * c.cos());
     let piston_pin_y = pin.1 - (ROD_L * ROD_L - (pin.0 - cx).powi(2)).sqrt();
@@ -297,9 +295,10 @@ fn cylinder_bodies(g: &mut Grid, cx: f32, bx0: usize, crank_deg: f32, _tdc_pin_y
     CylinderParts { flywheel, piston, crank_joint }
 }
 
-/// Cylinder sprężarki (bez paliwa): samoczynne zawory zwrotne zamiast
-/// rozrządu — ssący przepuszcza w dół (do cylindra), tłoczny w górę (do
-/// zbiornika). Otwierają się same od różnicy ciśnień, jak zaworki płytkowe.
+/// Compressor cylinder (no fuel): automatic check valves instead of timing; the
+/// suction one passes downwards (into the cylinder), the delivery one upwards
+/// (into the tank). They open by themselves from the pressure difference, like
+/// reed valves.
 fn build_compressor_cylinder(g: &mut Grid, cx: f32, bx0: usize, crank_deg: f32, intake_x: (usize, usize), exhaust_x: (usize, usize), head_bottom: usize, tdc_pin_y: f32) -> CylinderParts {
     let parts = cylinder_bodies(g, cx, bx0, crank_deg, tdc_pin_y);
     for y in head_bottom - 3..=head_bottom {
@@ -315,8 +314,8 @@ fn build_compressor_cylinder(g: &mut Grid, cx: f32, bx0: usize, crank_deg: f32, 
     parts
 }
 
-/// Rozrusznik: silnik przegubu wału poniżej 40 obr/min, tylko przez
-/// pierwsze 8 s (jak przytrzymany kluczyk). Zwraca indeks reguły.
+/// Starter: shaft joint motor below 40 rpm, only for the first 8 s (like a held
+/// ignition key). Returns the rule index.
 fn add_starter(g: &mut Grid, flywheel: usize, crank_joint: usize, torque: f32) -> usize {
     g.add_automation_rule(rule(
         Sensor::BodyRpm { body: flywheel },
@@ -339,8 +338,8 @@ fn engine_world() -> Grid {
 pub fn build_engine(ignition: Ignition) -> EngineScene {
     let mut g = engine_world();
     let starter_rule = 0;
-    // Rozrusznik jako reguła 0 (testy go usuwają) — przegub powstaje w module,
-    // więc najpierw moduł, potem reguła przeniesiona na początek listy.
+    // Starter as rule 0 (tests remove it): the joint is created in the module, so
+    // the module first, then the rule moved to the start of the list.
     let parts = build_cylinder(&mut g, 0, 0.0, 0.0, ignition);
     let mut rules: Vec<AutomationRule> = g.automation_rules().to_vec();
     while !g.automation_rules().is_empty() {
@@ -353,9 +352,9 @@ pub fn build_engine(ignition: Ignition) -> EngineScene {
     EngineScene { grid: g, flywheel: parts.flywheel, piston: parts.piston, crank_joint: parts.crank_joint, starter_rule, camera: (0, 80) }
 }
 
-/// Rzędowy silnik 4-cylindrowy z tych samych modułów: tarcze korb
-/// sprzężone 1:1 łańcuchem (wał korbowy), czopy 0°/180°/180°/0°, kolejność
-/// zapłonów 1-3-4-2 (fazy cyklu 0/540/180/360).
+/// Inline 4-cylinder engine from the same modules: crank discs coupled 1:1 by a
+/// chain (crankshaft), pins at 0°/180°/180°/0°, firing order 1-3-4-2 (cycle
+/// phases 0/540/180/360).
 pub fn engine_inline4() -> EngineScene {
     let mut g = engine_world();
     let layout = [(-45isize, 0.0f32, 0.0f32), (-15, 180.0, 540.0), (15, 180.0, 180.0), (45, 0.0, 360.0)];
@@ -367,9 +366,9 @@ pub fn engine_inline4() -> EngineScene {
     EngineScene { grid: g, flywheel: parts[0].flywheel, piston: parts[0].piston, crank_joint: parts[0].crank_joint, starter_rule, camera: (0, 80) }
 }
 
-/// Silnik napędzający maszynę: jednocylindrowy Otto + pasek z koła
-/// zamachowego do obciążonego koła roboczego, sprzęgany regułą CLUTCH
-/// powyżej 220 obr/min (rozłącza się, gdy obroty spadną).
+/// Engine driving a machine: single-cylinder Otto + a belt from the flywheel to
+/// a loaded work wheel, engaged by a CLUTCH rule above 220 rpm (disengages when
+/// the speed drops).
 pub fn engine_with_clutch() -> EngineScene {
     let mut sc = build_engine(Ignition::Spark);
     let g = &mut sc.grid;
@@ -394,11 +393,11 @@ pub fn engine_with_clutch() -> EngineScene {
 
 
 
-/// Rozmiar świata piaskownicy (bez sceny referencyjnej).
+/// Size of the sandbox world (without a reference scene).
 pub const SANDBOX_W: usize = 480;
 pub const SANDBOX_H: usize = 270;
 
-/// Pusty świat z podłogą.
+/// Empty world with a floor.
 pub fn empty_world(w: usize, h: usize) -> Grid {
     let mut g = Grid::new(w, h);
     for x in 0..w {
@@ -407,8 +406,8 @@ pub fn empty_world(w: usize, h: usize) -> Grid {
     g
 }
 
-/// Świat startowy: podłoga + mała zautomatyzowana destylarnia (zacier z
-/// grzałką sterowaną termostatem) jako przykład reguły automatyki.
+/// Starting world: a floor + a small automated still (mash with a heater driven
+/// by a thermostat) as an example of an automation rule.
 pub fn sandbox_world() -> Grid {
     use crate::materials::composition::binary_mix;
     use crate::materials::SubstanceId;
@@ -429,8 +428,8 @@ pub fn sandbox_world() -> Grid {
     g
 }
 
-/// Koło zębate: tarcza o promieniu `r` + zęby (komórki na promieniu r+1 co
-/// ~3 komórki obwodu). Zwraca indeks bryły.
+/// Gear: a disc of radius `r` + teeth (cells at radius r+1 every ~3 cells of
+/// circumference). Returns the body index.
 fn gear_body(g: &mut Grid, cx: i32, cy: i32, r: i32, material: Material) -> usize {
     let mut cells = Vec::new();
     for dy in -(r + 1)..=(r + 1) {
@@ -459,23 +458,22 @@ fn block_body(g: &mut Grid, x0: i32, y0: i32, w: i32, h: i32, material: Material
     g.spawn_rotating_body(0.0, 0.0, cells).expect("bryła")
 }
 
-/// Demo mechanizmów (tylko części gracza): silnik → mała zębatka → duża
-/// (redukcja, odwrócony kierunek) → pasek ze sprzęgłem (włącza się po 4 s)
-/// → szybkie koło pasowe; zębatka z listwą podnosząca ciężar; ciężarek na
-/// sprężynie.
+/// Mechanisms demo (player parts only): motor → small gear → large one
+/// (reduction, reversed direction) → belt with a clutch (engages after 4 s) →
+/// fast pulley; a rack and pinion lifting a weight; a weight on a spring.
 pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
     let (w, h) = (240usize, 135usize);
     let mut g = empty_world(w, h);
     let steel = Material::SteelPipe;
     let tau = std::f32::consts::TAU;
-    // Przekładnia zębata: napędowa R=6 i duża R=14, zazębione.
+    // Gear train: driving R=6 and large R=14, meshed.
     let small = gear_body(&mut g, 40, 60, 6, Material::Iron);
     let big = gear_body(&mut g, 40 + 6 + 14 + 2, 60, 14, Material::Copper);
     let pin_small = g.add_revolute_joint(None, small, (40.0, 60.0), None, 5.0).expect("oś");
     g.add_revolute_joint(None, big, (62.0, 60.0), None, 20.0).expect("oś");
     let ratio = -g.body_radius_cells(small) / g.body_radius_cells(big);
     g.add_gear_joint(small, big, ratio).expect("zębatki");
-    // Silnik napędowy: stale włączony regułą (czas > 0).
+    // Drive motor: permanently on via a rule (time > 0).
     g.add_automation_rule(rule(
         Sensor::Time,
         ThresholdMode::ActivateAbove,
@@ -483,16 +481,15 @@ pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
         Actuator::JointMotor { joint: pin_small, speed_rad_s: 60.0 * tau / 60.0, max_torque: 4000.0 },
         None,
     ));
-    // Pasek: duża zębatka → koło pasowe R=5 daleko w prawo, przez sprzęgło.
+    // Belt: large gear → pulley R=5 far to the right, through a clutch.
     let pulley = gear_body(&mut g, 140, 60, 5, Material::Aluminium);
     g.add_revolute_joint(None, pulley, (140.0, 60.0), None, 2.0).expect("oś");
     let belt_ratio = g.body_radius_cells(big) / g.body_radius_cells(pulley);
     let belt = g.add_gear_joint(big, pulley, belt_ratio).expect("pasek");
     g.set_joint_engaged(belt, false);
     g.add_automation_rule(rule(Sensor::Time, ThresholdMode::ActivateAbove, 4.0, Actuator::Clutch { joint: belt }, None));
-    // Podnośnik: zębatka R=6 z silnikiem, listwa pionowa na prowadnicy z
-    // ciężarem; ograniczony moment — staje i trzyma, gdy listwa dojdzie do
-    // ogranicznika.
+    // Lift: pinion R=6 with a motor, a vertical rack on a guide with a weight;
+    // limited torque, so it stops and holds when the rack reaches the end stop.
     let jack = gear_body(&mut g, 190, 90, 6, Material::Iron);
     let jack_pin = g.add_revolute_joint(None, jack, (190.0, 90.0), None, 50.0).expect("oś");
     let rack = block_body(&mut g, 198, 60, 3, 50, Material::Iron);
@@ -508,13 +505,13 @@ pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
         Actuator::JointMotor { joint: jack_pin, speed_rad_s: -1.0, max_torque: 6000.0 },
         None,
     ));
-    // Ciężarek na sprężynie zawieszony na wsporniku.
+    // Weight on a spring hung from a bracket.
     for x in 96..=110 {
         g.set_material(x, 20, steel);
     }
     let bob = block_body(&mut g, 100, 44, 6, 6, Material::Iron);
     g.add_spring_joint(None, (103.0, 21.0), bob, (102.5, 44.0), 3000.0, 30.0).expect("sprężyna");
-    // Podłoga pod całością już jest (empty_world); wsporniki osi dla oka.
+    // The floor under everything already exists (empty_world); axle brackets for show.
     for (x, y) in [(40, 60), (62, 60), (140, 60), (190, 90)] {
         for yy in y + 2..h - 1 {
             if g.material_at(x, yy) == Material::Empty && yy > y + 16 {
@@ -525,14 +522,14 @@ pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
     (g, (0, 0))
 }
 
-// ── Kolejne dema (z części gracza) ───────────────────────────────────────
+// ── More demos (from player parts) ───────────────────────────────────────
 
-/// Zbiornik paliwa nad komórką zasilającą wtryskiwacza (x, supply_y):
-/// zbiornik 8×10 z odpowietrzeniem w rzędach 70..79, przewód w dół.
-/// Wspólny układ paliwowy: odpowietrzany zbiornik nad wałem, pion do
-/// poziomego rozdzielacza (wiersz 82) i piony do komórek zasilających
-/// wtryskiwacze w kolumnach `drops` (dno pionu w wierszu `supply_y`).
-/// Wszystko wypełnione benzyną; ciecz spływa grawitacyjnie.
+/// Fuel tank above the injector feed cell (x, supply_y): an 8×10 tank with a vent
+/// in rows 70..79, a line downwards.
+/// Shared fuel system: a vented tank above the shaft, a riser to a horizontal
+/// manifold (row 82) and drops to the injector feed cells in columns `drops`
+/// (bottom of the drop in row `supply_y`). Everything filled with gasoline;
+/// the liquid flows by gravity.
 fn shared_fuel_line(g: &mut Grid, drops: &[usize], supply_y: usize) {
     let steel = Material::SteelPipe;
     let fuel = Material::Gasoline;
@@ -551,7 +548,7 @@ fn shared_fuel_line(g: &mut Grid, drops: &[usize], supply_y: usize) {
     rect(g, mid - 1, ty1 + 1, mid - 1, row - 1, steel);
     rect(g, mid + 1, ty1 + 1, mid + 1, row - 1, steel);
     rect(g, mid, ty1 + 1, mid, row - 1, fuel);
-    // Rozdzielacz: kanał w wierszu `row`, ścianki nad i pod.
+    // Manifold: a channel in row `row`, walls above and below.
     rect(g, x_lo - 1, row - 1, x_hi + 1, row - 1, steel);
     rect(g, x_lo - 1, row + 1, x_hi + 1, row + 1, steel);
     rect(g, x_lo - 1, row, x_lo - 1, row, steel);
@@ -589,33 +586,33 @@ fn fuel_tank_and_line(g: &mut Grid, supply_x: usize, supply_y: usize, fuel: Mate
     }
 }
 
-/// Silnik V2 (90°, układ "L"): cylinder pionowy i poziomy na wspólnym
-/// czopie korby. Kąt między cylindrami 90° → zapłony co 270° i 450°.
+/// V2 engine (90°, "L" layout): a vertical and a horizontal cylinder on a shared
+/// crank pin. 90° between the cylinders → firing every 270° and 450°.
 pub fn engine_v2() -> EngineScene {
     let mut sc = build_engine(Ignition::Spark);
     let fly = sc.flywheel;
-    // Cylinder poziomy (w lewo od wału) na wspólnym czopie korby (u góry
-    // przy kącie 0); GMP przy kącie wału 270° (czop w lewo).
+    // Horizontal cylinder (left of the shaft) on the shared crank pin (at the top
+    // at angle 0); TDC at shaft angle 270° (pin to the left).
     horizontal_cylinder(&mut sc.grid, fly, false, (CX, CY - CRANK_R), 270.0, true, 4.0, 0.0);
-    // Dwa cylindry: większe obciążenie wału.
+    // Two cylinders: a larger shaft load.
     let g = &mut sc.grid;
     g.set_joint_friction(sc.crank_joint, 2.0 * CRANK_LOAD_NM);
     sc.camera = (0, 120);
     sc
 }
 
-/// Silnik bokser: dwa poziome cylindry Otto naprzeciw siebie, czopy korby
-/// przesunięte o 180° (tłoki poruszają się lustrzanie — siły bezwładności
-/// się znoszą). Oba tłoki są w GMP przy kącie wału 270°; zapłony na
-/// przemian co 360° (fazy 270° i 630° w cyklu 720°).
+/// Boxer engine: two opposed horizontal Otto cylinders, crank pins 180° apart
+/// (the pistons move as mirror images, inertial forces cancel). Both pistons are
+/// at TDC at shaft angle 270°; they fire alternately every 360° (phases 270°
+/// and 630° in the 720° cycle).
 pub fn engine_boxer() -> EngineScene {
     let mut g = engine_world();
     let (flywheel, crank_joint) = flywheel_on_bearing(&mut g, CX);
     let starter_rule = add_starter(&mut g, flywheel, crank_joint, 20_000.0);
-    // Wtrysk z dawką 6 g na cykl (jak pompa wtryskowa): ta sama mieszanka
-    // przy każdych obrotach. Przy wtrysku ciągłym przez okno (V2: 4 mm²)
-    // dawka maleje z obrotami — przy ~500 obr/min φ ≈ 0,3 i silnik gubi
-    // zapłony. Dysza 16 mm² zdąży podać dawkę w oknie 150° przy ~650 obr/min.
+    // Injection with a 6 g dose per cycle (like an injection pump): the same
+    // mixture at any rpm. With continuous injection over the window (V2: 4 mm²)
+    // the dose falls with rpm; at ~500 rpm φ ≈ 0.3 and the engine misfires. A
+    // 16 mm² nozzle manages to deliver the dose in a 150° window at ~650 rpm.
     let (noz, dose) = (16.0, 6.0);
     let piston = horizontal_cylinder(&mut g, flywheel, false, (CX, CY - CRANK_R), 270.0, false, noz, dose);
     horizontal_cylinder(&mut g, flywheel, true, (CX, CY + CRANK_R), 630.0, false, noz, dose);
@@ -625,18 +622,18 @@ pub fn engine_boxer() -> EngineScene {
     EngineScene { grid: g, flywheel, piston, crank_joint, starter_rule, camera: (0, 120) }
 }
 
-/// Poziomy cylinder Otto przy wale (lewy; `right` — lustrzane odbicie
-/// względem osi wału): tuleja w rzędach 190..209, głowica z zaworami,
-/// kanały do atmosfery, wtrysk do kanału dolotowego ze zbiornikiem, świeca,
-/// tłok na prowadnicy z korbowodem do czopu `pin` koła zamachowego `fly`
-/// i reguły rozrządu z fazą `phase` (kąt wału w cyklu 720°, przy którym
-/// tłok jest w GMP sprężania). `own_fuel` — własny zbiornik i przewód nad
-/// wtryskiwaczem (inaczej zasilanie z `shared_fuel_line`), `nozzle_mm2` —
-/// przekrój dyszy wtryskiwacza. Zwraca indeks tłoka.
+/// Horizontal Otto cylinder by the shaft (left; `right`: mirrored about the
+/// shaft axis): liner in rows 190..209, head with valves, ports to the
+/// atmosphere, port injection with a tank, spark plug, piston on a guide with a
+/// connecting rod to pin `pin` of flywheel `fly`, and timing rules with phase
+/// `phase` (the shaft angle in the 720° cycle at which the piston is at
+/// compression TDC). `own_fuel`: its own tank and line above the injector
+/// (otherwise fed from `shared_fuel_line`), `nozzle_mm2`: the injector nozzle
+/// area. Returns the piston index.
 #[allow(clippy::too_many_arguments)]
 fn horizontal_cylinder(g: &mut Grid, fly: usize, right: bool, pin: (f32, f32), phase: f32, own_fuel: bool, nozzle_mm2: f32, dose_g: f32) -> usize {
     let steel = Material::SteelPipe;
-    // Lustro komórek względem osi wału x = CX (120,5): x → 240 − x.
+    // Mirror of cells about the shaft axis x = CX (120.5): x → 240 − x.
     let mx = |x: usize| if right { (2.0 * CX) as usize - 1 - x } else { x };
     let mrect = |g: &mut Grid, x0: usize, y0: usize, x1: usize, y1: usize, m: Material| {
         let (a, b) = (mx(x0), mx(x1));
@@ -658,13 +655,13 @@ fn horizontal_cylinder(g: &mut Grid, fly: usize, right: bool, pin: (f32, f32), p
     }
     let plug = (mx(head_x1), 200usize);
     g.set_material(plug.0, plug.1, Material::SparkPlug);
-    // Wtryskiwacz w górnej ściance kanału dolotowego, zasilanie z góry.
+    // Injector in the top wall of the intake port, fed from above.
     let injector = (mx(45), intake.0 - 1);
     g.set_material(injector.0, injector.1, Material::Injector);
     if own_fuel {
         fuel_tank_and_line(g, injector.0, injector.1 - 1, Material::Gasoline);
     }
-    // Tłok poziomy; korbowód od czopu do sworznia na wewnętrznej stronie.
+    // Horizontal piston; connecting rod from the pin to the gudgeon on the inner side.
     let pin_y = (y0 + y1) as f32 / 2.0;
     let reach = (ROD_L * ROD_L - (pin.1 - pin_y).powi(2)).sqrt();
     let px = if right { pin.0 + reach } else { pin.0 - reach };
@@ -694,9 +691,9 @@ fn horizontal_cylinder(g: &mut Grid, fly: usize, right: bool, pin: (f32, f32), p
     piston
 }
 
-/// Sprężarka tłokowa napędzana silnikiem: pasek ze sprzęgłem z koła
-/// zamachowego do tarczy sprężarki; sprzęgło włącza się, gdy silnik
-/// pracuje (> 200 obr/min) i ciśnienie w zbiorniku < 4 bar (presostat).
+/// Piston compressor driven by an engine: a belt with a clutch from the flywheel
+/// to the compressor disc; the clutch engages when the engine runs (> 200 rpm)
+/// and the tank pressure is < 4 bar (a pressure switch).
 pub fn engine_compressor() -> EngineScene {
     let mut g = engine_world();
     let steel = Material::SteelPipe;
@@ -712,7 +709,7 @@ pub fn engine_compressor() -> EngineScene {
     g.set_joint_friction(engine.crank_joint, 150.0);
     let pump = build_cylinder(&mut g, 55, 0.0, 0.0, Ignition::Pump);
     g.set_joint_friction(pump.crank_joint, 50.0);
-    // Zbiornik powietrza nad kanałem tłocznym (kanał x 180..183 kończy się na y=100).
+    // Air tank above the delivery port (port x 180..183 ends at y=100).
     let (tx0, tx1, ty0, ty1) = (175usize, 226usize, 50usize, 99usize);
     rect(&mut g, tx0, ty0, tx1, ty0, steel);
     rect(&mut g, tx0, ty0, tx0, ty1, steel);
@@ -722,7 +719,7 @@ pub fn engine_compressor() -> EngineScene {
             g.set_material(x, ty1, steel);
         }
     }
-    // Pasek 2:1 — sprężarka kręci się o połowę wolniej (połowa momentu na wale).
+    // 2:1 belt: the compressor turns at half the speed (half the torque on the shaft).
     let belt = g.add_gear_joint(engine.flywheel, pump.flywheel, 0.5).expect("pasek");
     g.set_joint_engaged(belt, false);
     g.add_automation_rule(rule(
@@ -735,14 +732,14 @@ pub fn engine_compressor() -> EngineScene {
     EngineScene { grid: g, flywheel: engine.flywheel, piston: engine.piston, crank_joint: engine.crank_joint, starter_rule, camera: (0, 60) }
 }
 
-/// Wiatrak: wentylatory dmuchają kanałem na dolną połowę wirnika z
-/// łopatkami; pasek przenosi obroty (×4) na koło robocze.
+/// Windmill: fans blow through a duct onto the lower half of a bladed rotor; a
+/// belt transfers the rotation (×4) to a work wheel.
 pub fn windmill_demo() -> (Grid, (isize, isize)) {
     let (w, h) = (240usize, 135usize);
     let mut g = empty_world(w, h);
     let steel = Material::SteelPipe;
     let (rcx, rcy) = (120i32, 58i32);
-    // Wirnik: piasta R=3 + 4 łopatki 2×13 (drewno — lekki).
+    // Rotor: hub R=3 + 4 blades 2×13 (wood: light).
     let mut cells = Vec::new();
     let add = |x: i32, y: i32, cells: &mut Vec<RotatingBodyCellSpec>| {
         if !cells.iter().any(|c| c.dx == x && c.dy == y) {
@@ -767,12 +764,12 @@ pub fn windmill_demo() -> (Grid, (isize, isize)) {
     let rotor = g.spawn_rotating_body(0.0, 0.0, cells).expect("wirnik");
     let (ox, oy, _, _) = g.body_kinematics(rotor).unwrap();
     g.add_revolute_joint(None, rotor, (ox, oy), None, 0.3).expect("oś wirnika");
-    // Kanał z wentylatorami kierujący wiatr na dolne łopatki.
+    // Duct with fans directing the wind at the lower blades.
     let (cy0, cy1) = (rcy as usize + 2, rcy as usize + 16);
     rect(&mut g, 80, cy0 - 1, 101, cy0 - 1, steel);
     rect(&mut g, 80, cy1 + 1, 101, cy1 + 1, steel);
-    // Dmuchawa: siłownik FAN (reguła stale aktywna) wymusza 40 m/s w kole
-    // r=7 w kanale — strumień uderza w dolne łopatki.
+    // Blower: a FAN actuator (rule always active) forces 40 m/s in a circle r=7 in
+    // the duct; the stream hits the lower blades.
     g.add_automation_rule(rule(
         Sensor::Time,
         ThresholdMode::ActivateAbove,
@@ -780,24 +777,25 @@ pub fn windmill_demo() -> (Grid, (isize, isize)) {
         Actuator::Pump { x: 90, y: (cy0 + cy1) / 2, radius: 6, vx: 40.0, vy: 0.0 },
         None,
     ));
-    // Koło robocze za paskiem.
+    // Work wheel behind the belt.
     let pulley = gear_body(&mut g, 200, 58, 5, Material::Aluminium);
     g.add_revolute_joint(None, pulley, (200.0, 58.0), None, 0.05).expect("oś");
     g.add_gear_joint(rotor, pulley, 4.0).expect("pasek");
     (g, (0, 0))
 }
 
-/// Koło wodne nasiębierne: woda z górnego zbiornika spływa rynną na
-/// czerpaki po prawej stronie koła; ciężar wody w czerpakach kręci koło,
-/// woda wylewa się u dołu do basenu. Bez reguł — tylko ciecz i bryła.
+/// Overshot water wheel: water from the upper tank flows down a chute onto the
+/// scoops on the right side of the wheel; the weight of water in the scoops
+/// turns the wheel, the water pours out at the bottom into a basin. No rules:
+/// just liquid and a body.
 pub fn water_wheel_demo() -> (Grid, (isize, isize)) {
     let (w, h) = (200usize, 150usize);
     let mut g = empty_world(w, h);
     let steel = Material::SteelPipe;
     let water = Material::Water;
     let (cx, cy) = (120.0f32, 86.0f32);
-    // Koło: pełny bęben R=12, 8 łopatek do R=20, na końcu każdej krawędź od
-    // strony spływu wody — płytkie czerpaki przy obwodzie.
+    // Wheel: a solid drum R=12, 8 blades to R=20, each ending in a lip on the side
+    // of the water flow: shallow scoops at the rim.
     let mut cells: Vec<RotatingBodyCellSpec> = Vec::new();
     let mut add = |x: i32, y: i32| {
         if !cells.iter().any(|c| c.dx == x && c.dy == y) {
@@ -814,8 +812,8 @@ pub fn water_wheel_demo() -> (Grid, (isize, isize)) {
     for k in 0..8 {
         let a = k as f32 * std::f32::consts::FRAC_PI_4;
         let (ux, uy) = (a.cos(), a.sin());
-        // Kierunek "za łopatką" przy obrocie zgodnym z ruchem wskazówek
-        // (y w dół): tam leży woda.
+        // The "behind the blade" direction for clockwise rotation (y down): the water
+        // lies there.
         let (tx, ty) = (uy, -ux);
         let mut r = 11.0;
         while r <= 20.0 {
@@ -835,27 +833,26 @@ pub fn water_wheel_demo() -> (Grid, (isize, isize)) {
     let wheel = g.spawn_rotating_body(0.0, 0.0, cells).expect("koło");
     let (ox, oy, _, _) = g.body_kinematics(wheel).unwrap();
     g.add_revolute_joint(None, wheel, (ox, oy), None, 0.3).expect("oś koła");
-    // Górny zbiornik x 10..90, y 10..50, wylot przy dnie w prawej ścianie.
+    // Upper tank x 10..90, y 10..50, outlet at the bottom of the right wall.
     rect(&mut g, 10, 50, 90, 50, steel);
     rect(&mut g, 10, 10, 10, 50, steel);
     rect(&mut g, 90, 10, 90, 45, steel);
     rect(&mut g, 11, 14, 89, 49, water);
-    // Rynna: dno y = 50 do x = 134, otwór w dnie x 135..138 (nad czerpakami
-    // po prawej stronie koła), ścianka na końcu.
+    // Chute: bottom y = 50 up to x = 134, an opening in the bottom x 135..138
+    // (above the scoops on the right of the wheel), a wall at the end.
     rect(&mut g, 90, 50, 134, 50, steel);
     rect(&mut g, 139, 40, 139, 50, steel);
-    // Basen pod kołem.
+    // Basin under the wheel.
     rect(&mut g, 60, 140, 190, 140, steel);
     rect(&mut g, 60, 115, 60, 140, steel);
     rect(&mut g, 190, 115, 190, 140, steel);
     (g, (0, 0))
 }
 
-/// Siłownik pneumatyczny: zbiornik sprężonego powietrza (2 bar) → zawór
-/// zasilający → pionowy cylinder; tłok z ciężarem (~260 kg) na prowadnicy.
-/// Reguły: zasilanie otwarte od 1 do 6 s, dopóki tłok nie dojdzie do góry
-/// (czujnik położenia); po 6 s zawór spustowy wypuszcza powietrze i ciężar
-/// opada.
+/// Pneumatic actuator: compressed air tank (2 bar) → supply valve → vertical
+/// cylinder; a piston with a weight (~260 kg) on a guide. Rules: supply open
+/// from 1 to 6 s until the piston reaches the top (position sensor); after 6 s
+/// the exhaust valve releases the air and the weight falls.
 pub fn pneumatic_actuator_demo() -> (Grid, (isize, isize)) {
     let (w, h) = (200usize, 150usize);
     let mut g = empty_world(w, h);
@@ -872,9 +869,9 @@ pub fn pneumatic_actuator_demo() -> (Grid, (isize, isize)) {
             g.set_gas_state(x, y, air, 293.15);
         }
     }
-    // Cylinder: ścianki x = 99 i x = 122 (średnica 22), dno y = 125, góra
-    // otwarta (y < 40). Rura zasilająca (y 112..115) z zaworem w ściance
-    // zbiornika, rura spustowa z zaworem po prawej.
+    // Cylinder: walls x = 99 and x = 122 (bore 22), bottom y = 125, open top
+    // (y < 40). A supply pipe (y 112..115) with a valve in the tank wall, an
+    // exhaust pipe with a valve on the right.
     let (py0, py1) = (112usize, 115usize);
     rect(&mut g, 99, 40, 99, 125, steel);
     rect(&mut g, 122, 40, 122, 125, steel);
@@ -889,8 +886,8 @@ pub fn pneumatic_actuator_demo() -> (Grid, (isize, isize)) {
         g.set_material(122, y, Material::Empty);
         g.set_material(124, y, Material::Valve);
     }
-    // Tłok z ciężarem: żelazo 22×12 komórek (y 96..107), prowadnica
-    // pionowa, skok do 50 komórek w górę.
+    // Piston with weight: iron 22×12 cells (y 96..107), a vertical guide, travel up
+    // to 50 cells upwards.
     let piston = block_body(&mut g, 100, 96, 22, 12, Material::Iron);
     let (_, py, _, _) = g.body_kinematics(piston).unwrap();
     g.add_prismatic_joint(None, piston, (110.5, py), (0.0, 1.0), Some((-2.5, 0.0)), 50.0).expect("prowadnica");
@@ -906,17 +903,18 @@ pub fn pneumatic_actuator_demo() -> (Grid, (isize, isize)) {
     (g, (0, 0))
 }
 
-/// Pompa wody (tłokowa): silnik kręci korbą, tłok wypiera wodę z komory
-/// wypełnionej aż do niego i zasysa ją z powrotem. W dnie komory dwa zawory
-/// zwrotne: ssący (w górę) z rury zanurzonej w dolnym zbiorniku i tłoczny
-/// (w dół) do kanału z pionem do górnego zbiornika. Bez reguł rozrządu.
+/// Water pump (piston): a motor turns a crank, the piston displaces water from a
+/// chamber filled right up to it and draws it back in. In the chamber floor two
+/// check valves: suction (upwards) from a pipe dipped in the lower tank, and
+/// delivery (downwards) into a channel with a riser to the upper tank. No
+/// timing rules.
 pub fn water_pump_demo() -> (Grid, (isize, isize)) {
     let (w, h) = (210usize, 200usize);
     let mut g = empty_world(w, h);
     let steel = Material::SteelPipe;
     let water = Material::Water;
     let (cx, cy, r_crank, rod) = (99.5f32, 40.0f32, 12.0f32, 36.0f32);
-    // Koło korby R = 14 z czopem.
+    // Crank wheel R = 14 with a pin.
     let mut cells = Vec::new();
     for wy in (cy as i32 - 15)..=(cy as i32 + 15) {
         for wx in (cx as i32 - 16)..=(cx as i32 + 17) {
@@ -928,18 +926,18 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
     }
     let crank = g.spawn_rotating_body(0.0, 0.0, cells).expect("korba");
     let crank_joint = g.add_revolute_joint(None, crank, (cx, cy), None, 50.0).expect("łożysko");
-    // Tłok 20×4 (komórki 90..109), sworzeń w dolnym położeniu korby.
+    // Piston 20×4 (cells 90..109), gudgeon pin at the crank's bottom position.
     let pin = (cx, cy + r_crank);
     let piston_y = pin.1 + rod;
     let piston = block_body(&mut g, 90, piston_y as i32 - 2, 20, 4, Material::Iron);
     g.add_prismatic_joint(None, piston, (cx, piston_y), (0.0, 1.0), None, 50.0).expect("prowadnica");
     g.add_distance_joint(Some(crank), pin, piston, (cx, piston_y)).expect("korbowód");
-    // Cylinder z komorą: ścianki x 87..89 i 110..112, dno y = 150.
+    // Cylinder with chamber: walls x 87..89 and 110..112, bottom y = 150.
     rect(&mut g, 87, 60, 89, 150, steel);
     rect(&mut g, 110, 60, 112, 150, steel);
     rect(&mut g, 87, 150, 159, 150, steel);
     rect(&mut g, 90, piston_y as usize + 2, 109, 149, water);
-    // Zawór ssący (w górę) i rura ssąca do dolnego zbiornika.
+    // Suction valve (upwards) and the suction pipe to the lower tank.
     for x in 92..=95 {
         g.set_material(x, 150, Material::CheckValve);
         g.set_pump_direction(x, 150, 3);
@@ -958,7 +956,7 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
             }
         }
     }
-    // Zawór tłoczny (w dół) do kanału pod komorą, kanał w prawo, pion w górę.
+    // Delivery valve (downwards) into the channel under the chamber, channel to the right, riser up.
     for x in 104..=107 {
         g.set_material(x, 150, Material::CheckValve);
         g.set_pump_direction(x, 150, 2);
@@ -969,10 +967,10 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
     rect(&mut g, 164, 30, 164, 155, steel);
     rect(&mut g, 104, 151, 163, 154, water);
     rect(&mut g, 160, 110, 163, 150, water);
-    // Górny zbiornik: dno y = 30 na prawo od pionu.
+    // Upper tank: bottom y = 30 to the right of the riser.
     rect(&mut g, 164, 30, 205, 30, steel);
     rect(&mut g, 205, 5, 205, 30, steel);
-    // Napęd: silnik na łożysku korby (reguła zawsze aktywna).
+    // Drive: a motor on the crank bearing (rule always active).
     g.add_automation_rule(rule(
         Sensor::Time,
         ThresholdMode::ActivateAbove,
@@ -985,47 +983,45 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
 
 // ── Silnik Wankla ────────────────────────────────────────────────────────
 
-/// Środek wału mimośrodowego, promień tworzący (środek wirnika → wierzchołek)
-/// i mimośród [komórki]. K = R/e = 6, jak w silnikach Mazdy (≈ 6–7).
+/// Eccentric shaft centre, generating radius (rotor centre → apex) and
+/// eccentricity [cells]. K = R/e = 6, as in Mazda engines (≈ 6–7).
 const WK_O: (i32, i32) = (120, 148);
 const WK_R: f32 = 24.0;
 const WK_E: i32 = 4;
-/// Jak daleko wierzchołek wirnika sięga za krzywą obudowy [komórki].
-/// Wirnik jest bryłą bez kolizji, więc wchodzi w komórki ściany; dzięki
-/// temu zakrywa całe komórki gazu przy ściance i uszczelnia komory (z luzem
-/// potrzebnym przy kontakcie szczelina ~1 komórki przepuszczała prawie całe
-/// sprężanie).
+/// How far the rotor apex reaches past the housing curve [cells]. The rotor is
+/// a body without collision, so it enters wall cells; thanks to that it covers
+/// whole gas cells at the wall and seals the chambers (with the clearance
+/// needed for contacts, a ~1 cell gap let almost all of the compression through).
 const WK_APEX_REACH: f32 = 0.8;
-/// Wnęka spalania w środku każdego boku wirnika: półszerokość [stopnie
-/// wokół środka wirnika] i głębokość [komórki] — ustala stopień sprężania.
+/// Combustion recess in the middle of each rotor flank: half-width [degrees
+/// around the rotor centre] and depth [cells]; sets the compression ratio.
 const WK_RECESS_DEG: f32 = 14.0;
 const WK_RECESS_DEPTH: f32 = 1.5;
-/// Ścięcie boków wirnika [komórki]: pełne poza ±(KEEP + BLEND) stopni od
-/// wierzchołka, narasta płynnie od ±KEEP (bez stopnia na brzegu — ostre
-/// "ramię" przesuwające się wzdłuż ściany szarpało gaz).
+/// Rotor flank cut [cells]: full beyond ±(KEEP + BLEND) degrees from the apex,
+/// growing smoothly from ±KEEP (no step at the edge: a sharp "shoulder" moving
+/// along the wall jerked the gas).
 const WK_FLANK_CUT: f32 = 2.0;
 const WK_APEX_KEEP_DEG: f32 = 3.0;
 const WK_APEX_BLEND_DEG: f32 = 15.0;
-/// Promień czopu mimośrodu (bryła wału) [komórki].
+/// Eccentric pin radius (the shaft body) [cells].
 const WK_JOURNAL_R: i32 = 6;
-/// Regulator: wtrysk tylko poniżej tych obrotów wału (suwak TARGET RPM
-/// zmienia go do 600). Wirnik jest bryłą bez kolizji, więc krok gazu dzieli
-/// się według pełnej prędkości jego brzegu (do 32 podkroków) — szybciej
-/// kręcący się Wankel kosztuje proporcjonalnie więcej czasu na tick.
+/// Governor: injection only below this shaft speed (the TARGET RPM slider changes
+/// it up to 600). The rotor is a body without collision, so the gas step is split
+/// by the full speed of its edge (up to 32 substeps); a faster-spinning Wankel
+/// costs proportionally more time per tick.
 const WK_MAX_RPM: f32 = 300.0;
-/// Wtrysk dawkowany do kanału dolotowego (komora ≈ cylinder Otto, zapłon
-/// co obrót wału — jak dwa cylindry czterosuwowe).
+/// Dosed injection into the intake port (chamber ≈ an Otto cylinder, firing every
+/// shaft revolution, like two four-stroke cylinders).
 const WK_NOZZLE_MM2: f32 = 16.0;
 const WK_DOSE_G: f32 = 6.0;
 
-/// Obudowa: epitrochoida P(α) = (R cos α + e cos 3α, R sin α + e sin 3α) w
-/// układzie projektowym, obrócona o 90° (oś długa pionowo): świat =
-/// O + (−p.y, p.x).
+/// Housing: epitrochoid P(α) = (R cos α + e cos 3α, R sin α + e sin 3α) in the
+/// design frame, rotated by 90° (long axis vertical): world = O + (−p.y, p.x).
 struct Epitrochoid {
     pts: Vec<(f32, f32)>,
-    /// Normalne zewnętrzne w punktach.
+    /// Outward normals at the points.
     nrm: Vec<(f32, f32)>,
-    /// Kąt biegunowy punktów (rosnący — krzywa gwiaździsta względem O).
+    /// Polar angle of the points (increasing: the curve is star-shaped about O).
     polar: Vec<f32>,
 }
 
@@ -1057,16 +1053,16 @@ impl Epitrochoid {
         (WK_O.0 as f32 - p.1, WK_O.1 as f32 + p.0)
     }
 
-    /// Indeks punktu krzywej o kącie biegunowym najbliższym `psi`.
+    /// Index of the curve point with the polar angle nearest `psi`.
     fn index_at_polar(&self, psi: f32) -> usize {
         let psi = psi.rem_euclid(std::f32::consts::TAU);
-        // polar zaczyna się od 0 i rośnie monotonicznie do 2π.
+        // polar starts at 0 and increases monotonically to 2π.
         self.polar.partition_point(|&q| q < psi) % Self::N
     }
 
-    /// Odległość ze znakiem [komórki] punktu świata od krzywej (ujemna w
-    /// środku). Daleko od krzywej — przybliżenie promieniowe (wystarcza do
-    /// progów rzędu komórki).
+    /// Signed distance [cells] of a world point from the curve (negative inside).
+    /// Far from the curve, a radial approximation (enough for thresholds on the
+    /// order of a cell).
     fn sd(&self, wx: f32, wy: f32) -> f32 {
         let p = Self::to_design(wx, wy);
         let k = self.index_at_polar(p.1.atan2(p.0));
@@ -1090,7 +1086,7 @@ impl Epitrochoid {
     }
 }
 
-/// Komórki obudowy: ściany o środku 0..5 komórek poza krzywą.
+/// Housing cells: walls with centres 0..5 cells outside the curve.
 fn wankel_housing(g: &mut Grid, ep: &Epitrochoid) {
     let reach = WK_R as i32 + WK_E + 7;
     for wy in WK_O.1 - reach..=WK_O.1 + reach {
@@ -1103,9 +1099,9 @@ fn wankel_housing(g: &mut Grid, ep: &Epitrochoid) {
     }
 }
 
-/// Komórki wirnika (względem jego środka, kąt bryły 0): wszystkie, które
-/// przy każdym położeniu wału zostają ≤ WK_APEX_REACH za krzywą obudowy,
-/// z ściętymi bokami i wnęką spalania w środku każdego boku.
+/// Rotor cells (relative to its centre, body angle 0): all that stay
+/// ≤ WK_APEX_REACH past the housing curve at every shaft position, with cut
+/// flanks and a combustion recess in the middle of each flank.
 fn wankel_rotor_cells(ep: &Epitrochoid) -> Vec<(i32, i32)> {
     let e = WK_E as f32;
     let n = WK_R as i32 + 1;
@@ -1113,8 +1109,8 @@ fn wankel_rotor_cells(ep: &Epitrochoid) -> Vec<(i32, i32)> {
     let poses: Vec<(f32, f32, f32, f32)> = (0..steps)
         .map(|k| {
             let phi = k as f32 / steps as f32 * std::f32::consts::TAU;
-            // Wał obraca się 3× szybciej niż wirnik; mimośród przy kącie 0
-            // skierowany w dół (+y).
+            // The shaft turns 3× faster than the rotor; the eccentric at angle 0 points
+            // down (+y).
             let th = 3.0 * phi;
             let c = (WK_O.0 as f32 - e * th.sin(), WK_O.1 as f32 + e * th.cos());
             (c.0, c.1, phi.sin(), phi.cos())
@@ -1133,10 +1129,10 @@ fn wankel_rotor_cells(ep: &Epitrochoid) -> Vec<(i32, i32)> {
             }
         }
     }
-    // Boki wirnika ścięte o WK_FLANK_CUT poza wierzchołkami (wierzchołki
-    // zostają pełne — to one uszczelniają komory), w środku boku wnęka
-    // spalania. Przy kącie 0 wierzchołki w kierunkach 90°, 210°, 330°, środki
-    // boków 30°, 150°, 270° (y w dół).
+    // Rotor flanks cut by WK_FLANK_CUT away from the apexes (the apexes stay full:
+    // they seal the chambers), a combustion recess in the middle of each flank. At
+    // angle 0 the apexes point at 90°, 210°, 330°, the flank centres at 30°, 150°,
+    // 270° (y down).
     let ang_dist = |a: f32, b: f32| ((a - b + 540.0).rem_euclid(360.0) - 180.0).abs();
     let near_boundary = |dx: i32, dy: i32, depth: f32| {
         let reach = depth.ceil() as i32 + 1;
@@ -1149,7 +1145,7 @@ fn wankel_rotor_cells(ep: &Epitrochoid) -> Vec<(i32, i32)> {
             let a = (dy as f32).atan2(dx as f32).to_degrees();
             let apex = [90.0f32, 210.0, 330.0].iter().map(|&v| ang_dist(a, v)).fold(f32::MAX, f32::min);
             let flank = [30.0f32, 150.0, 270.0].iter().map(|&v| ang_dist(a, v)).fold(f32::MAX, f32::min);
-            // Ścięcie narasta płynnie od wierzchołka (bez stopnia na brzegu).
+            // The cut grows smoothly from the apex (no step at the edge).
             let blend = ((apex - WK_APEX_KEEP_DEG) / WK_APEX_BLEND_DEG).clamp(0.0, 1.0);
             let mut depth = WK_FLANK_CUT * blend * blend * (3.0 - 2.0 * blend);
             if flank <= WK_RECESS_DEG {
@@ -1162,14 +1158,14 @@ fn wankel_rotor_cells(ep: &Epitrochoid) -> Vec<(i32, i32)> {
     cells
 }
 
-/// Silnik Wankla (rotacyjny): trójkątny wirnik w obudowie
-/// epitrochoidalnej, czop mimośrodu (bryła wału na łożysku w O), wirnik na
-/// czopie (przegub) i przekładnia 1:3 (wirnik obraca się 3× wolniej niż
-/// wał — zamiast nieruchomego koła zębatego obudowy i uzębienia wirnika),
-/// łańcuch 1:1 do koła zamachowego pod obudową. Okna dolotowe i wylotowe w
-/// obwodzie obudowy (po lewej) otwiera i zamyka sam wirnik — bez zaworów;
-/// dwie świece (leading/trailing) po prawej. Każda z trzech komór przechodzi
-/// pełny cykl Otto na obrót wirnika, więc zapłon raz na obrót wału.
+/// Wankel (rotary) engine: a triangular rotor in an epitrochoid housing, an
+/// eccentric pin (the shaft body on a bearing at O), the rotor on the pin (a
+/// joint) and a 1:3 gear (the rotor turns 3× slower than the shaft, instead of a
+/// fixed housing gear and rotor teeth), a 1:1 chain to a flywheel below the
+/// housing. Intake and exhaust ports in the housing rim (on the left) are opened
+/// and closed by the rotor itself, no valves; two spark plugs (leading/trailing)
+/// on the right. Each of the three chambers goes through a full Otto cycle per
+/// rotor revolution, so it fires once per shaft revolution.
 pub fn engine_wankel() -> EngineScene {
     let mut g = engine_world();
     let steel = Material::SteelPipe;
@@ -1178,8 +1174,8 @@ pub fn engine_wankel() -> EngineScene {
     let (ox, oy) = WK_O;
     let c = (ox, oy + WK_E);
 
-    // Okna i kanały: dolot w górę-lewo (α = 135° w układzie projektowym),
-    // wylot w dół-lewo (α = 45°), 5 wierszy wysokości, w lewo do x = 8.
+    // Ports and ducts: intake up-left (α = 135° in the design frame), exhaust
+    // down-left (α = 45°), 5 rows high, leftwards to x = 8.
     let port_y = |alpha_deg: f32| {
         let a = alpha_deg.to_radians();
         let p = (WK_R * a.cos() + WK_E as f32 * (3.0 * a).cos(), WK_R * a.sin() + WK_E as f32 * (3.0 * a).sin());
@@ -1201,29 +1197,29 @@ pub fn engine_wankel() -> EngineScene {
             }
         }
     }
-    // Świece (leading/trailing): pierwsza komórka ściany na prawo od komory
-    // w wierszach O.y ± 3, przy przewężce, gdzie jest komora w GMP sprężania.
+    // Plugs (leading/trailing): the first wall cell right of the chamber in rows
+    // O.y ± 3, at the waist, where the chamber is at compression TDC.
     let mut plugs = Vec::new();
     for y in [oy - 3, oy + 3] {
         let x = (ox..ox + WK_R as i32).find(|&x| g.material_at(x as usize, y as usize) == steel).expect("ściana obudowy");
         g.set_material(x as usize, y as usize, Material::SparkPlug);
         plugs.push((x as usize, y as usize));
     }
-    // Wtryskiwacz w górnej ściance kanału dolotowego blisko okna (krótka
-    // droga paliwa — regulator szybciej odcina), zbiornik nad nim.
+    // Injector in the top wall of the intake duct close to the port (a short fuel
+    // path: the governor cuts off faster), the tank above it.
     let injector = (84usize, intake_y - 3);
     g.set_material(injector.0, injector.1, Material::Injector);
     fuel_tank_and_line(&mut g, injector.0, injector.1 - 1, Material::Gasoline);
 
-    // Wirnik (żeliwny, jak w Mazdzie) i czop mimośrodu.
+    // Rotor (cast iron, as in the Mazda) and the eccentric pin.
     let rotor_cells: Vec<RotatingBodyCellSpec> = wankel_rotor_cells(&ep)
         .into_iter()
         .map(|(dx, dy)| RotatingBodyCellSpec { dx: c.0 + dx, dy: c.1 + dy, material: Material::Iron, temperature: 293.15, fuel_fraction: 0.0 })
         .collect();
     let rotor = g.spawn_rotating_body(0.0, 0.0, rotor_cells).expect("wirnik");
-    // Bez kolizji: wierzchołki wchodzą w ścianę (uszczelnienie), a czop
-    // mimośrodu leży na wirniku (bez otworu — pierścień gazu między dwiema
-    // bryłami obracającymi się z różną prędkością dawał skoki ciśnienia).
+    // No collision: the apexes enter the wall (sealing), and the eccentric pin lies
+    // on the rotor (no hole: a ring of gas between two bodies rotating at different
+    // speeds produced pressure spikes).
     g.set_body_collides(rotor, false);
     let mut shaft_cells = Vec::new();
     for dy in -WK_JOURNAL_R..=WK_JOURNAL_R {
@@ -1238,7 +1234,7 @@ pub fn engine_wankel() -> EngineScene {
     g.add_revolute_joint(Some(shaft), rotor, (c.0 as f32, c.1 as f32), None, 0.0).expect("łożysko wirnika");
     g.add_gear_joint(shaft, rotor, 1.0 / 3.0).expect("przekładnia wirnika");
 
-    // Koło zamachowe pod obudową na łańcuchu 1:1.
+    // Flywheel below the housing on a 1:1 chain.
     let (fx, fy) = (ox as f32, 206.0f32);
     let mut fly_cells = Vec::new();
     for wy in (fy as i32 - 15)..=(fy as i32 + 15) {
@@ -1254,9 +1250,9 @@ pub fn engine_wankel() -> EngineScene {
     g.add_gear_joint(shaft, flywheel, 1.0).expect("łańcuch");
 
     let starter_rule = add_starter(&mut g, flywheel, crank_joint, 40_000.0);
-    // ECU: GMP sprężania przy kącie wału 270° (mimośród i środek boku
-    // wirnika skierowane w prawo, na świece) — co obrót wału inna komora.
-    // Wtrysk w połowie obrotu przed GMP, iskra 5..30° przed GMP.
+    // ECU: compression TDC at shaft angle 270° (the eccentric and the rotor flank
+    // centre point right, at the plugs); a different chamber every shaft
+    // revolution. Injection half a revolution before TDC, spark 5..30° before TDC.
     let angle = Sensor::BodyAngle { body: flywheel, period_deg: 360.0 };
     let governor = Some(Gate { sensor: Sensor::BodyRpm { body: flywheel }, threshold: WK_MAX_RPM, mode: ThresholdMode::ActivateBelow });
     g.add_automation_rule(rule(

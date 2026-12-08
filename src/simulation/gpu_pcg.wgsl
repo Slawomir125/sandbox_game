@@ -1,26 +1,26 @@
-// MG-PCG dla równania ciśnienia gazu na GPU (f32). Operator na siatce:
-// (A x)_i = diag_i x_i − Σ_f k_f x_j, k ≥ 0 (patrz simulation::multigrid).
-// Poziomy hierarchii leżą w jednym buforze, każdy pod swoim przesunięciem.
-// Wektory PCG (q, r, s, z, a) tylko na poziomie 0 (przesunięcie 0).
+// MG-PCG for the gas pressure equation on the GPU (f32). Operator on the grid:
+// (A x)_i = diag_i x_i − Σ_f k_f x_j, k ≥ 0 (see simulation::multigrid).
+// Hierarchy levels sit in one buffer, each at its own offset.
+// PCG vectors (q, r, s, z, a) only on level 0 (offset 0).
 
 struct P {
-    off: u32,     // przesunięcie poziomu
+    off: u32,     // level offset
     w: u32,
     h: u32,
-    coff: u32,    // poziom grubszy (restrykcja/przedłużenie)
+    coff: u32,    // coarser level (restriction/prolongation)
     cw: u32,
     ch: u32,
     color: u32,
-    n: u32,       // liczba komórek poziomu 0 (kernele PCG)
+    n: u32,       // number of level 0 cells (PCG kernels)
     scale: f32,
     slot: u32,
     sweeps: u32,
-    fscale: f32,  // skala grubych ścianek przy budowie hierarchii
+    fscale: f32,  // coarse face scale when building the hierarchy
 };
 
 struct Coef {
-    kx: f32,    // ścianka do (x+1, y)
-    ky: f32,    // ścianka do (x, y+1)
+    kx: f32,    // face to (x+1, y)
+    ky: f32,    // face to (x, y+1)
     diag: f32,
     unk: f32,   // 1 = niewiadoma
 };
@@ -48,7 +48,7 @@ const WG: u32 = 256u;
 
 var<workgroup> red: array<f32, 256>;
 
-// Σ k·x sąsiadów komórki (x, y) poziomu (off, w, h).
+// Σ k·x of the neighbours of cell (x, y) of level (off, w, h).
 fn nb_sum(off: u32, w: u32, h: u32, x: u32, y: u32) -> f32 {
     let i = off + y * w + x;
     var s = 0.0;
@@ -73,12 +73,13 @@ fn mg_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 
-// ── Przedłużenie dwuliniowe (świadome ścian) i restrykcja R = Pᵀ ─────────
-// Komórka drobna (fx, fy) bierze 9/16 z rodzica, 3/16 z sąsiada rodzica po
-// swojej stronie w x i w y, 1/16 z przekątnego — tylko z grubych komórek
-// połączonych z rodzicem grubą ścianką (k > 0); wagi znormalizowane. Gruby
-// operator: ścianki = fscale · suma drobnych (poziom niżej), co pasuje do
-// dwuliniowego P lepiej niż pełna suma (agregacja przy stałym P).
+// ── Bilinear prolongation (wall-aware) and restriction R = Pᵀ ─────────────
+// Fine cell (fx, fy) takes 9/16 from the parent, 3/16 from the parent's
+// neighbour on its side in x and in y, 1/16 from the diagonal one; only from
+// coarse cells connected to the parent by a coarse face (k > 0); weights
+// normalised. Coarse operator: faces = fscale · sum of the fine ones (level
+// below), which suits bilinear P better than the full sum (aggregation with
+// constant P).
 struct PW {
     i: vec4<u32>,   // indeksy w poziomie grubym
     w: vec4<f32>,
@@ -98,8 +99,8 @@ fn link_y(coff: u32, cw: u32, ch: u32, ax: u32, ay: u32, by: i32) -> bool {
     return coef[coff + min(ay, u32(by)) * cw + ax].ky > 0.0;
 }
 
-// Bity połączeń komórki drobnej z grubymi sąsiadami rodzica (1 — w x,
-// 2 — w y, 4 — po przekątnej), zapisane przez `mg_links` w coef.unk = 1 + bity.
+// Connection bits of a fine cell to the parent's coarse neighbours (1: in x,
+// 2: in y, 4: diagonal), stored by `mg_links` in coef.unk = 1 + bits.
 fn link_bits(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32) -> u32 {
     let cx = fx / 2u;
     let cy = fy / 2u;
@@ -113,7 +114,7 @@ fn link_bits(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32) -> u32 {
     return select(0u, 1u, hx) | select(0u, 2u, hy) | select(0u, 4u, hd);
 }
 
-// Bity połączeń dla poziomu (p.off, p.w, p.h) względem grubszego (p.coff…).
+// Connection bits for level (p.off, p.w, p.h) relative to the coarser one (p.coff…).
 @compute @workgroup_size(256)
 fn mg_links(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -123,7 +124,7 @@ fn mg_links(@builtin(global_invocation_id) gid: vec3<u32>) {
     coef[i].unk = 1.0 + f32(link_bits(p.coff, p.cw, p.ch, k % p.w, k / p.w));
 }
 
-// Wagi przedłużenia komórki drobnej `fi` (globalny indeks) z bitów połączeń.
+// Prolongation weights of fine cell `fi` (global index) from the connection bits.
 fn pweights(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32, fi: u32) -> PW {
     let bits = u32(coef[fi].unk) - 1u;
     let cx = fx / 2u;
@@ -137,7 +138,7 @@ fn pweights(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32, fi: u32) -> PW {
     return o;
 }
 
-// Reszta komórki drobnej (0 poza niewiadomymi).
+// Residual of a fine cell (0 outside unknowns).
 fn resid(off: u32, w: u32, h: u32, fx: u32, fy: u32) -> f32 {
     let i = off + fy * w + fx;
     let c = coef[i];
@@ -145,8 +146,8 @@ fn resid(off: u32, w: u32, h: u32, fx: u32, fy: u32) -> f32 {
     return bs[i] - (c.diag * xs[i] - nb_sum(off, w, h, fx, fy));
 }
 
-// b grubej komórki k = Σ P[f][k]·r_f po drobnych komórkach, które mogą do
-// niej sięgać (4×4 wokół bloku 2×2).
+// b of coarse cell k = Σ P[f][k]·r_f over the fine cells that can reach it
+// (4×4 around the 2×2 block).
 fn restrict_cell(off: u32, w: u32, h: u32, coff: u32, cw: u32, ch: u32, k: u32) -> f32 {
     let cx = k % cw;
     let cy = k / cw;
@@ -171,7 +172,7 @@ fn restrict_cell(off: u32, w: u32, h: u32, coff: u32, cw: u32, ch: u32, k: u32) 
     return sum;
 }
 
-// Korekta komórki drobnej (fx, fy) z poziomu grubego.
+// Correction of fine cell (fx, fy) from the coarse level.
 fn prolong_val(coff: u32, cw: u32, ch: u32, fx: u32, fy: u32, fi: u32) -> f32 {
     let pw = pweights(coff, cw, ch, fx, fy, fi);
     var v = pw.w.x * xs[coff + pw.i.x];
@@ -198,7 +199,7 @@ fn mg_prolong(@builtin(global_invocation_id) gid: vec3<u32>) {
     xs[i] += p.scale * prolong_val(p.coff, p.cw, p.ch, k % p.w, k / p.w, i);
 }
 
-// Najgrubszy poziom: jedna grupa robocza, wiele przebiegów red-black od x = 0.
+// Coarsest level: one workgroup, many red-black passes from x = 0.
 @compute @workgroup_size(256)
 fn mg_coarse(@builtin(local_invocation_id) lid: vec3<u32>) {
     let n = p.w * p.h;
@@ -225,12 +226,12 @@ fn mg_coarse(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 }
 
-// Ogon V-cyklu w jednej grupie roboczej: poziomy od (p.off, p.w, p.h)
-// w dół (p.n poziomów, każdy grubszy ma wymiary ⌈w/2⌉×⌈h/2⌉ i leży zaraz za
-// poprzednim). Grube poziomy prawie nie zajmują karty — liczone osobnymi
-// dyspozycjami kosztowały głównie opóźnienie wywołań. p.sweeps — przebiegi
-// red-black przed i po korekcie (symetrycznie), p.coff — przebiegi na
-// najgrubszym poziomie, p.scale — skala korekty grubej.
+// V-cycle tail in one workgroup: levels from (p.off, p.w, p.h) downwards (p.n
+// levels, each coarser one is ⌈w/2⌉×⌈h/2⌉ and sits right after the previous).
+// Coarse levels barely occupy the card; computed as separate dispatches they
+// cost mostly call latency. p.sweeps: red-black passes before and after the
+// correction (symmetric), p.coff: passes on the coarsest level, p.scale: the
+// coarse correction scale.
 fn tail_sweep(off: u32, w: u32, h: u32, color: u32, lid: u32) {
     let n = w * h;
     for (var k = lid; k < n; k += WG) {
@@ -263,7 +264,7 @@ fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
         ws[l] = (ws[l - 1u] + 1u) / 2u;
         hs[l] = (hs[l - 1u] + 1u) / 2u;
     }
-    // W dół: wygładzanie, reszta → b grubszego, x grubszego = 0.
+    // Down: smoothing, residual → coarser b, coarser x = 0.
     for (var l = 0u; l + 1u < nl; l++) {
         let off = offs[l];
         let w = ws[l];
@@ -283,7 +284,7 @@ fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
         storageBarrier();
         workgroupBarrier();
     }
-    // Najgrubszy: przebiegi red-black z naprzemienną kolejnością kolorów.
+    // Coarsest: red-black passes with alternating colour order.
     {
         let l = nl - 1u;
         let off = offs[l];
@@ -298,7 +299,7 @@ fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
             tail_sweep(off, w, h, 1u - first, lid);
         }
     }
-    // W górę: korekta z grubszego, wygładzanie w odwrotnej kolejności.
+    // Up: correction from the coarser level, smoothing in reverse order.
     for (var l = nl - 1u; l > 0u; l--) {
         let f = l - 1u;
         let off = offs[f];
@@ -322,9 +323,9 @@ fn mg_tail(@builtin(local_invocation_id) lid3: vec3<u32>) {
     }
 }
 
-// ── Budowa hierarchii na GPU (agregacja Galerkina 2×2) ────────────────
-// Człon własny poziomów w buforze b (tylko na czas budowy). Kolejność
-// sumowania jak w `Multigrid::build` (wynik identyczny z CPU).
+// ── Hierarchy build on the GPU (2×2 Galerkin aggregation) ─────────────────
+// The levels' self term lives in buffer b (only during the build). Summation
+// order as in `Multigrid::build` (result identical to the CPU).
 @compute @workgroup_size(256)
 fn mg_coarsen(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -350,7 +351,7 @@ fn mg_coarsen(@builtin(global_invocation_id) gid: vec3<u32>) {
     bs[p.coff + k] = e;
 }
 
-// Pełna przekątna: d + Σ k przyległych ścianek (niewiadome), 1 poza nimi.
+// Full diagonal: d + Σ k of adjacent faces (unknowns), 1 outside them.
 @compute @workgroup_size(256)
 fn mg_diag(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;
@@ -369,7 +370,7 @@ fn mg_diag(@builtin(global_invocation_id) gid: vec3<u32>) {
     coef[i].diag = max(d, 1e-30);
 }
 
-// b₀ = r, x₀ = 0 (wejście prekondycjonera).
+// b₀ = r, x₀ = 0 (preconditioner input).
 @compute @workgroup_size(256)
 fn pre_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -438,7 +439,7 @@ fn dot_zr(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocati
     reduce_store(lid.x, wid.x, val);
 }
 
-// Suma sum częściowych → sc[slot] (stała kolejność — deterministycznie).
+// Sum of partial sums → sc[slot] (fixed order: deterministic).
 @compute @workgroup_size(256)
 fn dot_final(@builtin(local_invocation_id) lid: vec3<u32>) {
     let groups = (p.n + WG - 1u) / WG;
@@ -479,7 +480,7 @@ fn rotate_scalars() {
     sc[SIGMA] = sc[SNEW];
 }
 
-// Wejście: r przesłane do bs[0..n] (4 B/komórkę zamiast całego V).
+// Input: r uploaded to bs[0..n] (4 B/cell instead of the whole V).
 @compute @workgroup_size(256)
 fn load_r(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -488,7 +489,7 @@ fn load_r(@builtin(global_invocation_id) gid: vec3<u32>) {
     v[0u * p.n + i] = 0.0;
 }
 
-// Wyjście: q do bs[0..n] (odczyt 4 B/komórkę).
+// Output: q into bs[0..n] (reading 4 B/cell).
 @compute @workgroup_size(256)
 fn extract_q(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -496,10 +497,10 @@ fn extract_q(@builtin(global_invocation_id) gid: vec3<u32>) {
     bs[i] = v[0u * p.n + i];
 }
 
-// Wygładzanie blokowe: kafelek 16×16 w pamięci współdzielonej (z halo 1),
-// `p.sweeps` przebiegów red-black wewnątrz kafelka przy stałym halo; jedna
-// dyspozycja zamiast 2·sweeps. `p.color` = 0: kolejność R→B (przed
-// korektą), 1: B→R (po korekcie) — złożenie zostaje symetryczne.
+// Block smoothing: a 16×16 tile in shared memory (with a halo of 1), `p.sweeps`
+// red-black passes inside the tile with a fixed halo; one dispatch instead of
+// 2·sweeps. `p.color` = 0: order R→B (before the correction), 1: B→R (after
+// the correction); the composition stays symmetric.
 const T: u32 = 16u;
 var<workgroup> tx: array<f32, 324>;   // 18×18
 var<workgroup> tkx: array<f32, 324>;
@@ -507,18 +508,17 @@ var<workgroup> tky: array<f32, 324>;
 
 @compute @workgroup_size(16, 16)
 fn mg_smooth_block(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
-    // Kafelki w szachownicę (p.slot = kolor kafelków w tej dyspozycji):
-    // kafelki jednego koloru nie dzielą krawędzi, więc halo czytane przez
-    // kafelek nie jest w tej samej chwili pisane przez sąsiada. (Wariant z
-    // dwiema kopiami x i wszystkimi kafelkami naraz — blokowy Jacobi —
-    // potrzebował ~40% więcej iteracji PCG; wolniejszy w sumie.)
+    // Tiles in a checkerboard (p.slot = tile colour in this dispatch): tiles of one
+    // colour share no edge, so the halo read by a tile is not being written by a
+    // neighbour at the same time. (A variant with two copies of x and all tiles at
+    // once, block Jacobi, needed ~40% more PCG iterations; slower overall.)
     if (((wid.x + wid.y) & 1u) != p.slot) { return; }
     let ox = i32(wid.x * T) - 1;
     let oy = i32(wid.y * T) - 1;
     let w = i32(p.w);
     let h = i32(p.h);
     let t = lid.y * T + lid.x;
-    // Wczytanie 18×18 (x, kx, ky) — 324 wartości na 256 wątków.
+    // Load 18×18 (x, kx, ky): 324 values on 256 threads.
     for (var k = t; k < 324u; k += 256u) {
         let lx = i32(k % 18u);
         let ly = i32(k / 18u);
@@ -528,10 +528,10 @@ fn mg_smooth_block(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgr
             let i = p.off + u32(gy) * p.w + u32(gx);
             let c = coef[i];
             var xv = xs[i];
-            // Wygładzanie po korekcie z wbudowanym przedłużeniem (bez osobnej
-            // dyspozycji): p.n = 1 — pierwszy kolor kafelków, korekta własnych
-            // komórek i halo (halo jeszcze nie poprawione w pamięci); p.n = 2
-            // — drugi kolor, tylko własne (halo poprawił już pierwszy).
+            // Post-correction smoothing with built-in prolongation (no separate
+            // dispatch): p.n = 1: first tile colour, correct own cells and the halo (halo
+            // not yet corrected in memory); p.n = 2: second colour, own cells only (the
+            // first already corrected the halo).
             if (p.n != 0u && c.unk != 0.0) {
                 let own = lx >= 1 && lx <= 16 && ly >= 1 && ly <= 16;
                 if (own || p.n == 1u) {
@@ -582,13 +582,13 @@ fn mg_smooth_block(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgr
     }
 }
 
-// ── Kernele scalone (mniej dyspozycji na iterację) ────────────────────────
-// Skalary: sigma w slocie p.coff, wynik iloczynu / sigma_new w p.slot
-// (sloty 0 i 2 na zmianę między iteracjami — bez osobnego "rotate").
+// ── Fused kernels (fewer dispatches per iteration) ─────────────────────────
+// Scalars: sigma in slot p.coff, the dot product result / sigma_new in p.slot
+// (slots 0 and 2 alternate between iterations, no separate "rotate").
 
 fn s_at(i: u32) -> f32 { return v[2u * p.n + i]; }
 
-// a = A·s oraz suma częściowa s·a.
+// a = A·s and the partial sum s·a.
 @compute @workgroup_size(256)
 fn matvec_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let i = gid.x;
@@ -612,7 +612,7 @@ fn matvec_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invo
     reduce_store(lid.x, wid.x, val);
 }
 
-// q += α s, r −= α a, wejście prekondycjonera: b = r, x = 0.
+// q += α s, r −= α a, preconditioner input: b = r, x = 0.
 @compute @workgroup_size(256)
 fn update_qr_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -627,7 +627,7 @@ fn update_qr_pre(@builtin(global_invocation_id) gid: vec3<u32>) {
     xs[i] = 0.0;
 }
 
-// z = M r (wynik V-cyklu) i suma częściowa z·r.
+// z = M r (V-cycle result) and the partial sum z·r.
 @compute @workgroup_size(256)
 fn post_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let i = gid.x;
@@ -640,7 +640,7 @@ fn post_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invoca
     reduce_store(lid.x, wid.x, val);
 }
 
-// Pierwsza iteracja: z = M r, s = z, q = 0, suma częściowa z·r.
+// First iteration: z = M r, s = z, q = 0, partial sum z·r.
 @compute @workgroup_size(256)
 fn post_first_dot(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {
     let i = gid.x;
@@ -666,12 +666,12 @@ fn update_s2(@builtin(global_invocation_id) gid: vec3<u32>) {
     v[2u * p.n + i] = v[3u * p.n + i] + beta * v[2u * p.n + i];
 }
 
-// Restrykcja kafelkami: grupa 16×16 grubych komórek liczy residua swojego
-// obszaru drobnego (34×34, z marginesem 1) raz do pamięci współdzielonej
-// (restrict_cell liczyło każde residuum ~4×). Kolejność sumowania jak w
-// restrict_cell — wynik bit w bit.
+// Tiled restriction: a group of 16×16 coarse cells computes the residuals of
+// its fine area (34×34, with a margin of 1) once into shared memory
+// (restrict_cell computed each residual ~4×). Summation order as in
+// restrict_cell: bit-for-bit result.
 var<workgroup> rres: array<f32, 1156>;
-var<workgroup> rbits: array<u32, 1156>;   // bity połączeń + 1; 0 — nie niewiadoma
+var<workgroup> rbits: array<u32, 1156>;   // connection bits + 1; 0: not an unknown
 
 @compute @workgroup_size(16, 16)
 fn mg_restrict_tile(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>) {

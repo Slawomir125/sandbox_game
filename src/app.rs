@@ -1,9 +1,9 @@
-//! Stan gry: świat, kamera, narzędzia gracza i panel z zakładkami.
+//! Game state: world, camera, player tools and the tabbed panel.
 //!
-//! Wszystko, z czego zbudowane są silniki referencyjne (bryły, przeguby,
-//! prowadnice, korbowody, zawory, świece, wtryskiwacze, reguły automatyki
-//! z oknami kątowymi i warunkiem dodatkowym), gracz może zbudować i
-//! edytować tymi narzędziami — sceny referencyjne to tylko przykłady.
+//! Everything the reference engines are built from (bodies, joints, guides,
+//! connecting rods, valves, plugs, injectors, automation rules with angle
+//! windows and an extra condition) the player can build and edit with these
+//! tools; the reference scenes are only examples.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
@@ -23,16 +23,16 @@ use popups::Popup;
 #[cfg(test)]
 use popups::PopupTarget;
 
-/// Rozmiar widoku [komórki] — tekstura świata na ekranie.
+/// View size [cells]: the world texture on screen.
 pub(crate) const VIEWPORT_W: usize = 240;
 pub(crate) const VIEWPORT_H: usize = 135;
 
 pub(crate) const SIM_DT: f64 = 1.0 / 60.0;
-/// Maks. ticków fizyki na klatkę — przy wolnej fizyce gra zwalnia zamiast
-/// zamarzać.
+/// Max physics ticks per frame: with slow physics the game slows down instead
+/// of freezing.
 const MAX_TICKS_PER_FRAME: u32 = 4;
-/// Budżet czasu fizyki na klatkę [s] — powyżej przestajemy liczyć kolejne
-/// ticki w tej klatce (płynność okna ważniejsza niż nadrabianie).
+/// Physics time budget per frame [s]: above it we stop computing further ticks
+/// in this frame (window smoothness matters more than catching up).
 const PHYSICS_BUDGET_S: f64 = 0.05;
 const SPARK_TEMPERATURE: f32 = 1400.0;
 const BLAST_RADIUS_CELLS: isize = 6;
@@ -70,7 +70,7 @@ pub(crate) enum Tab {
 const TABS: [(Tab, &str); 6] =
     [(Tab::Mat, "Paint"), (Tab::Body, "Bodies"), (Tab::Joint, "Joints"), (Tab::Auto, "Auto"), (Tab::Scene, "Scene"), (Tab::View, "View")];
 
-/// Dema z menu i zakładki Scene: (klucz, nazwa, krótka nazwa).
+/// Demos in the menu and the Scene tab: (key, name, short name).
 const DEMOS: &[(&str, &str, &str)] = &[
     ("otto", "Otto engine", "Otto"),
     ("diesel", "Diesel engine", "Diesel"),
@@ -89,11 +89,11 @@ const DEMOS: &[(&str, &str, &str)] = &[
 
 /// Kroki zoomu interfejsu (Ctrl+= / Ctrl+-).
 const UI_ZOOM_STEPS: [f32; 8] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
-/// Jak długo widać komunikat stanu [s].
+/// How long a status message stays visible [s].
 const STATUS_SECS: f32 = 5.0;
 
-/// Kształt pędzla: okrąg (malowanie ciągłe) albo figura przeciągana
-/// myszą od punktu naciśnięcia do puszczenia.
+/// Brush shape: a circle (continuous painting) or a shape dragged with the mouse
+/// from the press point to the release.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum BrushShape {
     Circle,
@@ -193,17 +193,17 @@ enum AutoStage {
 
 struct JointState {
     tool: JointTool,
-    /// Tarcie: moment [N·m] dla przegubu, siła [N] dla prowadnicy.
+    /// Friction: torque [N·m] for a joint, force [N] for a guide.
     friction: f32,
     motor: bool,
     motor_rpm: f32,
     motor_torque: f32,
-    /// Pierwszy klik dwuklikowych narzędzi: punkt świata i bryła pod nim.
+    /// First click of two-click tools: the world point and the body under it.
     pending: Option<((f32, f32), Option<usize>)>,
-    /// Przekładnia: stosunek z promieni brył (auto) albo ręczny.
+    /// Transmission: ratio from the bodies' radii (auto) or manual.
     auto_ratio: bool,
     ratio: f32,
-    /// Sprężyna: sztywność [N/m] i tłumienie [N·s/m].
+    /// Spring: stiffness [N/m] and damping [N·s/m].
     stiffness: f32,
     damping: f32,
 }
@@ -220,7 +220,7 @@ struct AutoState {
     fan_speed: f32,
     nozzle_mm2: f32,
     rail_bar: f32,
-    /// Dawka wtrysku na cykl [g] (0 — wtrysk ciągły w oknie).
+    /// Injection dose per cycle [g] (0: continuous injection over the window).
     dose_g: f32,
     motor_rpm: f32,
     motor_torque: f32,
@@ -255,7 +255,7 @@ pub(crate) struct App {
     pub(crate) tab: Tab,
     body_tool: BodyTool,
     pub(crate) shape: BrushShape,
-    /// Początek przeciąganej figury [komórki].
+    /// Start of the dragged shape [cells].
     drag_start: Option<(isize, isize)>,
     body_buffer: HashMap<(i32, i32), (Material, f32, f32)>,
     body_spin: bool,
@@ -278,36 +278,36 @@ pub(crate) struct App {
     rt_factor: f32,
     /// Okno pomiaru realtime: czas symulacji i rzeczywisty od ostatniego odczytu [s].
     rt_window: (f64, f64),
-    /// Kursor nad światem [komórki, środek komórki = liczba całkowita].
+    /// Cursor over the world [cells, cell centre = integer].
     pub(crate) cursor_world: Option<(f32, f32)>,
-    /// Solver GPU odłączony przyciskiem (trzymany tutaj, żeby nie tworzyć
-    /// urządzenia od nowa).
+    /// GPU solver detached with the button (kept here so the device is not created
+    /// again).
     parked_gpu: Option<Box<crate::simulation::gpu_fluid::GpuFluid>>,
-    /// Stan pól tekstowych (edycja wartości, nazwa sceny).
+    /// State of the text fields (value editing, scene name).
     pub(crate) ui: UiState,
     pub(crate) menu: Option<Menu>,
     save_name: String,
     scene_files: Vec<String>,
-    /// Gracz wybrał "Quit".
+    /// The player chose "Quit".
     pub(crate) quit: bool,
-    /// Narzędzie INSPECT: klik w świecie otwiera okienko podglądu.
+    /// INSPECT tool: a click in the world opens a preview window.
     pub(crate) inspect: bool,
     popups: Vec<Popup>,
-    /// Przeciągane okienko: (indeks, przesunięcie kursora w okienku).
+    /// Window being dragged: (index, cursor offset within the window).
     pub(crate) popup_drag: Option<(usize, f32, f32)>,
     /// Okno programu tekstowego automatyki.
     pub(crate) program: program_win::ProgramWin,
     /// Rozmiar okna [px logiczne] (ostatnia klatka).
     pub(crate) win: (f32, f32),
-    /// Kiedy pojawił się komunikat stanu (toast znika po STATUS_SECS).
+    /// When the status message appeared (the toast fades after STATUS_SECS).
     status_time: Instant,
-    /// Zoom interfejsu (mnożnik skali systemowej) i jego wartość domyślna.
+    /// UI zoom (multiplier of the system scale) and its default value.
     pub(crate) ui_zoom: f32,
     pub(crate) ui_zoom_default: f32,
-    /// Przewinięcie treści panelu dla każdej zakładki [px] i jego maksimum.
+    /// Panel content scroll for each tab [px] and its maximum.
     panel_scroll: [f32; 6],
     panel_scroll_max: f32,
-    /// Przewinięcie treści strony menu [px], maksimum i strona, której dotyczy.
+    /// Menu page content scroll [px], its maximum and the page it applies to.
     menu_scroll: f32,
     menu_scroll_max: f32,
     menu_scroll_page: Option<Menu>,
@@ -330,7 +330,7 @@ fn default_threshold(kind: SensorKind, period: f32, grid: &Grid) -> (f32, f32, f
 impl App {
     pub(crate) fn new() -> Self {
         let mut grid = scenes::sandbox_world();
-        // W testach UI bez GPU (wiele równoległych urządzeń bywało zawodne).
+        // No GPU in UI tests (many parallel devices were unreliable).
         if !cfg!(test) && std::env::var_os("SBX_CPU").is_none() {
             grid.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
         }
@@ -429,7 +429,7 @@ impl App {
         self.status_time = Instant::now();
     }
 
-    /// Zoom interfejsu: +1 / -1 krok, 0 = domyślny.
+    /// UI zoom: +1 / -1 step, 0 = default.
     pub(crate) fn zoom_ui(&mut self, dir: i32) {
         let cur = UI_ZOOM_STEPS.iter().position(|&z| (z - self.ui_zoom).abs() < 1e-3).unwrap_or(1);
         self.ui_zoom = match dir {
@@ -444,7 +444,7 @@ impl App {
         TABS.iter().position(|(t, _)| *t == self.tab).unwrap_or(0)
     }
 
-    /// Kółko myszy [linie, + = w górę] nad menu, oknem programu albo panelem.
+    /// Mouse wheel [lines, + = up] over the menu, program window or panel.
     pub(crate) fn wheel(&mut self, lines: f32, cx: f32, cy: f32, ww: f32, wh: f32) {
         let step = lines * 3.0 * line_height(TXT);
         if self.menu.is_some() {
@@ -507,7 +507,7 @@ impl App {
         }
     }
 
-    /// Start z argumentu wiersza poleceń: "otto", "diesel" albo ścieżka .sbx.
+    /// Start from a command line argument: "otto", "diesel" or a .sbx path.
     pub(crate) fn load_arg(&mut self, arg: &str) {
         if DEMOS.iter().any(|d| d.0 == arg) {
             self.load_demo(arg);
@@ -600,7 +600,7 @@ impl App {
 
     // ── Fizyka ───────────────────────────────────────────────────────────
 
-    /// Ticki fizyki dla klatki trwającej `frame_dt` [s].
+    /// Physics ticks for a frame lasting `frame_dt` [s].
     pub(crate) fn step_frame(&mut self, frame_dt: f64) {
         if self.paused || self.menu.is_some() {
             self.sim_accumulator = 0.0;
@@ -608,10 +608,10 @@ impl App {
             self.rt_window = (0.0, 0.0);
             return;
         }
-        // Czas symulacji = czas rzeczywisty × suwak „Speed” (1× domyślnie):
-        // symulacja nigdy nie biegnie szybciej, niż pozwala suwak — szybka
-        // scena czeka na zegar (reszta poniżej jednego ticku przechodzi do
-        // następnej klatki), wolna zwalnia bez nadrabiania zaległości.
+        // Simulation time = real time × the "Speed" slider (1× by default): the
+        // simulation never runs faster than the slider allows; a fast scene waits for
+        // the clock (the remainder below one tick carries to the next frame), a slow
+        // one slows down without catching up.
         self.sim_accumulator += (frame_dt * self.sim_speed as f64).min(0.5);
         let start = Instant::now();
         let mut ticks = 0u32;
@@ -629,17 +629,17 @@ impl App {
             }
         }
         if self.sim_accumulator > SIM_DT {
-            // Nie nadrabiamy zaległości — gra zwalnia.
+            // We do not catch up: the game slows down.
             self.sim_accumulator = SIM_DT;
         }
-        // Realtime z okna ~1 s (suma czasu symulacji / suma czasu rzeczywistego):
-        // stosunek z pojedynczych klatek skakał (klatka z dwoma tickami po
-        // klatce bez ticku) i pokazywał chwilowo ponad 1×.
+        // Realtime over a ~1 s window (sum of simulation time / sum of real time): the
+        // ratio from single frames jumped around (a frame with two ticks after a frame
+        // with none) and momentarily showed more than 1×.
         self.rt_window.0 += ticks as f64 * SIM_DT;
         self.rt_window.1 += frame_dt;
         if self.rt_window.1 >= 1.0 {
-            // Nadwyżka ponad suwak to tylko kwantyzacja (reszta ticku z
-            // poprzedniego okna) — średnio symulacja nie biegnie szybciej.
+            // The excess above the slider is just quantisation (the tick remainder from the
+            // previous window); on average the simulation does not run faster.
             self.rt_factor = ((self.rt_window.0 / self.rt_window.1) as f32).min(self.sim_speed);
             self.rt_window = (0.0, 0.0);
         }
@@ -670,7 +670,7 @@ impl App {
         }
     }
 
-    // ── Wejście ──────────────────────────────────────────────────────────
+    // ── Input ────────────────────────────────────────────────────────────
 
     /// Klawisz. `text` — wpisany znak (pola tekstowe).
     pub(crate) fn key(&mut self, code: winit::keyboard::KeyCode, text: Option<&str>) {
@@ -758,7 +758,7 @@ impl App {
         self.clamp_camera();
     }
 
-    /// Malowanie ciągłe (przytrzymany przycisk) — co klatkę.
+    /// Continuous painting (button held), every frame.
     pub(crate) fn world_hold(&mut self, left: bool, right: bool) {
         let Some((fx, fy)) = self.cursor_world else { return };
         let (gx, gy) = (fx.round() as isize, fy.round() as isize);
@@ -769,19 +769,19 @@ impl App {
             return;
         }
         if self.inspect || (self.shape != BrushShape::Circle && self.draws_in_world()) {
-            return; // INSPECT nie maluje; figura rysowana przy puszczeniu
+            return; // INSPECT does not paint; the shape is drawn on release
         }
         let r = self.brush.radius;
         self.stamp(gx, gy, r);
     }
 
-    /// Czy bieżąca zakładka maluje w świecie (materiał albo kształt bryły).
+    /// Whether the current tab paints in the world (material or body shape).
     fn draws_in_world(&self) -> bool {
         self.tab == Tab::Mat || (self.tab == Tab::Body && self.body_tool == BodyTool::Draw)
     }
 
-    /// Jedno przyłożenie pędzla o promieniu `r` w (gx, gy): materiał (MAT)
-    /// albo komórki rysowanej bryły (BODY).
+    /// One brush application of radius `r` at (gx, gy): material (MAT) or cells of
+    /// the body being drawn (BODY).
     fn stamp(&mut self, gx: isize, gy: isize, r: isize) {
         match self.tab {
             Tab::Mat => self.paint(gx, gy, r),
@@ -818,7 +818,7 @@ impl App {
         }
     }
 
-    /// Komórki figury od `a` do `b`: (x, y, promień przyłożenia).
+    /// Cells of the shape from `a` to `b`: (x, y, application radius).
     fn shape_cells(&self, a: (isize, isize), b: (isize, isize)) -> Vec<(isize, isize, isize)> {
         let r = self.brush.radius;
         let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
@@ -826,7 +826,7 @@ impl App {
         match self.shape {
             BrushShape::Circle => vec![(b.0, b.1, r)],
             BrushShape::Line => {
-                // Bresenham, każdy punkt z promieniem pędzla (grubość linii).
+                // Bresenham, each point with the brush radius (line thickness).
                 let (dx, dy) = ((b.0 - a.0).abs(), -(b.1 - a.1).abs());
                 let (sx, sy) = ((b.0 - a.0).signum(), (b.1 - a.1).signum());
                 let (mut x, mut y, mut err) = (a.0, a.1, dx + dy);
@@ -860,7 +860,7 @@ impl App {
         }
     }
 
-    /// Puszczenie LPM nad światem: rysuje przeciąganą figurę.
+    /// Left button release over the world: draws the dragged shape.
     pub(crate) fn world_release(&mut self) {
         let Some(start) = self.drag_start.take() else { return };
         let Some((fx, fy)) = self.cursor_world else { return };
@@ -873,8 +873,8 @@ impl App {
     fn paint(&mut self, gx: isize, gy: isize, r: isize) {
         match self.brush.paint {
             PaintKind::Material(Material::CheckValve) => {
-                // Kierunek przepływu z pędzla (R obraca), tylko dla nowych komórek
-                // (istniejący zawór w zasięgu zachowuje swój kierunek i stan).
+                // Flow direction from the brush (R rotates), only for new cells (an existing
+                // valve in range keeps its direction and state).
                 for dy in -r..=r {
                     for dx in -r..=r {
                         let (px, py) = (gx + dx, gy + dy);
@@ -920,7 +920,7 @@ impl App {
         }
     }
 
-    /// Pojedynczy klik LPM w świecie (narzędzia zakładek).
+    /// Single left click in the world (tab tools).
     pub(crate) fn world_press(&mut self) {
         let Some((fx, fy)) = self.cursor_world else { return };
         if self.program_pick(fx, fy) {
@@ -990,8 +990,7 @@ impl App {
         let friction = self.joint.friction;
         match self.joint.tool {
             JointTool::Pin => {
-                // Przegub w punkcie: dwie nałożone bryły → między nimi; jedna
-                // → do świata.
+                // Joint at a point: two overlapping bodies → between them; one → to the world.
                 let Some(b) = top else {
                     self.warn("Click on a body (or where two bodies overlap)");
                     return;
@@ -1023,7 +1022,7 @@ impl App {
                             } else {
                                 self.joint.ratio
                             };
-                            // Zazębione koła kręcą się w przeciwne strony, pasek w tę samą.
+                            // Meshed gears turn in opposite directions, a belt in the same one.
                             let ratio = if self.joint.tool == JointTool::Gear { -mag } else { mag };
                             let name = if self.joint.tool == JointTool::Gear { "Gear" } else { "Belt" };
                             self.grid.add_gear_joint(a, b, ratio).map(|j| format!("{name} J{j}: body {b} turns {:.2}× body {a}", ratio))
@@ -1033,7 +1032,7 @@ impl App {
                                 self.warn("Second click must be on the rack body");
                                 return;
                             };
-                            // Oś listwy: styczna do koła w punkcie styku.
+                            // Rack axis: tangent to the wheel at the contact point.
                             let (cx, cy, _, _) = self.grid.body_kinematics(a).unwrap_or((px, py, 0.0, 0.0));
                             let d = (fx - cx, fy - cy);
                             let axis = (-d.1, d.0);
@@ -1079,9 +1078,8 @@ impl App {
                             self.grid.add_distance_joint(a, (fx, fy), b, (px, py)).map(|j| format!("Rod J{j}"))
                         }
                         _ => {
-                            // Prowadnica: oś = kierunek od pierwszego do drugiego
-                            // kliku; względem innej bryły pod pierwszym klikiem
-                            // albo świata.
+                            // Guide: axis = direction from the first to the second click; relative to
+                            // another body under the first click or to the world.
                             let others = self.grid.bodies_at_world(px, py);
                             let a = others.iter().rev().copied().find(|&t| t != b);
                             self.grid
@@ -1142,7 +1140,7 @@ impl App {
             SensorKind::Temp => Sensor::Temperature { x: cx, y: cy },
             SensorKind::Pres => Sensor::Pressure { x: cx, y: cy },
             _ => {
-                // Kolumna od kliku w dół do pierwszej przeszkody.
+                // Column from the click down to the first obstacle.
                 let mut yb = cy;
                 while yb + 1 < self.grid.height {
                     let m = self.grid.material_at(cx, yb + 1);
@@ -1156,7 +1154,7 @@ impl App {
         })
     }
 
-    /// Próg w jednostkach reguły (ciśnienie: bar → Pa).
+    /// Threshold in rule units (pressure: bar → Pa).
     fn rule_units(kind: SensorKind, v: f32) -> f32 {
         if kind == SensorKind::Pres { v * 1e5 } else { v }
     }
@@ -1212,7 +1210,7 @@ impl App {
                         }
                     }
                     ActKind::Clutch => {
-                        // Przekładnia (zębata/pasowa/listwowa) najbliżej kliku.
+                        // Transmission (gear/belt/rack) nearest the click.
                         let joint = (0..self.grid.joints().len())
                             .filter(|&j| matches!(self.grid.joints()[j].kind, JointKind::Gear { .. } | JointKind::RackPinion { .. }))
                             .filter_map(|j| {
@@ -1265,12 +1263,12 @@ impl App {
         self.say(format!("Rule {} added", n - 1));
     }
 
-    // ── Przebiegi UI (stan pól tekstowych pożyczany na czas przebiegu) ────
+    // ── UI passes (text field state borrowed for the duration of the pass) ──
 
-    /// Panel boczny; zwraca (klik zużyty, chwycony suwak).
+    /// Side panel; returns (click consumed, grabbed slider).
     pub(crate) fn run_panel(&mut self, v: &mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) -> (bool, Option<u32>) {
         let mut st = std::mem::take(&mut self.ui);
-        // Pod otwartym menu panel nie reaguje na kursor.
+        // Under an open menu the panel does not react to the cursor.
         let cursor = st.cursor;
         if self.menu.is_some() {
             st.cursor = None;
@@ -1285,7 +1283,7 @@ impl App {
         r
     }
 
-    /// Okno menu nad światem (gdy otwarte).
+    /// Menu window above the world (when open).
     pub(crate) fn run_menu(&mut self, v: &mut Vec<UiVertex>, input: UiInput, ww: f32, wh: f32) -> (bool, Option<u32>) {
         let Some(page) = self.menu else { return (false, None) };
         if self.menu_scroll_page != Some(page) {
@@ -1325,8 +1323,8 @@ impl App {
         self.scene_files = files.into_iter().map(|(_, n)| n).collect();
     }
 
-    /// Przewijana środkowa część strony menu: od bieżącego `ui.y` do
-    /// `bottom - footer` (stopka z przyciskami zostaje na miejscu).
+    /// Scrolled middle part of a menu page: from the current `ui.y` to
+    /// `bottom - footer` (the footer with buttons stays in place).
     fn menu_body(&mut self, ui: &mut ImUi, bottom: f32, footer: f32, body: impl FnOnce(&mut Self, &mut ImUi)) {
         let top = ui.y;
         ui.begin_scroll(top, bottom - footer, self.menu_scroll);
@@ -1473,7 +1471,7 @@ impl App {
     // ── Panel ────────────────────────────────────────────────────────────
 
     pub(crate) fn panel(&mut self, ui: &mut ImUi) {
-        // Nagłówek (stały): narzędzie Inspect i zakładki.
+        // Header (fixed): the Inspect tool and the tabs.
         let label = if self.inspect { "Inspect: on  (I)" } else { "Inspect  (I)" };
         if ui.button(label, self.inspect) {
             self.inspect = !self.inspect;
@@ -1483,7 +1481,7 @@ impl App {
         if let Some(i) = ui.choice(&labels, sel, 3) {
             self.tab = TABS[i].0;
         }
-        // Treść zakładki: przewijana kółkiem myszy.
+        // Tab content: scrolled with the mouse wheel.
         let top = ui.y;
         let i = self.tab_index();
         self.panel_scroll[i] = self.panel_scroll[i].min(self.panel_scroll_max.max(0.0));
@@ -1497,7 +1495,7 @@ impl App {
             Tab::View => self.panel_view(ui),
         }
         self.panel_scroll_max = ui.end_scroll();
-        // Cień pod nagłówkiem, gdy treść jest przewinięta.
+        // Shadow under the header when the content is scrolled.
         if self.panel_scroll[i] > 0.5 {
             push_rect(ui.v, 0.0, top, PANEL_WIDTH_PX - 1.0, 3.0, [0.0, 0.0, 0.0, 0.35], ui.ww, ui.wh);
         }
@@ -1702,7 +1700,7 @@ impl App {
         }
     }
 
-    /// Edycja wybranego więzu: tarcie i silnik, na żywo.
+    /// Editing the selected constraint: friction and motor, live.
     fn panel_joint_edit(&mut self, ui: &mut ImUi, k: usize) {
         let j = self.grid.joints()[k];
         ui.heading(&format!("Edit joint J{k}"));
@@ -1797,9 +1795,9 @@ impl App {
         }
     }
 
-    /// Sterowanie obrotami wybranego wału: suwak docelowych RPM (progi bramek
-    /// „RPM poniżej” jego reguł) albo przycisk dodający takie ograniczenie do
-    /// reguł wtrysku silnika gracza.
+    /// Speed control of the selected shaft: a target RPM slider (thresholds of the
+    /// "RPM below" gates of its rules) or a button adding such a limit to the
+    /// injection rules of the player's engine.
     fn target_rpm_ui(&mut self, ui: &mut ImUi) {
         let Some(b) = self.selected_body.filter(|&b| b < self.grid.rotating_body_count()) else { return };
         match self.grid.rpm_limit(b) {
@@ -1968,8 +1966,8 @@ impl App {
         }
     }
 
-    /// Edycja wybranej reguły: tryb, progi/okno, parametry siłownika i
-    /// warunku dodatkowego — zmiany działają od razu (strojenie rozrządu).
+    /// Editing the selected rule: mode, thresholds/window, actuator and extra
+    /// condition parameters; changes take effect immediately (timing tuning).
     fn panel_rule_edit(&mut self, ui: &mut ImUi, k: usize) {
         let mut r = self.grid.automation_rules()[k];
         let kind = sensor_kind(&r.sensor);
@@ -2177,7 +2175,7 @@ impl App {
         ui.text("Shortcuts: Ctrl+=  Ctrl+-  Ctrl+0", COL_DIM);
     }
 
-    // ── Rysowanie świata i nakładek ──────────────────────────────────────
+    // ── Drawing the world and overlays ──────────────────────────────────
 
     pub(crate) fn render_world(&self, rgba: &mut [u8]) {
         self.grid.render_rgba_viewport_mode(rgba, self.cam.0 as usize, self.cam.1 as usize, VIEWPORT_W, VIEWPORT_H, self.view);
@@ -2193,7 +2191,7 @@ impl App {
         (sx, sy)
     }
 
-    /// Nakładki w przestrzeni okna: więzy, oczekujące kliknięcia, HUD.
+    /// Overlays in window space: constraints, pending clicks, HUD.
     pub(crate) fn overlay(&self, v: &mut Vec<UiVertex>, ww: f32, wh: f32) {
         let cell_px = (ww - PANEL_WIDTH_PX) / VIEWPORT_W as f32;
         let th = (cell_px * 0.5).max(2.0);
@@ -2227,14 +2225,14 @@ impl App {
                         let jt = self.grid.joints()[k];
                         let c = if engaged { [0.9, 0.5, 1.0, 0.9] } else { [0.5, 0.5, 0.55, 0.6] };
                         if ratio < 0.0 {
-                            // Zębatki: przerywana linia między osiami.
+                            // Gears: a dashed line between the axles.
                             let n = 10;
                             for i in (0..n).step_by(2) {
                                 let (t0, t1) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
                                 push_line(v, ax + (bx - ax) * t0, ay + (by - ay) * t0, ax + (bx - ax) * t1, ay + (by - ay) * t1, th * 0.6, c, ww, wh);
                             }
                         } else {
-                            // Pasek: zewnętrzne styczne obu kół.
+                            // Belt: the outer tangents of both wheels.
                             let r1 = self.grid.body_radius_cells(jt.body_a.unwrap_or(0)) * cell_px;
                             let r2 = self.grid.body_radius_cells(jt.body_b) * cell_px;
                             let (dx, dy) = (bx - ax, by - ay);
@@ -2258,7 +2256,7 @@ impl App {
                         push_line(v, bx - axis.0 * l, by - axis.1 * l, bx + axis.0 * l, by + axis.1 * l, th * 0.8, c, ww, wh);
                     }
                     JointKind::Spring { .. } => {
-                        // Zygzak między kotwicami.
+                        // Zigzag between the anchors.
                         let (dx, dy) = (bx - ax, by - ay);
                         let d = (dx * dx + dy * dy).sqrt().max(1.0);
                         let (px, py) = (-dy / d * th * 1.5, dx / d * th * 1.5);
@@ -2275,7 +2273,7 @@ impl App {
                 }
             }
         }
-        // Pierwszy klik narzędzia więzów → linia do kursora.
+        // First click of a constraint tool → a line to the cursor.
         if let (Some(((px, py), _)), Some(cur)) = (self.joint.pending, self.cursor_world) {
             if self.tab == Tab::Joint {
                 let (ax, ay) = self.world_to_screen((px, py), ww, wh);
@@ -2283,7 +2281,7 @@ impl App {
                 push_line(v, ax, ay, bx, by, th * 0.6, [1.0, 1.0, 1.0, 0.7], ww, wh);
             }
         }
-        // Podgląd przeciąganej figury.
+        // Preview of the dragged shape.
         if let (Some(a), Some((fx, fy))) = (self.drag_start, self.cursor_world) {
             let b = (fx.round() as isize, fy.round() as isize);
             let cells = self.shape_cells(a, b);
@@ -2294,7 +2292,7 @@ impl App {
                 push_rect(v, sx - half, sy - half, 2.0 * half, 2.0 * half, c, ww, wh);
             }
         }
-        // Cele wybranej reguły: czujnik (żółty) i siłownik (turkus).
+        // Targets of the selected rule: sensor (yellow) and actuator (teal).
         if let Some(r) = self.selected_rule.and_then(|k| self.grid.automation_rules().get(k).copied()) {
             let mark = |v: &mut Vec<UiVertex>, p: (f32, f32), half_cells: f32, c: [f32; 4]| {
                 let (sx, sy) = self.world_to_screen(p, ww, wh);
@@ -2330,7 +2328,7 @@ impl App {
                 mark(v, p, sz, [0.3, 0.95, 1.0, 0.95]);
             }
         }
-        // Wybrany więz: biała ramka.
+        // Selected constraint: white frame.
         if let Some((_, pb)) = self.selected_joint.and_then(|k| self.grid.joint_world_points(k)) {
             let (sx, sy) = self.world_to_screen(pb, ww, wh);
             let s = cell_px * 2.0;
@@ -2352,7 +2350,7 @@ impl App {
     fn hud(&self, v: &mut Vec<UiVertex>, ww: f32, wh: f32) {
         let x0 = PANEL_WIDTH_PX + 8.0;
         let lh = line_height(TXT);
-        // Pasek stanu symulacji (lewy górny róg świata).
+        // Simulation status bar (top-left corner of the world).
         let stopped = self.paused || self.menu.is_some();
         let slow = !stopped && self.rt_factor < 0.5 * self.sim_speed;
         let (chunks_on, chunks) = self.grid.active_chunk_stats();
@@ -2377,7 +2375,7 @@ impl App {
             draw_text(v, t, x, ty, TXT, *c, ww, wh);
             x += text_width(t, TXT);
         }
-        // Sonda: wartość i wykres pod paskiem.
+        // Probe: value and chart under the bar.
         let probe_label = match self.probe {
             Probe::None => None,
             Probe::Cell(x, y) => Some(format!("Probe {x},{y}: {:.3} bar", self.probe_value().unwrap_or(0.0))),
@@ -2393,7 +2391,7 @@ impl App {
             let hist: Vec<f32> = self.probe_hist.iter().copied().collect();
             draw_graph(v, gx + 6.0, gy + lh + 4.0, gw - 12.0, gh - 2.0, &hist, Some(0.0), ww, wh);
         }
-        // Komórka pod kursorem: dymek obok kursora.
+        // Cell under the cursor: a tooltip next to the cursor.
         if let (Some((fx, fy)), None) = (self.cursor_world, self.menu) {
             let (x, y) = (fx.round().max(0.0) as usize, fy.round().max(0.0) as usize);
             if x < self.grid.width && y < self.grid.height {
@@ -2420,7 +2418,7 @@ impl App {
                 }
             }
         }
-        // Komunikat stanu (toast) nad dolną krawędzią świata, wygasa.
+        // Status message (toast) above the bottom edge of the world, fades out.
         let age = self.status_time.elapsed().as_secs_f32();
         let life = if self.status_warn { STATUS_SECS * 1.6 } else { STATUS_SECS };
         if !self.status.is_empty() && age < life {
@@ -2447,7 +2445,7 @@ impl App {
     }
 }
 
-/// Czytelna nazwa materiału: "SteelPipe" → "Steel pipe".
+/// Readable material name: "SteelPipe" → "Steel pipe".
 pub(crate) fn material_name(m: Material) -> String {
     let raw = format!("{m:?}");
     let mut out = String::new();
@@ -2462,7 +2460,7 @@ pub(crate) fn material_name(m: Material) -> String {
     out
 }
 
-/// Opis dawki wtrysku: 0 = wtrysk ciągły przez okno (dawka maleje z obrotami).
+/// Injection dose label: 0 = continuous injection over the window (the dose falls with rpm).
 fn dose_label(d: f32) -> String {
     if d <= 0.0 { "Off - flow while open".to_string() } else { format!("{d:.2} g") }
 }
@@ -2516,8 +2514,8 @@ fn rule_desc(r: &AutomationRule) -> String {
 mod tests {
     use super::*;
 
-    /// Symulacja nie wyprzedza zegara: przy dowolnych czasach klatek czas
-    /// symulacji ≤ czas rzeczywisty × suwak „Speed” (+ jeden tick reszty).
+    /// The simulation does not outrun the clock: for any frame times, simulation
+    /// time ≤ real time × the "Speed" slider (+ one tick of remainder).
     #[test]
     fn simulation_never_runs_faster_than_the_speed_slider_allows() {
         for speed in [1.0f32, 0.5, 2.0] {
@@ -2538,8 +2536,8 @@ mod tests {
                 assert!(sim <= real * speed as f64 + SIM_DT + 1e-9, "speed {speed}: symulacja {sim:.4} s wyprzedziła zegar {real:.4} s");
             }
             let sim = app.grid.sim_time_s - t0;
-            // Lekka scena nadąża (poza klatkami 120 ms, z których bez
-            // nadrabiania zostaje najwyżej kilka ticków).
+            // A light scene keeps up (except for 120 ms frames, of which at most a few
+            // ticks remain without catching up).
             assert!(sim > 0.5 * real * speed as f64, "speed {speed}: symulacja stoi ({sim:.3} s z {real:.3} s)");
             println!("speed {speed}: sim {sim:.3} s / real {real:.3} s, meter {:.3}×", app.rt_factor);
             assert!(app.rt_factor <= speed + 1e-3, "speed {speed}: pasek pokazuje {}× realtime", app.rt_factor);
@@ -2571,7 +2569,7 @@ mod tests {
             app.run_panel(&mut v, UiInput::None, 1280.0, 720.0);
             app.overlay(&mut v, 1280.0, 720.0);
             assert!(v.len() > 100, "tab rendered almost nothing");
-            // Klik w każdy wiersz panelu nie może spanikować.
+            // A click on every panel row must not panic.
             let mut y = 2.0;
             while y < 700.0 {
                 let mut scratch = Vec::new();
@@ -2583,16 +2581,16 @@ mod tests {
         }
     }
 
-    /// Gracz buduje korbę narzędziami: tarcza na przegubie ze światem,
-    /// pręt na drugim przegubie, rozrusznik jako reguła automatyki.
+    /// The player builds a crank with the tools: a disc on a joint to the world, a
+    /// rod on a second joint, a starter as an automation rule.
     #[test]
     fn player_builds_motorised_crank_with_tools() {
         let mut app = App::new();
         app.set_world(scenes::empty_world(120, 80), (0, 0));
-        // Tarcza R=6 wokół (40, 40).
+        // Disc R=6 around (40, 40).
         let disc: Vec<(i32, i32)> = (-6..=6).flat_map(|dy| (-6..=6).map(move |dx| (dx, dy))).filter(|(dx, dy)| dx * dx + dy * dy <= 36).map(|(dx, dy)| (40 + dx, 40 + dy)).collect();
         paint_body(&mut app, Material::Iron, &disc);
-        // Belka 3×14 z końcem nachodzącym na tarczę przy (44, 40).
+        // A 3×14 beam with its end overlapping the disc at (44, 40).
         let bar: Vec<(i32, i32)> = (0..14).flat_map(|dx| (-1..=1).map(move |dy| (44 + dx, 40 + dy))).collect();
         paint_body(&mut app, Material::Aluminium, &bar);
         assert_eq!(app.grid.rotating_body_count(), 2);
@@ -2600,8 +2598,8 @@ mod tests {
         app.tab = Tab::Joint;
         app.joint.tool = JointTool::Pin;
         app.joint.motor = false;
-        click(&mut app, 40.0, 40.0); // oś tarczy do świata
-        click(&mut app, 45.0, 40.0); // czop: belka + tarcza nałożone
+        click(&mut app, 40.0, 40.0); // disc axle to the world
+        click(&mut app, 45.0, 40.0); // crank pin: beam + disc overlapping
         assert_eq!(app.grid.joints().len(), 2, "{}", app.status);
         assert!(app.grid.joints()[1].body_a.is_some(), "crank pin must join the two bodies");
 
@@ -2614,7 +2612,7 @@ mod tests {
         app.auto.motor_torque = 5000.0;
         app.auto.gate = false;
         click(&mut app, 38.0, 40.0); // czujnik: tarcza
-        click(&mut app, 40.0, 40.0); // siłownik: przegub osi
+        click(&mut app, 40.0, 40.0); // actuator: the axle joint
         assert_eq!(app.grid.automation_rules().len(), 1, "{}", app.status);
 
         for _ in 0..90 {
@@ -2624,7 +2622,7 @@ mod tests {
         let rpm = w * 60.0 / std::f32::consts::TAU;
         assert!(rpm > 30.0, "motor rule should spin the crank, rpm = {rpm}");
 
-        // Usunięcie tarczy zabiera jej więzy i regułę.
+        // Removing the disc takes its constraints and rule with it.
         app.tab = Tab::Body;
         app.body_tool = BodyTool::Delete;
         click(&mut app, 38.0, 40.0);
@@ -2662,7 +2660,7 @@ mod tests {
             let mut v = Vec::new();
             app.run_menu(&mut v, UiInput::None, 1280.0, 720.0);
             assert!(v.len() > 200, "menu page renders");
-            // Klik w każdy wiersz okna (bez QUIT) nie może spanikować.
+            // A click on every window row (except QUIT) must not panic.
             let mut y = 40.0;
             while y < 700.0 {
                 app.menu = Some(page);
@@ -2681,8 +2679,8 @@ mod tests {
         let mut app = App::new();
         app.menu = None;
         app.tab = Tab::Mat;
-        // Znajdź wartość suwaka promienia pędzla: klikamy po prawej stronie
-        // panelu w kolejnych wierszach, aż zacznie się edycja.
+        // Find the brush radius slider value: we click on the right side of the panel
+        // in successive rows until editing starts.
         let mut y = 50.0;
         while y < 700.0 && app.ui.edit.is_none() {
             app.tab = Tab::Mat;
@@ -2721,7 +2719,7 @@ mod tests {
         let mut s = Vec::new();
         app.run_menu(&mut s, UiInput::None, 1280.0, 720.0);
         assert_eq!(app.save_name, "test");
-        // Escape zamyka menu (nie wychodzi z gry).
+        // Escape closes the menu (does not quit the game).
         app.key(K::Escape, None);
         assert_eq!(app.menu, Some(Menu::Main));
         app.key(K::Escape, None);
@@ -2729,9 +2727,9 @@ mod tests {
         assert!(!app.quit);
     }
 
-    /// Okno programu: klik w pole edycji, klik w świat dopisuje współrzędne,
-    /// linia CYL po Enter dodaje cały cylinder (4 reguły); błąd składni
-    /// zostawia tekst do poprawienia.
+    /// Program window: a click in the edit field, a click in the world appends
+    /// coordinates, a CYL line after Enter adds a whole cylinder (4 rules); a syntax
+    /// error leaves the text to be fixed.
     #[test]
     fn program_window_adds_a_cylinder_from_one_line() {
         let mut app = App::new();
@@ -2742,13 +2740,13 @@ mod tests {
         let (ww, wh) = (1280.0, 720.0);
         let mut v = Vec::new();
         app.draw_program(&mut v, ww, wh);
-        // Klik wewnątrz okna jest zużyty (nie trafia w świat ani panel).
+        // A click inside the window is consumed (does not reach the world or panel).
         assert!(app.program_press(PANEL_WIDTH_PX + 60.0, wh * 0.7, ww, wh));
         app.program_press_new_line_for_test();
         app.draw_program(&mut v, ww, wh);
         assert!(app.ui.edit.is_some(), "new line field focused");
         app.ui.edit.as_mut().unwrap().1 = "CYL OTTO SHAFT 0 PHASE 360 IN".into();
-        // Klik w świat wstawia X,Y komórki pod kursorem.
+        // A click in the world inserts X,Y of the cell under the cursor.
         app.cursor_world = Some((113.0, 146.0));
         app.world_press();
         assert_eq!(app.ui.edit.as_ref().unwrap().1, "CYL OTTO SHAFT 0 PHASE 360 IN 113,146");
@@ -2756,14 +2754,14 @@ mod tests {
         app.key(winit::keyboard::KeyCode::Enter, None);
         app.draw_program(&mut v, ww, wh);
         assert_eq!(app.grid.automation_rules().len(), n0 + 4, "CYL adds four rules");
-        // Błąd składni: nic nie dodaje, tekst wraca do pola.
+        // Syntax error: nothing is added, the text goes back to the field.
         app.program_press_new_line_for_test();
         app.draw_program(&mut v, ww, wh);
         app.ui.edit.as_mut().unwrap().1 = "RPM#0<40 MOTOR J0".into();
         app.key(winit::keyboard::KeyCode::Enter, None);
         app.draw_program(&mut v, ww, wh);
         assert_eq!(app.grid.automation_rules().len(), n0 + 4);
-        app.draw_program(&mut v, ww, wh); // następna klatka: tekst wraca do pola
+        app.draw_program(&mut v, ww, wh); // next frame: the text goes back to the field
         assert_eq!(app.ui.edit.as_ref().map(|e| e.1.as_str()), Some("RPM#0<40 MOTOR J0"), "text kept for fixing");
     }
 
@@ -2772,16 +2770,16 @@ mod tests {
         let mut app = App::new();
         app.load_engine(false);
         app.menu = None;
-        // Bez zaznaczonej bryły (inaczej nad edytorem stoi suwak TARGET RPM).
+        // No body selected (otherwise the TARGET RPM slider sits above the editor).
         app.selected_body = None;
-        // Wybór reguły zaworu dolotowego i zmiana okna "FROM" wpisaną liczbą.
+        // Selecting the intake valve rule and changing the "FROM" window by typing a number.
         let k = app.grid.automation_rules().iter().position(|r| matches!(r.mode, ThresholdMode::Window { .. }) && matches!(r.actuator, Actuator::Valve { .. })).unwrap();
         app.tab = Tab::Auto;
         app.selected_rule = Some(k);
         let mut v = Vec::new();
         app.run_panel(&mut v, UiInput::None, 1280.0, 720.0);
         app.overlay(&mut v, 1280.0, 720.0);
-        // Kliknij wartość pierwszego suwaka edytora (FROM) i wpisz 650.
+        // Click the value of the editor's first slider (FROM) and type 650.
         let mut y = 40.0;
         while y < 400.0 && app.ui.edit.is_none() {
             let mut s = Vec::new();
@@ -2799,7 +2797,7 @@ mod tests {
             ThresholdMode::Window { from, .. } => assert!((from - 650.0).abs() < 1e-3, "from = {from}"),
             _ => panic!("mode changed"),
         }
-        // Więz: włączenie silnika przez edytor.
+        // Constraint: switching the motor on through the editor.
         app.tab = Tab::Joint;
         app.selected_joint = Some(sc_crank(&app));
         let mut s = Vec::new();
@@ -2825,7 +2823,7 @@ mod tests {
         app.cursor_world = Some((10.0, 10.0));
         app.world_press();
         app.cursor_world = Some((20.0, 30.0));
-        app.world_hold(true, false); // przytrzymanie nie maluje figury
+        app.world_hold(true, false); // holding does not draw the shape
         assert_eq!(app.grid.material_at(10, 10), Material::Empty);
         app.world_release();
         assert_eq!(app.grid.material_at(10, 10), Material::SteelPipe);
@@ -2839,7 +2837,7 @@ mod tests {
         app.world_release();
         assert!((5..=25).all(|y| app.grid.material_at(30, y) == Material::SteelPipe));
         assert_eq!(app.grid.material_at(31, 15), Material::Empty, "1-cell line");
-        // Kształt bryły prostokątem.
+        // Body shape as a rectangle.
         app.tab = Tab::Body;
         app.body_tool = BodyTool::Draw;
         app.brush.paint = PaintKind::Material(Material::Iron);
@@ -2852,7 +2850,7 @@ mod tests {
     }
 
 
-    /// Komórki dema Otto: świeca, wtryskiwacz, zawór dolotowy (z reguł).
+    /// Otto demo cells: plug, injector, intake valve (from the rules).
     fn otto_parts(app: &App) -> ((usize, usize), (usize, usize), (usize, usize)) {
         let mut spark = (0, 0);
         let mut inj = (0, 0);
@@ -2880,7 +2878,7 @@ mod tests {
             app.cursor_world = Some((x as f32, y as f32));
             app.world_press();
         }
-        // Bryła (koło zamachowe) i przegub (czop korby przy osi).
+        // Body (flywheel) and joint (crank pin near the axle).
         let (bx, by, _, _) = app.grid.body_kinematics(0).unwrap();
         app.cursor_world = Some((bx + 5.0, by + 5.0));
         app.world_press();
@@ -2891,12 +2889,12 @@ mod tests {
         let kinds: Vec<PopupTarget> = app.popups.iter().map(|p| p.target).collect();
         assert!(kinds.iter().any(|t| matches!(t, PopupTarget::Body(_))));
         assert!(kinds.iter().any(|t| matches!(t, PopupTarget::Joint(_))));
-        // Ponowny klik w ten sam element nie dubluje okienka.
+        // Clicking the same element again does not duplicate the window.
         app.cursor_world = Some((spark.0 as f32, spark.1 as f32));
         app.world_press();
         assert_eq!(app.popups.len(), 6);
         assert_eq!(app.popups.last().unwrap().target, PopupTarget::Cell(spark.0, spark.1));
-        // Rysowanie wszystkich okienek + próbkowanie po krokach fizyki.
+        // Drawing all windows + sampling after physics steps.
         for _ in 0..3 {
             app.grid.step(SIM_DT as f32);
             app.sample_popups();
@@ -2905,7 +2903,7 @@ mod tests {
         app.draw_popups(&mut v, 1280.0, 720.0);
         assert!(v.len() > 1000);
         assert!(app.popups.iter().all(|p| p.h > 40.0), "popups measured their height");
-        // Przeciąganie za pasek tytułu.
+        // Dragging by the title bar.
         let top = app.popups.len() - 1;
         let (x, y) = (app.popups[top].x, app.popups[top].y);
         assert!(app.popup_press(x + 20.0, y + 5.0, 1280.0, 720.0));
@@ -2913,7 +2911,7 @@ mod tests {
         app.popup_drag = None;
         let p = app.popups.last().unwrap();
         assert!((p.x - (x + 100.0)).abs() < 1e-3 && (p.y - (y + 60.0)).abs() < 1e-3);
-        // Przycisk reguły w okienku świecy przenosi do edytora reguły.
+        // A rule button in the plug window goes to the rule editor.
         let p = app.popups.last().unwrap();
         let (px, py, ph) = (p.x, p.y, p.h);
         let mut yy = py + 16.0;
@@ -2923,13 +2921,13 @@ mod tests {
         }
         assert_eq!(app.tab, Tab::Auto);
         assert!(app.selected_rule.is_some());
-        // Zamknięcie "X".
+        // Closing with "X".
         let n = app.popups.len();
         let p = app.popups.last().unwrap();
         let (px, py) = (p.x, p.y);
         assert!(app.popup_press(px + popups::POPUP_W - 5.0, py + 5.0, 1280.0, 720.0));
         assert_eq!(app.popups.len(), n - 1);
-        // Inspect nie maluje.
+        // Inspect does not paint.
         app.tab = Tab::Mat;
         app.cursor_world = Some((50.0, 50.0));
         let before = app.grid.material_at(50, 50);
@@ -2937,8 +2935,8 @@ mod tests {
         assert_eq!(app.grid.material_at(50, 50), before);
     }
 
-    /// Zakładka Scene w niskim oknie: kółko przewija do ostatniego dema,
-    /// a klik w nie (już po przewinięciu) wczytuje scenę.
+    /// Scene tab in a short window: the wheel scrolls to the last demo, and a click
+    /// on it (after scrolling) loads the scene.
     #[test]
     fn scene_tab_scrolls_to_the_last_demo_and_loads_it() {
         let mut app = App::new();
@@ -2955,8 +2953,8 @@ mod tests {
         }
         let i = app.tab_index();
         assert!(app.panel_scroll[i] > 0.0 && (app.panel_scroll[i] - app.panel_scroll_max).abs() < 1e-3);
-        // Od dołu (obie kolumny siatki dem): pierwszy trafiony przycisk to
-        // ostatnie demo.
+        // From the bottom (both columns of the demo grid): the first button hit is the
+        // last demo.
         let mut y = wh - 2.0;
         while y > 0.0 && !app.status.starts_with("Gears demo") {
             for fx in [0.75, 0.25] {
@@ -2970,7 +2968,7 @@ mod tests {
             y -= 3.0;
         }
         assert!(app.status.starts_with("Gears demo"), "status: {}", app.status);
-        // Kółko nad światem nie przewija panelu.
+        // The wheel over the world does not scroll the panel.
         let before = app.panel_scroll;
         app.wheel(1.0, PANEL_WIDTH_PX + 50.0, 200.0, ww, wh);
         assert_eq!(app.panel_scroll, before);
@@ -2987,9 +2985,9 @@ mod tests {
         }
     }
 
-    /// Wankel w pętli gry: suwak TARGET RPM ustawiony z panelu na 550,
-    /// klatki z fizyką, panelem i rysowaniem świata — gra się nie zawiesza,
-    /// nie ma NaN, silnik kręci się w okolicy celu (wolny, --ignored).
+    /// Wankel in the game loop: TARGET RPM slider set from the panel to 550, frames
+    /// with physics, panel and world drawing; the game does not hang, there is no
+    /// NaN, the engine spins near the target (slow, --ignored).
     #[test]
     #[ignore]
     fn wankel_at_550_rpm_runs_in_the_game_loop() {
@@ -3001,7 +2999,7 @@ mod tests {
         app.load_arg("wankel");
         let fly = app.selected_body.expect("demo selects the flywheel");
         app.tab = Tab::Body;
-        // Klik w wartość suwaka "Target RPM" i wpisanie celu.
+        // Click the "Target RPM" slider value and type the target.
         let mut y = 40.0;
         while y < 700.0 && app.ui.edit.is_none() {
             app.tab = Tab::Body;
@@ -3039,7 +3037,7 @@ mod tests {
         assert!(mean > 0.75 * target && mean < 1.25 * target, "near the target: {mean}");
     }
 
-    /// Okienko świecy liczy iskry podczas pracy silnika (wolny, --ignored).
+    /// The plug window counts sparks while the engine runs (slow, --ignored).
     #[test]
     #[ignore]
     fn spark_popup_counts_sparks() {
@@ -3076,7 +3074,7 @@ const CONTROLS_TEXT: &[&str] = &[
     "Esc - cancel tool / menu",
 ];
 
-/// Przewodnik budowy silnika (tytuł, wiersze; "-" = krok do wykonania).
+/// Engine building guide (title, lines; "-" = a step to do).
 const GUIDE: &[(&str, &[&str])] = &[
     (
         "A 4-stroke engine",

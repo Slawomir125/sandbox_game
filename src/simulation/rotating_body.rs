@@ -1,30 +1,30 @@
-//! Bryły sztywne (krok 6, M3/M4): dowolny kształt z komórek, swobodny ruch
-//! i obrót, kontakty z terenem i innymi bryłami (impulsy z tarciem
-//! Coulomba), więzy (`simulation::joints`), siły od gazu i cieczy.
+//! Rigid bodies (step 6, M3/M4): any shape made of cells, free motion and
+//! rotation, contacts with terrain and other bodies (impulses with Coulomb
+//! friction), constraints (`simulation::joints`), forces from gas and liquid.
 //!
-//! Bryła NIGDY nie trafia do `grid.material` — siatka widzi ją przez
-//! ułamkowe zajęcie komórek (rasteryzacja z nadpróbkowaniem), które gaz
-//! traktuje jako zmniejszoną objętość komórki (płynne sprężanie pod tłokiem).
+//! A body NEVER goes into `grid.material`: the grid sees it through fractional
+//! cell occupancy (rasterisation with supersampling), which the gas treats as a
+//! reduced cell volume (smooth compression under a piston).
 //!
-//! Krok fizyki (`Grid::step_rotating_bodies`) żyje w `world::grid::rotating`,
-//! bo potrzebuje terenu do generowania kontaktów.
+//! The physics step (`Grid::step_rotating_bodies`) lives in
+//! `world::grid::rotating`, because it needs the terrain to generate contacts.
 
 use crate::materials::Material;
 
-/// Wejście do `Grid::spawn_rotating_body` — komórka bryły we współrzędnych
-/// całkowitych względem dowolnej kotwicy. Środek masy liczony automatycznie.
+/// Input to `Grid::spawn_rotating_body`: a body cell in integer coordinates
+/// relative to any anchor. The centre of mass is computed automatically.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RotatingBodyCellSpec {
     pub dx: i32,
     pub dy: i32,
     pub material: Material,
     pub temperature: f32,
-    #[allow(dead_code)] // paliwo komórki bryły — na razie bryły się nie spalają
+    #[allow(dead_code)] // fuel of the body cell; bodies do not burn yet
     pub fuel_fraction: f32,
 }
 
-/// Komórka bryły: położenie środka komórki względem środka masy [m] w
-/// układzie bryły (przy kącie 0), materiał i własna temperatura.
+/// Body cell: position of the cell centre relative to the centre of mass [m] in
+/// the body frame (at angle 0), material and its own temperature.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RotatingBodyCell {
     pub local_x_m: f32,
@@ -36,21 +36,21 @@ pub(crate) struct RotatingBodyCell {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct RotatingBody {
     pub(crate) cells: Vec<RotatingBodyCell>,
-    /// Kształt w lokalnej siatce całkowitej (współrzędne jak w specyfikacji
-    /// komórek): `bmp[(y−min_y)·w + (x−min_x)]` = indeks komórki albo −1.
+    /// Shape on the local integer grid (coordinates as in the cell spec):
+    /// `bmp[(y−min_y)·w + (x−min_x)]` = cell index or −1.
     pub(crate) bmp_min: (i32, i32),
     pub(crate) bmp_w: i32,
     pub(crate) bmp_h: i32,
     pub(crate) bmp: Vec<i32>,
-    /// Środek masy we współrzędnych lokalnej siatki (komórki).
+    /// Centre of mass in local grid coordinates (cells).
     pub(crate) com_local: (f32, f32),
-    /// Punkty próbkowania kontaktu: środki odsłoniętych ścianek komórek
-    /// brzegowych (lokalnie, metry od środka masy) + normalna na zewnątrz.
+    /// Contact sample points: centres of the exposed faces of boundary cells
+    /// (local, metres from the centre of mass) + the outward normal.
     pub(crate) surface_points: Vec<(f32, f32, f32, f32)>,
-    /// Promień okręgu opisanego [komórki] — broad-phase.
+    /// Circumscribed circle radius [cells], for the broad phase.
     pub(crate) bounding_radius_cells: f32,
 
-    /// Środek masy [komórki świata], ciągły.
+    /// Centre of mass [world cells], continuous.
     pub(crate) pos_x: f32,
     pub(crate) pos_y: f32,
     /// [rad]
@@ -62,26 +62,26 @@ pub struct RotatingBody {
 
     pub(crate) mass_kg: f32,
     pub(crate) moment_of_inertia: f32,
-    /// Siła [N] i moment [N·m] od gazu/cieczy, policzone po kroku gazu i
-    /// działające przez cały następny tick.
+    /// Force [N] and torque [N·m] from gas/liquid, computed after the gas step and
+    /// acting for the whole next tick.
     pub(crate) force: (f32, f32),
     pub(crate) torque: f32,
-    /// Opór płynu (kwadratowy): F = −K·|v|·v, τ = −K_ω·|ω|·ω — K liczone z
-    /// powierzchni bryły zanurzonej w cieczy/gazie (½·ρ·C_d·A).
+    /// Fluid drag (quadratic): F = −K·|v|·v, τ = −K_ω·|ω|·ω; K computed from the
+    /// body's area submerged in liquid/gas (½·ρ·C_d·A).
     pub(crate) drag_k: f32,
     pub(crate) drag_k_ang: f32,
-    /// Masa i moment bezwładności dodane przez ciecz [kg, kg·m²]: ciało
-    /// przyspieszające w cieczy rozpędza też ciecz wokół siebie (C_a = 1 ×
-    /// masa wypartej cieczy). Tylko bezwładność — ciężar bez zmian.
+    /// Mass and moment of inertia added by the liquid [kg, kg·m²]: a body
+    /// accelerating in liquid also accelerates the liquid around it (C_a = 1 × mass
+    /// of displaced liquid). Inertia only; the weight is unchanged.
     pub(crate) added_mass: f32,
     pub(crate) added_inertia: f32,
-    /// Bryła nieruchoma (nieskończona masa) — np. przykręcona do podłoża.
+    /// Static body (infinite mass), e.g. bolted to the ground.
     pub(crate) fixed: bool,
-    /// Bez kolizji: bryła przenika teren i inne bryły (nie ma z nimi
-    /// kontaktów), ale dalej wypiera gaz i ciecz. Dla części prowadzonych
-    /// więzami ciasno w obudowie (wirnik Wankla, uszczelnienia) — luz
-    /// potrzebny, żeby kontakt nie walczył z więzami, przeciekałby. Zapisywane
-    /// w scenie osobno (`SceneExt`), więc format bryły bez zmian.
+    /// No collision: the body passes through terrain and other bodies (has no
+    /// contacts with them), but still displaces gas and liquid. For parts guided
+    /// tightly by constraints inside a housing (Wankel rotor, seals): the clearance
+    /// needed so contacts do not fight the constraints would leak. Saved in the
+    /// scene separately (`SceneExt`), so the body format is unchanged.
     #[serde(skip)]
     pub(crate) no_collide: bool,
 
@@ -98,13 +98,13 @@ impl RotatingBody {
         if self.fixed || self.moment_of_inertia <= 1e-12 { 0.0 } else { 1.0 / self.moment_of_inertia }
     }
 
-    /// Punkt lokalny [m od środka masy] → świat [komórki].
+    /// Local point [m from the centre of mass] → world [cells].
     pub(crate) fn local_to_world_cells(&self, lx: f32, ly: f32, cell_size: f32) -> (f32, f32) {
         let (s, c) = self.angle.sin_cos();
         (self.pos_x + (lx * c - ly * s) / cell_size, self.pos_y + (lx * s + ly * c) / cell_size)
     }
 
-    /// Punkt świata [komórki] → lokalny [m od środka masy].
+    /// World point [cells] → local [m from the centre of mass].
     pub(crate) fn world_cells_to_local(&self, wx: f32, wy: f32, cell_size: f32) -> (f32, f32) {
         let (s, c) = self.angle.sin_cos();
         let dx = (wx - self.pos_x) * cell_size;
@@ -112,8 +112,8 @@ impl RotatingBody {
         (dx * c + dy * s, -dx * s + dy * c)
     }
 
-    /// Czy punkt lokalny [m od środka masy] leży wewnątrz bryły; zwraca
-    /// indeks komórki.
+    /// Whether a local point [m from the centre of mass] lies inside the body;
+    /// returns the cell index.
     pub(crate) fn cell_at_local(&self, lx: f32, ly: f32, cell_size: f32) -> Option<usize> {
         let gx = (self.com_local.0 + lx / cell_size).round() as i32;
         let gy = (self.com_local.1 + ly / cell_size).round() as i32;
@@ -126,16 +126,16 @@ impl RotatingBody {
         (v >= 0).then_some(v as usize)
     }
 
-    /// Gładki kształt do rasteryzacji: interpolacja dwuliniowa zajętości
-    /// komórek (1 w środku komórki bryły, 0 poza), wnętrze tam, gdzie ≥ 0,5.
-    /// Brzeg to łamana z fazowanymi narożnikami zamiast schodków — obracająca
-    /// się tarcza prawie nie zmienia zajęcia komórek siatki (schodki "zamiatały"
-    /// komórki i wymuszały drobne podkroki).
+    /// Smooth shape for rasterisation: bilinear interpolation of cell occupancy (1
+    /// at a body cell centre, 0 outside), inside where ≥ 0.5. The boundary is a
+    /// polyline with chamfered corners instead of stairs, so a rotating disc barely
+    /// changes the grid's cell occupancy (stairs "swept" cells and forced small
+    /// substeps).
     pub(crate) fn inside_smooth(&self, lx: f32, ly: f32, cell_size: f32) -> bool {
         self.shape_field(lx, ly, cell_size) >= 0.5
     }
 
-    /// Pole kształtu: interpolacja dwuliniowa zajętości komórek (0..1).
+    /// Shape field: bilinear interpolation of cell occupancy (0..1).
     pub(crate) fn shape_field(&self, lx: f32, ly: f32, cell_size: f32) -> f32 {
         let gx = self.com_local.0 + lx / cell_size;
         let gy = self.com_local.1 + ly / cell_size;
@@ -153,9 +153,8 @@ impl RotatingBody {
         occ(x0, y0) * (1.0 - tx) * (1.0 - ty) + occ(x0 + 1, y0) * tx * (1.0 - ty) + occ(x0, y0 + 1) * (1.0 - tx) * ty + occ(x0 + 1, y0 + 1) * tx * ty
     }
 
-    /// Normalna zewnętrzna gładkiego kształtu w punkcie lokalnym (−∇pola,
-    /// różnice centralne ±0,5 komórki). Okrąg — promieniowo, zęby koła
-    /// zębatego — po bokach zębów.
+    /// Outward normal of the smooth shape at a local point (−∇field, central
+    /// differences ±0.5 cell). A circle: radial; gear teeth: along the tooth sides.
     pub(crate) fn shape_normal(&self, lx: f32, ly: f32, cell_size: f32) -> Option<(f32, f32)> {
         let e = 0.5 * cell_size;
         let gx = self.shape_field(lx + e, ly, cell_size) - self.shape_field(lx - e, ly, cell_size);
@@ -164,11 +163,10 @@ impl RotatingBody {
         (len > 1e-6).then(|| (-gx / len, -gy / len))
     }
 
-    /// Klasyfikacja zgrubna komórki świata o środku w punkcie lokalnym
-    /// (lx, ly): Some(true) — całkiem wewnątrz gładkiego kształtu, Some(false)
-    /// — całkiem na zewnątrz, None — brzeg (trzeba próbkować). Komórka świata
-    /// sięga ≤ 0,71 komórki od środka w dowolnym obrocie, więc wystarcza
-    /// blok 4×4 komórek mapy wokół floor(g).
+    /// Coarse classification of a world cell centred at local point (lx, ly):
+    /// Some(true): fully inside the smooth shape, Some(false): fully outside, None:
+    /// boundary (needs sampling). A world cell reaches ≤ 0.71 cell from its centre
+    /// at any rotation, so a 4×4 block of map cells around floor(g) is enough.
     pub(crate) fn coarse_class(&self, lx: f32, ly: f32, cell_size: f32) -> Option<bool> {
         let gx = (self.com_local.0 + lx / cell_size).floor() as i32;
         let gy = (self.com_local.1 + ly / cell_size).floor() as i32;
@@ -187,39 +185,39 @@ impl RotatingBody {
         Some(any_in)
     }
 
-    /// Wektor obrócony z układu bryły do świata.
+    /// Vector rotated from the body frame to the world.
     pub(crate) fn rotate(&self, x: f32, y: f32) -> (f32, f32) {
         let (s, c) = self.angle.sin_cos();
         (x * c - y * s, x * s + y * c)
     }
 
-    /// Prędkość punktu bryły o ramieniu r [m, w świecie] względem środka masy.
+    /// Velocity of a body point with arm r [m, in the world] from the centre of mass.
     pub(crate) fn point_velocity(&self, rx: f32, ry: f32) -> (f32, f32) {
         (self.vel_x - self.angular_vel * ry, self.vel_y + self.angular_vel * rx)
     }
 }
 
-/// Maks. jednoczesnych brył.
+/// Max simultaneous bodies.
 pub const MAX_ROTATING_BODIES: usize = 64;
-/// Maks. komórek na bryłę.
+/// Max cells per body.
 pub const MAX_ROTATING_BODY_CELLS: usize = 4_000;
 
-/// Podkroki fizyki brył na tick (więzy i kontakty liczone w każdym).
+/// Body physics substeps per tick (constraints and contacts computed in each).
 pub const BODY_SUBSTEPS: usize = 8;
-/// Iteracje solvera impulsów na podkrok.
+/// Impulse solver iterations per substep.
 pub const SOLVER_ITERATIONS: usize = 10;
-/// Współczynnik oporu ścianki bryły w płynie (płaska ścianka ⟂ przepływu).
+/// Drag coefficient of a body face in fluid (a flat face ⟂ to the flow).
 pub const DRAG_COEFFICIENT: f32 = 1.0;
-/// Współczynnik tarcia Coulomba w kontaktach.
+/// Coulomb friction coefficient in contacts.
 pub const CONTACT_FRICTION: f32 = 0.5;
-/// Restytucja kontaktów (0 = niesprężyste).
+/// Contact restitution (0 = inelastic).
 pub const RESTITUTION: f32 = 0.1;
-/// Poniżej tej prędkości zderzenia [m/s] restytucja jest pomijana
-/// (zapobiega drganiu spoczywających brył).
+/// Below this impact speed [m/s] restitution is skipped (prevents resting
+/// bodies from jittering).
 pub const RESTITUTION_THRESHOLD_M_S: f32 = 0.5;
-/// Korekcja pozycji (Baumgarte): ułamek błędu usuwany na podkrok.
+/// Position correction (Baumgarte): fraction of the error removed per substep.
 pub const BAUMGARTE: f32 = 0.2;
-/// Dopuszczalne wnikanie bez korekcji [m].
+/// Allowed penetration without correction [m].
 pub const PENETRATION_SLOP_M: f32 = 0.005;
 
 pub const SLEEP_LINEAR_SPEED_M_S: f32 = 0.02;

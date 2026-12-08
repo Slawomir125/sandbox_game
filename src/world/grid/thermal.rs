@@ -1,14 +1,13 @@
-//! Przewodzenie ciepła, spalanie (paliwa stałe i opary w gazie),
-//! promieniowanie.
+//! Heat conduction, combustion (solid fuels and vapours in gas), radiation.
 
 use super::*;
 use crate::simulation::combustion::{GasFuel, GAS_FUELS};
 
-/// Turbulentna liczba Prandtla (przewodzenie ciepła przez wiry).
+/// Turbulent Prandtl number (heat conduction by eddies).
 const TURBULENT_PRANDTL: f64 = 0.85;
 
-/// Współczynnik przejmowania ciepła przy wrzeniu pęcherzykowym [W/(m²·K)]
-/// — o rzędy wielkości więcej niż samo przewodzenie przez ciecz.
+/// Heat transfer coefficient in nucleate boiling [W/(m²·K)], orders of magnitude
+/// more than conduction through the liquid alone.
 fn boiling_htc(m: Material) -> f64 {
     match m {
         Material::Water => 5_000.0,
@@ -18,25 +17,25 @@ fn boiling_htc(m: Material) -> f64 {
     }
 }
 
-/// Przewodność cieplna powietrza w funkcji temperatury [W/(m·K)]
-/// (dopasowanie potęgowe do tablic, 200–2000 K).
+/// Thermal conductivity of air as a function of temperature [W/(m·K)] (power-law
+/// fit to tables, 200–2000 K).
 fn air_conductivity(t: f64) -> f64 {
     0.0257 * (t.max(50.0) / 293.15).powf(0.8)
 }
 
-/// Profil kroku ciepła [ns]: ciało→siatka, dyfuzja, siatka→ciało, spalanie stałych, spalanie gazu.
+/// Heat step profile [ns]: body→grid, diffusion, grid→body, solid combustion, gas combustion.
 pub(crate) static HEAT_NS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 impl Grid {
-    #[allow(dead_code)] // pełny krok ciepła naraz (testy)
+    #[allow(dead_code)] // the full heat step at once (tests)
     pub fn step_heat_and_combustion(&mut self, dt: f32) {
         self.step_heat_conduction(dt);
         self.step_all_combustion(dt);
     }
 
-    /// Przewodzenie ciepła z wymianą z bryłami. Wolne w porównaniu z gazem
-    /// (jawny schemat z limitem stabilności), więc w `Grid::step` raz na
-    /// tick, nie w każdym podkroku brył.
+    /// Heat conduction with exchange with bodies. Slow compared to gas (explicit
+    /// scheme with a stability limit), so in `Grid::step` once per tick, not in
+    /// every body substep.
     pub(super) fn step_heat_conduction(&mut self, dt: f32) {
         let mut t = std::time::Instant::now();
         let mut lap = |k: usize| {
@@ -52,7 +51,7 @@ impl Grid {
         lap(2);
     }
 
-    /// Spalanie stałych i gazu (w każdym podkroku — iskra i zawory).
+    /// Solid and gas combustion (in every substep: spark and valves).
     pub(super) fn step_all_combustion(&mut self, dt: f32) {
         for (hr, &p) in self.heat_release.iter_mut().zip(&self.process_mask) {
             if p {
@@ -71,7 +70,7 @@ impl Grid {
         lap(4);
     }
 
-    /// Pojemność cieplna komórki [J/K].
+    /// Cell heat capacity [J/K].
     pub(super) fn cell_heat_capacity(&self, i: usize) -> f64 {
         let v = combustion::CELL_VOLUME_M3 as f64;
         let m = self.material[i];
@@ -89,7 +88,7 @@ impl Grid {
         }
     }
 
-    /// Przewodność komórki [W/(m·K)] — dla gazu molekularna + turbulentna.
+    /// Cell conductivity [W/(m·K)]; for gas molecular + turbulent.
     fn cell_conductivity(&self, i: usize) -> f64 {
         if self.rotating_body_mask[i] {
             return properties(self.body_material_at_cell(i).unwrap_or(Material::Wall)).thermal_conductivity as f64;
@@ -106,9 +105,9 @@ impl Grid {
         }
     }
 
-    /// (pojemność, przewodność, temperatura wrzenia lub NaN) — jak
-    /// `cell_heat_capacity` + `cell_conductivity` + `liquid_boiling_point`,
-    /// ale dla gazu jedno przejście po gatunkach.
+    /// (capacity, conductivity, boiling point or NaN): like `cell_heat_capacity` +
+    /// `cell_conductivity` + `liquid_boiling_point`, but for gas in one pass over
+    /// the species.
     fn cell_thermal_props(&self, i: usize) -> (f64, f64, f64) {
         if !self.rotating_body_mask[i] && properties(self.material[i]).is_gas {
             let v = combustion::CELL_VOLUME_M3 as f64;
@@ -120,11 +119,11 @@ impl Grid {
         (self.cell_heat_capacity(i), self.cell_conductivity(i), self.liquid_boiling_point(i).unwrap_or(f64::NAN))
     }
 
-    /// Rekordy przewodzenia dla karty (`TransportInput::heat`): na komórkę
-    /// (T lub −1 — ze stanu gazu, pojemność, przewodność, T wrzenia lub −1,
-    /// htc wrzenia); wymaga świeżego `body_temps_to_grid`. Gaz w
-    /// komórce otwartej — pojemność −1 (karta liczy ją ze składu). Właściwości
-    /// tylko przy komórkach przetwarzanych, jak w `diffuse_temperature`.
+    /// Conduction records for the card (`TransportInput::heat`): per cell (T or −1:
+    /// from the gas state, capacity, conductivity, boiling T or −1, boiling htc);
+    /// needs a fresh `body_temps_to_grid`. Gas in an open cell: capacity −1 (the
+    /// card computes it from the composition). Properties only for processed cells,
+    /// as in `diffuse_temperature`.
     pub(super) fn gpu_heat_records(&self) -> Vec<[f32; 5]> {
         let (w, h) = (self.width, self.height);
         let og = &self.open_gas_scratch;
@@ -135,8 +134,8 @@ impl Grid {
         (0..w * h)
             .into_par_iter()
             .map(|i| {
-                // T komórki otwartej bierze karta ze stanu gazu po transporcie
-                // (−1), chyba że CPU wpisuje jej T bryły (`body_temps_to_grid`).
+                // The card takes an open cell's T from the gas state after transport (−1),
+                // unless the CPU writes a body's T into it (`body_temps_to_grid`).
                 let t = if og[i] && !body_t[i] { -1.0 } else { self.temperature[i] };
                 if og[i] && !self.rotating_body_mask[i] && properties(self.material[i]).is_gas {
                     return [t, -1.0, 0.0, -1.0, 0.0];
@@ -157,8 +156,8 @@ impl Grid {
             .collect()
     }
 
-    /// Temperatura wrzenia cieczy w komórce pod ciśnieniem otoczenia wiersza
-    /// (do przełączenia na współczynnik wrzenia).
+    /// Boiling point of the liquid in a cell at the row's ambient pressure (for
+    /// switching to the boiling coefficient).
     fn liquid_boiling_point(&self, i: usize) -> Option<f64> {
         if !is_liquid(self.material[i]) {
             return None;
@@ -167,16 +166,16 @@ impl Grid {
         self.liquid_boiling_point_at(i, p)
     }
 
-    /// Przewodzenie ciepła między sąsiednimi komórkami (jawny schemat,
-    /// zachowuje energię: przewodność ścianki jest symetryczna).
+    /// Heat conduction between neighbouring cells (explicit scheme, conserves
+    /// energy: face conductivity is symmetric).
     pub(super) fn diffuse_temperature(&mut self, dt: f32) {
         let w = self.width;
         let h = self.height;
         let dx = heat::CELL_SIZE_M as f64;
         let dtd = dt as f64;
-        // Właściwości komórek (pojemność, przewodność, temperatura wrzenia)
-        // liczone RAZ na komórkę — wcześniej każda komórka liczyła je też dla
-        // 4 sąsiadów (5× ta sama praca, m.in. sumy po 12 gatunkach).
+        // Cell properties (capacity, conductivity, boiling point) computed ONCE per
+        // cell; previously each cell also computed them for its 4 neighbours (5× the
+        // same work, including sums over 12 species).
         let n = w * h;
         let mut props = std::mem::take(&mut self.heat_props_scratch);
         props.resize(n, (0.0, 0.0, f64::NAN));
@@ -213,11 +212,11 @@ impl Grid {
                 for (nx, ny) in [(x as isize - 1, y as isize), (x as isize + 1, y as isize), (x as isize, y as isize - 1), (x as isize, y as isize + 1)] {
                     let outside = nx < 0 || ny < 0 || nx as usize >= w || ny as usize >= h;
                     if outside && this.world_boundary == WorldBoundary::Sealed {
-                        continue; // szczelny brzeg świata nie przewodzi ciepła
+                        continue; // a sealed world boundary conducts no heat
                     }
                     let (t_n, k_n, c_n, boil_n, m_n) =
                         if outside {
-                            // Poza światem: powietrze otoczenia (rezerwuar).
+                            // Outside the world: ambient air (a reservoir).
                             (AMBIENT_TEMPERATURE as f64, air_conductivity(AMBIENT_TEMPERATURE as f64), f64::INFINITY, None, Material::Empty)
                         } else {
                             let n = ny as usize * w + nx as usize;
@@ -226,7 +225,7 @@ impl Grid {
                         };
                     let ts = t_self as f64;
                     let mut g = heat::harmonic_mean(k_i as f32, k_n as f32) as f64 * dx;
-                    // Wrzenie: ciecz na punkcie wrzenia, sąsiad cieplejszy.
+                    // Boiling: liquid at the boiling point, warmer neighbour.
                     if let Some(tb) = boil_i {
                         if ts >= tb - 0.5 && t_n > ts {
                             g = g.max(boiling_htc(this.material[i]) * dx * dx);
@@ -237,8 +236,7 @@ impl Grid {
                             g = g.max(boiling_htc(m_n) * dx * dx);
                         }
                     }
-                    // Stabilność jawnego schematu (symetrycznie, więc energia
-                    // dalej zachowana).
+                    // Stability of the explicit scheme (symmetric, so energy is still conserved).
                     g = g.min(0.2 * c_i.min(c_n) / dtd);
                     flux += g * (t_n - ts);
                 }
@@ -249,17 +247,17 @@ impl Grid {
         self.heat_props_scratch = props;
     }
 
-    /// Spalanie paliw stałych (drewno, węgiel, plastik) tlenem z sąsiedniego
-    /// gazu, detonacja prochu, chłodzenie palącego się paliwa wodą.
-    /// Ciekłe paliwa spalają się jako opary w gazie (`step_gas_combustion`).
+    /// Combustion of solid fuels (wood, coal, plastic) with oxygen from the
+    /// neighbouring gas, gunpowder detonation, cooling of burning fuel by water.
+    /// Liquid fuels burn as vapour in the gas (`step_gas_combustion`).
     pub(super) fn step_combustion(&mut self, dt: f32) {
-        // Gaśnięcie liczone z UDZIAŁU masowego O₂ (stężenia), nie gęstości:
-        // gorący gaz przy płomieniu jest kilkakrotnie rzadszy.
+        // Extinction computed from the O₂ mass FRACTION (concentration), not density:
+        // hot gas next to a flame is several times thinner.
         let extinguish_o2_fraction =
             (species::AIR_MASS_FRACTION_O2 as f32) * combustion::OXYGEN_EXTINGUISH_FRACTION;
         let flame_t = self.flame_target_k;
 
-        // ── Woda chłodzi palące się ciało stałe ──────────────────────────
+        // ── Water cools a burning solid ──────────────────────────────────
         for y in 0..self.height {
             for x in 0..self.width {
                 let i = self.idx(x, y);
@@ -278,7 +276,7 @@ impl Grid {
                             * properties(Material::Water).density
                             * combustion::CELL_VOLUME_M3;
                         let fuel_hc = properties(m).specific_heat * properties(m).density * combustion::CELL_VOLUME_M3;
-                        let quench_power = 3000.0; // W — wrzenie wody na gorącej powierzchni
+                        let quench_power = 3000.0; // W: water boiling on a hot surface
                         let energy = quench_power * dt;
                         let max_cool = fuel_hc * (self.temperature[n_i] - AMBIENT_TEMPERATURE);
                         let actual = energy.min(max_cool).max(0.0);
@@ -293,7 +291,7 @@ impl Grid {
             }
         }
 
-        // ── Paliwa stałe i proch ─────────────────────────────────────────
+        // ── Solid fuels and gunpowder ────────────────────────────────────
         let mut detonations: Vec<(isize, isize, f32, f32)> = Vec::new();
         for y in 0..self.height {
             for x in 0..self.width {
@@ -312,8 +310,8 @@ impl Grid {
                 let fuel_cell_mass = fuel_props.density * combustion::CELL_VOLUME_M3;
 
                 if m == Material::Gunpowder {
-                    // Proch zawiera własny utleniacz: cała masa reaguje naraz.
-                    // ~43% masy to gazy (CO₂, N₂), reszta to stała pozostałość.
+                    // Gunpowder contains its own oxidiser: the whole mass reacts at once.
+                    // ~43% of the mass becomes gas (CO₂, N₂), the rest is solid residue.
                     let burned = self.fuel_fraction[i] * fuel_cell_mass;
                     let energy = burned * fuel_props.fuel_energy_density;
                     self.temperature[i] = self.temperature[i].max(1500.0);
@@ -325,8 +323,8 @@ impl Grid {
 
                 let kinetic_max_kg = fuel_cell_mass / combustion::KINETIC_MAX_BURN_SECONDS * dt;
                 let (xi, yi) = (x as isize, y as isize);
-                // Tlen pobierany wzdłuż 4 osi do O2_INTAKE_RADIUS_CELLS, do
-                // pierwszej przeszkody.
+                // Oxygen taken along 4 axes up to O2_INTAKE_RADIUS_CELLS, up to the first
+                // obstacle.
                 const MAX_INTAKE: usize = 4 * 2;
                 let mut air_neighbors = [usize::MAX; MAX_INTAKE];
                 let mut n_air = 0usize;
@@ -362,9 +360,9 @@ impl Grid {
                 if fuel_burned <= 0.0 {
                     continue;
                 }
-                // Masa: paliwo + O₂ → CO₂ + H₂O + sadza (do gazu). Węgiel
-                // sadzy nie utlenia się w płomieniu: mniej O₂ i CO₂
-                // (dopala się później w gorącym gazie, `react_gas_cell`).
+                // Mass: fuel + O₂ → CO₂ + H₂O + soot (into the gas). Soot carbon does not
+                // oxidise in the flame: less O₂ and CO₂ (it burns out later in hot gas,
+                // `react_gas_cell`).
                 let co2_fraction = combustion::co2_mass_fraction_of_products(m);
                 let full_o2 = fuel_burned * fuel_props.oxygen_required_per_kg_fuel;
                 let full_products = fuel_burned + full_o2;
@@ -374,10 +372,10 @@ impl Grid {
                 let h2o_kg = full_products * (1.0 - co2_fraction);
                 let share = 1.0 / n_air as f32;
                 let v = combustion::CELL_VOLUME_M3;
-                // Tlen po równo z sąsiadów; czego sąsiad nie ma, dają pozostali
-                // (obcięcie do zawartości bez rozdziału reszty brało mniej, niż
-                // liczą produkty — gaz zyskiwał masę). Spalanie ograniczone
-                // przez `o2_lim`, więc łącznie tlenu wystarcza.
+                // Oxygen equally from the neighbours; what a neighbour lacks, the others give
+                // (clipping to the content without redistributing the rest took less than the
+                // products count, so the gas gained mass). Combustion is limited by `o2_lim`,
+                // so there is enough oxygen in total.
                 let mut takes = [0.0f32; MAX_INTAKE];
                 let mut need = o2_consumed / v;
                 for _ in 0..n_air {
@@ -403,8 +401,8 @@ impl Grid {
                     g[Species::H2O as usize] += h2o_kg * share / v;
                     g[Species::Soot as usize] += soot_kg * share / v;
                 }
-                // Energia: większość wydziela się w płomieniu (w gazie); bez
-                // ciepła spalania węgla, który został sadzą.
+                // Energy: most is released in the flame (in the gas); without the heat of
+                // combustion of the carbon that became soot.
                 let heat_j = fuel_burned * fuel_props.fuel_energy_density - soot_kg * combustion::SOOT_LHV as f32;
                 let to_gas = heat_j * combustion::FLAME_HEAT_FRACTION_TO_GAS;
                 for &n_i in &air_neighbors[..n_air] {
@@ -429,7 +427,7 @@ impl Grid {
         }
     }
 
-    /// Gazowe produkty detonacji (CO₂ ~60%, N₂ ~40%) rozłożone w gazie wokół.
+    /// Gaseous detonation products (CO₂ ~60%, N₂ ~40%) spread in the gas around.
     fn release_detonation_gas(&mut self, cx: isize, cy: isize, gas_kg: f32) {
         let radius = 3isize;
         let mut cells = Vec::new();
@@ -459,9 +457,9 @@ impl Grid {
         }
     }
 
-    /// Spalanie oparów paliw w gazie: kinetyka Westbrooka–Dryera
-    /// (z podkrokami chemii), samozapłon przez całkę Livengooda–Wu,
-    /// utlenianie sadzy. Każda komórka niezależnie (równolegle).
+    /// Combustion of fuel vapours in gas: Westbrook–Dryer kinetics (with chemistry
+    /// substeps), auto-ignition via the Livengood–Wu integral, soot oxidation.
+    /// Each cell independently (in parallel).
     pub(super) fn step_gas_combustion(&mut self, dt: f32) {
         let pm = &self.process_mask;
         let material = &self.material;
@@ -483,15 +481,15 @@ impl Grid {
                     return;
                 }
                 let q = react_gas_cell(g, t, ign, dtd);
-                // Ciepło od paliw stałych (step_combustion, ten sam tick) już
-                // jest w `hr` — dodajemy.
+                // Heat from solid fuels (step_combustion, same tick) is already in `hr`; we
+                // add to it.
                 *hr += (q / dtd) as f32;
             });
     }
 
-    /// Promieniowanie cieplne (Stefan–Boltzmann) z gorących komórek do
-    /// ciał stałych i cieczy w zasięgu (gaz jest przezroczysty; sam emituje
-    /// tylko dzięki CO₂/H₂O/sadzy). Natężenie maleje jak 1/r².
+    /// Thermal radiation (Stefan–Boltzmann) from hot cells to solids and liquids
+    /// within range (gas is transparent; it emits only thanks to CO₂/H₂O/soot).
+    /// Intensity falls as 1/r².
     pub fn step_radiation(&mut self, dt: f32) {
         let sigma = heat::SIGMA as f64;
         let thresh = heat::RADIATION_THRESHOLD_K;
@@ -499,8 +497,8 @@ impl Grid {
         let range = heat::RADIATION_MAX_RANGE_CELLS;
         let dtd = dt as f64;
         self.body_temps_to_grid();
-        // Raz na krok: które komórki są gazem (przezroczyste) i przesunięcia
-        // w zasięgu ze spadkiem 1/r² — w pętli po sąsiadach gorącej komórki.
+        // Once per step: which cells are gas (transparent) and the in-range offsets
+        // with 1/r² falloff, for the loop over a hot cell's neighbours.
         let gas_open: Vec<bool> = (0..self.width * self.height).into_par_iter().map(|i| self.gas_open(i)).collect();
         let offsets: Vec<(isize, isize, f64)> = (-range..=range)
             .flat_map(|dy| (-range..=range).map(move |dx| (dx, dy)))
@@ -537,7 +535,7 @@ impl Grid {
                     }
                     let n_i = self.idx(nx as usize, ny as usize);
                     if gas_open[n_i] {
-                        continue; // gaz nie pochłania
+                        continue; // gas does not absorb
                     }
                     let t_hot = self.temperature[i] as f64;
                     let t_cold = self.temperature[n_i] as f64;
@@ -547,7 +545,7 @@ impl Grid {
                     let q = eps_hot * heat::RADIATION_EMISSIVITY as f64 * sigma * (t_hot.powi(4) - t_cold.powi(4));
                     let energy = q * dx * dx * dtd * falloff;
                     let c_cold = self.cell_heat_capacity(n_i);
-                    // Nie przekraczamy wyrównania temperatur.
+                    // We do not go past temperature equalisation.
                     let max_e = (t_hot - t_cold) * c_hot * c_cold / (c_hot + c_cold);
                     let e = energy.min(max_e);
                     self.temperature[n_i] += (e / c_cold) as f32;
@@ -559,7 +557,7 @@ impl Grid {
     }
 }
 
-/// Reakcje w jednej komórce gazu; zwraca wydzielone ciepło [J/m³].
+/// Reactions in one gas cell; returns the released heat [J/m³].
 pub(super) fn react_gas_cell(g: &mut GasState, t: &mut f32, ign: &mut f32, dt: f64) -> f64 {
     let o2 = g[Species::O2 as usize];
     let has_fuel = GAS_FUELS.iter().any(|f| g[f.vapor as usize] > 1e-7);
@@ -572,7 +570,7 @@ pub(super) fn react_gas_cell(g: &mut GasState, t: &mut f32, ign: &mut f32, dt: f
     }
     let mut tk = *t as f64;
 
-    // Całka Livengooda–Wu (chemia przedzapłonowa).
+    // Livengood–Wu integral (pre-ignition chemistry).
     if has_fuel {
         if tk > combustion::AUTOIGNITION_MIN_T_K {
             let p = species::pressure(g, tk);
@@ -588,8 +586,8 @@ pub(super) fn react_gas_cell(g: &mut GasState, t: &mut f32, ign: &mut f32, dt: f
                 *ign = (*ign as f64 + dt / tau_min).min(2.0) as f32;
             }
         } else if *ign < 1.0 {
-            // Chemia przedzapłonowa w zimnym gazie zanika; zapłon już
-            // zainicjowany (iskra, ≥1) trwa, dopóki jest paliwo.
+            // Pre-ignition chemistry decays in cold gas; an ignition already started
+            // (spark, ≥1) continues while there is fuel.
             *ign = 0.0;
         }
     }
@@ -620,7 +618,7 @@ pub(super) fn react_gas_cell(g: &mut GasState, t: &mut f32, ign: &mut f32, dt: f
             }
             let cv = species::heat_capacity_cv(g, tk).max(1e-9);
             h = h.min(150.0 * cv / q_rate);
-            // Ograniczenie liczby podkroków: pozostałe dzielimy równo.
+            // Substep count limit: the rest is split evenly.
             h = h.max(rem / (max_it - it) as f64);
             let e0 = species::internal_energy(g, tk);
             let q = apply_reaction(g, &rates, h);
@@ -630,7 +628,7 @@ pub(super) fn react_gas_cell(g: &mut GasState, t: &mut f32, ign: &mut f32, dt: f
         }
     }
 
-    // Utlenianie sadzy w gorącym gazie z tlenem.
+    // Soot oxidation in hot gas with oxygen.
     if g[Species::Soot as usize] > 0.0 && tk > 1300.0 && g[Species::O2 as usize] > 0.0 {
         let e0 = species::internal_energy(g, tk);
         let soot = g[Species::Soot as usize] as f64;
@@ -647,7 +645,7 @@ pub(super) fn react_gas_cell(g: &mut GasState, t: &mut f32, ign: &mut f32, dt: f
     q_total
 }
 
-/// Szybkości reakcji [kg paliwa/(m³·s)] dla każdego paliwa gazowego.
+/// Reaction rates [kg of fuel/(m³·s)] for each gaseous fuel.
 fn wd_rates(g: &GasState, t: f64) -> [f64; 3] {
     let mut out = [0.0; 3];
     let c_o2 = g[Species::O2 as usize] as f64 / species::props(Species::O2).molar_mass * 1e-6;
@@ -668,7 +666,7 @@ fn wd_rates(g: &GasState, t: f64) -> [f64; 3] {
     out
 }
 
-/// Wykonuje reakcje przez czas h; zwraca wydzielone ciepło [J/m³].
+/// Runs the reactions for time h; returns the released heat [J/m³].
 fn apply_reaction(g: &mut GasState, rates: &[f64; 3], h: f64) -> f64 {
     let mut dm = [0.0f64; 3];
     let mut o2_need = 0.0;

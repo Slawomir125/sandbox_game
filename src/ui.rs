@@ -1,13 +1,13 @@
-//! Interfejs: prymitywy rysowania (prostokąty, czcionka bitmapowa 5×7) i
-//! mały zestaw widgetów w stylu "immediate mode".
+//! Interface: drawing primitives (rectangles, 5×7 bitmap font) and a small set
+//! of "immediate mode" widgets.
 //!
-//! Ten sam kod układu panelu wykonuje się przy rysowaniu i przy obsłudze
-//! kliknięcia (`UiInput`) — to, co narysowane, i to, w co trafia klik, nie
-//! mogą się rozjechać, bo pochodzą z jednego przebiegu.
+//! The same panel layout code runs when drawing and when handling a click
+//! (`UiInput`): what is drawn and what a click hits cannot drift apart, because
+//! they come from one pass.
 //!
-//! Wszystkie współrzędne UI są w pikselach LOGICZNYCH (piksel fizyczny ×
-//! skala UI). Skala trafia tu przez `set_ui_scale`; tekst przyciągany jest
-//! do całych pikseli fizycznych, żeby glify były ostre przy każdej skali.
+//! All UI coordinates are in LOGICAL pixels (physical pixel × UI scale). The
+//! scale arrives via `set_ui_scale`; text snaps to whole physical pixels so the
+//! glyphs stay sharp at any scale.
 
 mod font;
 
@@ -16,16 +16,16 @@ use std::cell::Cell;
 pub(crate) use font::glyph;
 use font::{ADVANCE, CAP_H, GLYPH_ROWS, GLYPH_W};
 
-/// Szerokość lewego panelu [px logiczne].
+/// Width of the left panel [logical px].
 pub(crate) const PANEL_WIDTH_PX: f32 = 240.0;
 const MARGIN: f32 = 8.0;
-/// Wysokość wiersza widgetu (przycisk, pole) [px logiczne].
+/// Height of a widget row (button, field) [logical px].
 pub(crate) const ROW_H: f32 = 20.0;
 const GAP: f32 = 4.0;
 
-/// Rozmiar zwykłego tekstu [px logiczne na punkt glifu, przed przyciąganiem].
+/// Normal text size [logical px per glyph point, before snapping].
 pub(crate) const TXT: f32 = 1.0;
-/// Rozmiar tytułów okien.
+/// Window title size.
 pub(crate) const TXT_TITLE: f32 = 2.0;
 
 /// Paleta interfejsu — jedno miejsce na wszystkie kolory.
@@ -73,7 +73,7 @@ pub(crate) const COL_OK: [f32; 4] = theme::OK;
 
 thread_local! {
     static UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
-    /// Prostokąt przycinania (x0, y0, x1, y1) [px logiczne].
+    /// Clip rectangle (x0, y0, x1, y1) [logical px].
     static CLIP: Cell<[f32; 4]> = const { Cell::new([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]) };
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn ui_scale() -> f32 {
     UI_SCALE.with(|c| c.get())
 }
 
-/// Wartość przyciągnięta do całego piksela fizycznego.
+/// Value snapped to a whole physical pixel.
 pub(crate) fn snap(v: f32) -> f32 {
     let s = ui_scale();
     (v * s).round() / s
@@ -131,7 +131,7 @@ pub(crate) fn push_rect(vertices: &mut Vec<UiVertex>, x: f32, y: f32, w: f32, h:
     }
 }
 
-/// Prostokąt z ramką 1 px (fizyczny) i tłem.
+/// Rectangle with a 1 px (physical) border and a background.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_frame(v: &mut Vec<UiVertex>, x: f32, y: f32, w: f32, h: f32, bg: [f32; 4], border: [f32; 4], ww: f32, wh: f32) {
     let b = 1.0 / ui_scale();
@@ -139,11 +139,11 @@ pub(crate) fn push_frame(v: &mut Vec<UiVertex>, x: f32, y: f32, w: f32, h: f32, 
     push_rect(v, x + b, y + b, w - 2.0 * b, h - 2.0 * b, bg, ww, wh);
 }
 
-/// Odcinek jako ciąg kwadratów (wystarczające dla nakładek więzów/wykresów).
+/// Line segment as a series of squares (enough for constraint/chart overlays).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn push_line(v: &mut Vec<UiVertex>, x0: f32, y0: f32, x1: f32, y1: f32, thick: f32, color: [f32; 4], ww: f32, wh: f32) {
     let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
-    // Odcinek poziomy/pionowy — jeden prostokąt.
+    // Horizontal/vertical segment: one rectangle.
     if (y1 - y0).abs() < 1e-3 || (x1 - x0).abs() < 1e-3 {
         let (lx, ly) = (x0.min(x1), y0.min(y1));
         push_rect(v, lx - thick / 2.0, ly - thick / 2.0, (x1 - x0).abs() + thick, (y1 - y0).abs() + thick, color, ww, wh);
@@ -157,23 +157,23 @@ pub(crate) fn push_line(v: &mut Vec<UiVertex>, x0: f32, y0: f32, x1: f32, y1: f3
     }
 }
 
-/// Rozmiar punktu glifu [px logiczne] po przyciągnięciu do pikseli fizycznych.
+/// Glyph point size [logical px] after snapping to physical pixels.
 pub(crate) fn glyph_px(size: f32) -> f32 {
     let s = ui_scale();
     (size * s).round().max(1.0) / s
 }
 
-/// Wysokość wielkiej litery [px logiczne].
+/// Capital letter height [logical px].
 pub(crate) fn cap_height(size: f32) -> f32 {
     CAP_H as f32 * glyph_px(size)
 }
 
-/// Odstęp między wierszami tekstu [px logiczne] (z zejściami liter).
+/// Spacing between text lines [logical px] (with descenders).
 pub(crate) fn line_height(size: f32) -> f32 {
     (CAP_H + 4) as f32 * glyph_px(size)
 }
 
-/// Szerokość jednego znaku z odstępem [px logiczne].
+/// Width of one character with spacing [logical px].
 pub(crate) fn char_width(size: f32) -> f32 {
     ADVANCE as f32 * glyph_px(size)
 }
@@ -187,12 +187,12 @@ pub(crate) fn text_width(text: &str, size: f32) -> f32 {
     }
 }
 
-/// Ile znaków zmieści się w szerokości `w`.
+/// How many characters fit in width `w`.
 pub(crate) fn chars_fitting(w: f32, size: f32) -> usize {
     ((w + glyph_px(size)) / char_width(size)).max(0.0) as usize
 }
 
-/// Tekst skrócony do szerokości `w` (z wielokropkiem).
+/// Text shortened to width `w` (with an ellipsis).
 pub(crate) fn ellipsize(text: &str, w: f32, size: f32) -> String {
     let fit = chars_fitting(w, size);
     let n = text.chars().count();
@@ -207,14 +207,14 @@ pub(crate) fn ellipsize(text: &str, w: f32, size: f32) -> String {
     }
 }
 
-/// Tekst: (x, y) = lewy górny róg wielkiej litery. Każdy poziomy ciąg
-/// zapalonych punktów glifu to jeden prostokąt.
+/// Text: (x, y) = top-left corner of a capital letter. Each horizontal run of
+/// lit glyph points is one rectangle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_text(v: &mut Vec<UiVertex>, text: &str, x0: f32, y0: f32, size: f32, color: [f32; 4], window_w: f32, window_h: f32) {
     draw_text_ex(v, text, x0, y0, size, color, false, window_w, window_h);
 }
 
-/// Pogrubienie: każdy ciąg poszerzony o jeden punkt w prawo.
+/// Bold: each run widened by one point to the right.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_text_bold(v: &mut Vec<UiVertex>, text: &str, x0: f32, y0: f32, size: f32, color: [f32; 4], window_w: f32, window_h: f32) {
     draw_text_ex(v, text, x0, y0, size, color, true, window_w, window_h);
@@ -223,7 +223,7 @@ pub(crate) fn draw_text_bold(v: &mut Vec<UiVertex>, text: &str, x0: f32, y0: f32
 #[allow(clippy::too_many_arguments)]
 fn draw_text_ex(v: &mut Vec<UiVertex>, text: &str, x0: f32, y0: f32, size: f32, color: [f32; 4], bold: bool, ww: f32, wh: f32) {
     let p = glyph_px(size);
-    // Pogrubienie o 1 piksel fizyczny (przy drobnym tekście — o cały punkt).
+    // Bold by 1 physical pixel (for small text: by a whole point).
     let bold_w = if p * ui_scale() >= 2.0 { 1.0 / ui_scale() } else { p };
     let (x0, y0) = (snap(x0), snap(y0));
     let mut cx = x0;
@@ -252,8 +252,8 @@ pub(crate) fn to_rgba_f32(c: [u8; 4]) -> [f32; 4] {
     [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0]
 }
 
-/// Ramka okna z paskiem tytułu i (opcjonalnie) przyciskiem zamknięcia.
-/// Zwraca prostokąt przycisku zamknięcia (x, y, w, h).
+/// Window frame with a title bar and (optionally) a close button.
+/// Returns the close button rectangle (x, y, w, h).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_window_frame(
     v: &mut Vec<UiVertex>,
@@ -266,7 +266,7 @@ pub(crate) fn draw_window_frame(
     ww: f32,
     wh: f32,
 ) -> (f32, f32, f32, f32) {
-    // Cień.
+    // Shadow.
     push_rect(v, x + 3.0, y + 4.0, w, h, [0.0, 0.0, 0.0, 0.35], ww, wh);
     push_frame(v, x, y, w, h, theme::BG_WINDOW, theme::BORDER_WINDOW, ww, wh);
     let th = WINDOW_TITLE_H;
@@ -283,7 +283,7 @@ pub(crate) fn draw_window_frame(
     close
 }
 
-/// Wysokość paska tytułu okien pływających [px logiczne].
+/// Title bar height of floating windows [logical px].
 pub(crate) const WINDOW_TITLE_H: f32 = 18.0;
 
 /// Trafienie w wiersz listy.
@@ -293,31 +293,31 @@ pub(crate) enum RowHit {
     Delete,
 }
 
-/// Zdarzenie wejściowe przekazywane do przebiegu układu panelu.
+/// Input event passed to the panel layout pass.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum UiInput {
     None,
-    /// Naciśnięcie LPM w punkcie.
+    /// Left mouse press at a point.
     Press(f32, f32),
-    /// Przeciąganie suwaka o danym id do pozycji x.
+    /// Dragging the slider with the given id to position x.
     Drag(f32, u32),
 }
 
-/// Stan edycji pola tekstowego, trwały między klatkami (należy do gry).
+/// Text field edit state, persistent between frames (owned by the game).
 #[derive(Default)]
 pub(crate) struct UiState {
     /// Edytowane pole: (id widgetu, bufor).
     pub(crate) edit: Option<(u32, String)>,
-    /// Zatwierdzona wartość (Enter) czekająca na swój widget.
+    /// Committed value (Enter) waiting for its widget.
     pub(crate) commit: Option<(u32, String)>,
-    /// Kursor [px logiczne] — do podświetlania widgetów; None = brak.
+    /// Cursor [logical px], for widget highlighting; None = none.
     pub(crate) cursor: Option<(f32, f32)>,
-    /// Kursor wskazuje klikalny widget (ustawiane przy rysowaniu klatki).
+    /// The cursor points at a clickable widget (set while drawing the frame).
     pub(crate) hot: bool,
 }
 
 impl UiState {
-    /// Klawisz dla edytowanego pola. Zwraca true, gdy zdarzenie zostało zużyte.
+    /// Key for the edited field. Returns true when the event was consumed.
     pub(crate) fn key(&mut self, code: winit::keyboard::KeyCode, text: Option<&str>) -> bool {
         use winit::keyboard::KeyCode as K;
         let Some((id, buf)) = self.edit.as_mut() else { return false };
@@ -351,17 +351,17 @@ pub(crate) struct ImUi<'a> {
     pub(crate) y: f32,
     pub(crate) ww: f32,
     pub(crate) wh: f32,
-    /// Obszar widgetów: lewa krawędź i szerokość (panel albo okno menu).
+    /// Widget area: left edge and width (panel or menu window).
     x0: f32,
     wdt: f32,
     next_id: u32,
-    /// Klik trafił w jakiś widget.
+    /// The click hit some widget.
     pub(crate) consumed: bool,
-    /// Suwak chwycony tym klikiem (do dalszego przeciągania).
+    /// Slider grabbed by this click (for further dragging).
     pub(crate) grabbed_slider: Option<u32>,
-    /// Pionowy zakres, w którym widgety przyjmują kliki (przewijana treść).
+    /// Vertical range in which widgets accept clicks (scrolled content).
     clip_y: (f32, f32),
-    /// Przewijanie: górna krawędź obszaru i bieżące przesunięcie.
+    /// Scrolling: top edge of the area and the current offset.
     scroll: Option<(f32, f32)>,
     state: &'a mut UiState,
 }
@@ -388,14 +388,14 @@ impl<'a> ImUi<'a> {
         }
     }
 
-    /// Okno (menu) w zadanym prostokącie; id widgetów od 10000, żeby nie
-    /// kolidowały z panelem.
+    /// Window (menu) in the given rectangle; widget ids from 10000 so they do not
+    /// collide with the panel.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn window(v: &'a mut Vec<UiVertex>, state: &'a mut UiState, input: UiInput, ww: f32, wh: f32, x: f32, y: f32, w: f32, h: f32) -> Self {
         clear_clip();
         push_rect(v, 0.0, 0.0, ww, wh, theme::BACKDROP, ww, wh);
         draw_window_frame(v, x, y, w, h, None, false, ww, wh);
-        // Klik poza oknem nie może trafić w panel ani świat pod spodem.
+        // A click outside the window must not hit the panel or the world below.
         let consumed_outside = matches!(input, UiInput::Press(px, py) if !(px >= x && px < x + w && py >= y && py < y + h));
         Self {
             v,
@@ -414,8 +414,8 @@ impl<'a> ImUi<'a> {
         }
     }
 
-    /// Okienko pływające (podgląd): bez przyciemnienia i bez przechwytywania
-    /// kliknięć poza nim; tło rysuje wołający.
+    /// Floating window (preview): no dimming and no capturing of clicks outside it;
+    /// the caller draws the background.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn floating(v: &'a mut Vec<UiVertex>, state: &'a mut UiState, input: UiInput, ww: f32, wh: f32, x: f32, y: f32, w: f32, id_base: u32) -> Self {
         clear_clip();
@@ -436,8 +436,8 @@ impl<'a> ImUi<'a> {
         }
     }
 
-    /// Początek przewijanej treści w pasie `top..bottom`, przesuniętej o
-    /// `offset` [px]. Rysowanie i kliki poza pasem są ucinane.
+    /// Start of scrolled content in the band `top..bottom`, shifted by `offset`
+    /// [px]. Drawing and clicks outside the band are clipped.
     pub(crate) fn begin_scroll(&mut self, top: f32, bottom: f32, offset: f32) {
         self.clip_y = (top, bottom);
         set_clip([self.x0, top, self.x0 + self.wdt, bottom]);
@@ -445,8 +445,8 @@ impl<'a> ImUi<'a> {
         self.y = top + GAP - offset;
     }
 
-    /// Koniec przewijanej treści: rysuje pasek przewijania, zwraca
-    /// maksymalne przesunięcie (0 — wszystko się mieści).
+    /// End of scrolled content: draws the scroll bar, returns the maximum offset
+    /// (0: everything fits).
     pub(crate) fn end_scroll(&mut self) -> f32 {
         let Some((top, offset)) = self.scroll.take() else { return 0.0 };
         let bottom = self.clip_y.1;
@@ -469,7 +469,7 @@ impl<'a> ImUi<'a> {
         py >= self.clip_y.0 && py < self.clip_y.1
     }
 
-    /// Kursor nad prostokątem (i nad widoczną częścią treści).
+    /// Cursor over a rectangle (and over the visible part of the content).
     fn hovered(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
         let Some((cx, cy)) = self.state.cursor else { return false };
         let hit = cx >= x && cx < x + w && cy >= y && cy < y + h && self.in_clip(cy);
@@ -497,7 +497,7 @@ impl<'a> ImUi<'a> {
         self.wdt - 2.0 * MARGIN
     }
 
-    /// Wykres przebiegu (ostatnie próbki) z etykietą i zakresem.
+    /// Trace chart (latest samples) with a label and range.
     pub(crate) fn graph(&mut self, label: &str, values: &[f32]) {
         draw_text(self.v, label, self.left(), self.y, TXT, COL_DIM, self.ww, self.wh);
         self.y += line_height(TXT);
@@ -506,7 +506,7 @@ impl<'a> ImUi<'a> {
         draw_graph(self.v, x, y, w, h, values, None, self.ww, self.wh);
     }
 
-    /// Duży nagłówek (tytuł okna), wyśrodkowany.
+    /// Large heading (window title), centred.
     pub(crate) fn title(&mut self, text: &str) {
         let tw = text_width(text, TXT_TITLE);
         draw_text(self.v, text, self.x0 + (self.wdt - tw) / 2.0, self.y + 4.0, TXT_TITLE, COL_HEAD, self.ww, self.wh);
@@ -518,8 +518,8 @@ impl<'a> ImUi<'a> {
         self.text_field_focus(label, value, false)
     }
 
-    /// Jak `text_field`; `focus` — od razu edycja z tekstem `value`
-    /// (np. wybrana linia programu). Długi tekst pokazuje swój koniec.
+    /// Like `text_field`; `focus`: start editing right away with text `value`
+    /// (e.g. the selected program line). Long text shows its end.
     pub(crate) fn text_field_focus(&mut self, label: &str, value: &str, focus: bool) -> Option<String> {
         let id = self.next_id;
         if focus {
@@ -554,7 +554,7 @@ impl<'a> ImUi<'a> {
         self.y += h;
     }
 
-    /// Nagłówek sekcji z linią oddzielającą.
+    /// Section heading with a separator line.
     pub(crate) fn heading(&mut self, text: &str) {
         self.y += 6.0;
         draw_text_bold(self.v, text, self.left(), self.y, TXT, COL_HEAD, self.ww, self.wh);
@@ -563,7 +563,7 @@ impl<'a> ImUi<'a> {
         self.y += 6.0;
     }
 
-    /// Akapit zawijany po słowach do szerokości obszaru.
+    /// Paragraph word-wrapped to the area width.
     pub(crate) fn text(&mut self, text: &str, color: [f32; 4]) {
         let max_chars = chars_fitting(self.inner_w(), TXT).max(1);
         for l in wrap(text, max_chars) {
@@ -598,7 +598,7 @@ impl<'a> ImUi<'a> {
         draw_text(self.v, &shown, x + (w - tw) / 2.0, y + (h - cap_height(TXT)) / 2.0, TXT, col, self.ww, self.wh);
     }
 
-    /// Rząd przycisków (zawijany po `per_row`); zwraca indeks klikniętego.
+    /// Row of buttons (wrapped every `per_row`); returns the clicked index.
     pub(crate) fn choice(&mut self, labels: &[&str], selected: Option<usize>, per_row: usize) -> Option<usize> {
         let mut hit = None;
         let per_row = per_row.max(1);
@@ -645,8 +645,8 @@ impl<'a> ImUi<'a> {
         false
     }
 
-    /// Suwak z etykietą i wartością. `log`: skala logarytmiczna (min > 0).
-    /// Wartość jest klikalna: wpisanie dokładnej liczby, Enter zatwierdza.
+    /// Slider with a label and value. `log`: logarithmic scale (min > 0).
+    /// The value is clickable: type an exact number, Enter commits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn slider(&mut self, label: &str, value: &mut f32, min: f32, max: f32, log: bool, value_text: &str) -> bool {
         let id = self.next_id;
@@ -680,7 +680,7 @@ impl<'a> ImUi<'a> {
             }
         }
         self.y += ch + 7.0;
-        // Pas trafienia 14 px, tor 4 px pośrodku, gałka 8×14.
+        // 14 px hit band, 4 px track in the middle, 8×14 knob.
         let (x, y, w, h) = (self.left(), self.y, self.inner_w(), 14.0);
         self.y += h + 6.0;
         let to_t = |v: f32| if log { ((v.max(min) / min).ln() / (max / min).ln()).clamp(0.0, 1.0) } else { ((v - min) / (max - min)).clamp(0.0, 1.0) };
@@ -713,7 +713,7 @@ impl<'a> ImUi<'a> {
         changed
     }
 
-    /// Siatka kafelków z kolorem i etykietą (2 kolumny).
+    /// Grid of tiles with a colour and label (2 columns).
     pub(crate) fn swatches(&mut self, items: &[([u8; 4], &str)], selected: Option<usize>) -> Option<usize> {
         let cols = 2;
         let cw = (self.inner_w() - GAP) / cols as f32;
@@ -744,7 +744,7 @@ impl<'a> ImUi<'a> {
         hit
     }
 
-    /// Wiersz listy: kropka stanu, tekst (klik = wybór), przycisk "×".
+    /// List row: status dot, text (click = select), "×" button.
     pub(crate) fn list_row(&mut self, text: &str, dot: Option<[f32; 4]>, color: [f32; 4], selected: bool) -> Option<RowHit> {
         let (x, y) = (self.left(), self.y);
         let rh = 16.0;
@@ -781,7 +781,7 @@ impl<'a> ImUi<'a> {
     }
 }
 
-/// Zawijanie po słowach do `max_chars` znaków w wierszu.
+/// Word wrap to `max_chars` characters per line.
 pub(crate) fn wrap(text: &str, max_chars: usize) -> Vec<String> {
     let mut line = String::new();
     let mut lines = Vec::new();
@@ -801,8 +801,8 @@ pub(crate) fn wrap(text: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
-/// Wykres próbek z zakresem min/max i bieżącą wartością. `floor`:
-/// dolna granica skali (np. 0 dla ciśnienia), None — od minimum próbek.
+/// Sample chart with min/max range and the current value. `floor`: lower bound
+/// of the scale (e.g. 0 for pressure), None: from the minimum of the samples.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_graph(v: &mut Vec<UiVertex>, x: f32, y: f32, w: f32, h: f32, values: &[f32], floor: Option<f32>, ww: f32, wh: f32) {
     push_frame(v, x, y, w, h, theme::BG_GRAPH, theme::BORDER, ww, wh);
@@ -814,7 +814,7 @@ pub(crate) fn draw_graph(v: &mut Vec<UiVertex>, x: f32, y: f32, w: f32, h: f32, 
         lo = lo.min(f);
     }
     let hi = values.iter().copied().fold(f32::NEG_INFINITY, f32::max).max(lo + 1e-6);
-    // Linia środkowa.
+    // Middle line.
     push_rect(v, x + 1.0, y + h / 2.0, w - 2.0, 1.0 / ui_scale(), [1.0, 1.0, 1.0, 0.05], ww, wh);
     let n = values.len() as f32;
     let mut prev: Option<(f32, f32)> = None;
@@ -874,7 +874,7 @@ mod tests {
         {
             let mut ui = ImUi::new(&mut v, &mut st, UiInput::Press(40.0, 50.0), 1000.0, 600.0);
             ui.begin_scroll(100.0, 600.0, 80.0);
-            // Pierwszy przycisk jest przewinięty nad pas (y ≈ 24): klik w y=50 go nie trafia.
+            // The first button is scrolled above the band (y ≈ 24): a click at y=50 misses it.
             let hit = ui.button("hidden", false);
             assert!(!hit, "a scrolled-away widget must not take clicks");
             for _ in 0..40 {
@@ -883,9 +883,9 @@ mod tests {
             let max = ui.end_scroll();
             assert!(max > 0.0);
         }
-        // Żaden wierzchołek przewijanej treści nie wychodzi nad pas (poza tłem panelu).
+        // No vertex of the scrolled content goes above the band (except the panel background).
         let ndc_top = 1.0 - (100.0 / 600.0) * 2.0;
-        let panel_bg = 12; // tło panelu + linia krawędzi
+        let panel_bg = 12; // panel background + edge line
         assert!(v[panel_bg..].iter().all(|p| p.position[1] <= ndc_top + 1e-4));
     }
 
