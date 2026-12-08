@@ -18,11 +18,11 @@ pub enum Species {
     O2 = 1,
     H2O = 2,
     CO2 = 3,
-    /// Opary benzyny — surogat: izooktan C8H18.
+    /// Gasoline vapour; surrogate: isooctane C8H18.
     Gasoline = 4,
     /// Diesel fuel vapour; surrogate: n-dodecane C12H26.
     Diesel = 5,
-    /// Opary etanolu C2H5OH (destylacja).
+    /// Ethanol vapour C2H5OH (distillation).
     Ethanol = 6,
     /// Soot (carbon as particles): carried with the gas, adds no pressure.
     Soot = 7,
@@ -124,13 +124,13 @@ pub const fn volatile_props(v: Volatile) -> VolatileProps {
             latent_heat: 0.841e6, liquid_density: 789.0, liquid_cp: 2440.0,
             antoine: (8.20417, 1642.89, 230.300),
         },
-        // Izooktan (2,2,4-trimetylopentan).
+        // Isooctane (2,2,4-trimethylpentane).
         Volatile::Gasoline => VolatileProps {
             vapor: Species::Gasoline, mist: Some(Species::GasolineMist),
             latent_heat: 0.307e6, liquid_density: 700.0, liquid_cp: 2100.0,
             antoine: (6.81189, 1257.840, 220.735),
         },
-        // n-dodekan.
+        // n-dodecane.
         Volatile::Diesel => VolatileProps {
             vapor: Species::Diesel, mist: Some(Species::DieselMist),
             latent_heat: 0.256e6, liquid_density: 832.0, liquid_cp: 2050.0,
@@ -192,7 +192,7 @@ pub fn air_state(pressure_pa: f64, temperature_k: f64) -> GasState {
 }
 
 /// A cell of the pure (non-particle) species `s` at the given p, T.
-#[allow(dead_code)] // testy / scenariusze
+#[allow(dead_code)] // tests / scenarios
 pub fn pure_state(s: Species, pressure_pa: f64, temperature_k: f64) -> GasState {
     let mut g = NO_GAS;
     g[s as usize] = (pressure_pa * props(s).molar_mass / (R_UNIVERSAL * temperature_k)) as f32;

@@ -28,7 +28,7 @@ pub(crate) const TXT: f32 = 1.0;
 /// Window title size.
 pub(crate) const TXT_TITLE: f32 = 2.0;
 
-/// Paleta interfejsu — jedno miejsce na wszystkie kolory.
+/// Interface palette: one place for all colours.
 pub(crate) mod theme {
     pub(crate) const BG_PANEL: [f32; 4] = [0.085, 0.094, 0.115, 1.0];
     pub(crate) const BG_WINDOW: [f32; 4] = [0.075, 0.083, 0.102, 0.97];
@@ -69,7 +69,7 @@ pub(crate) const COL_HEAD: [f32; 4] = theme::HEAD;
 pub(crate) const COL_WARN: [f32; 4] = theme::WARN;
 pub(crate) const COL_OK: [f32; 4] = theme::OK;
 
-// ── Skala i przycinanie ──────────────────────────────────────────────────
+// ── Scale and clipping ───────────────────────────────────────────────────
 
 thread_local! {
     static UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
@@ -77,7 +77,7 @@ thread_local! {
     static CLIP: Cell<[f32; 4]> = const { Cell::new([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]) };
 }
 
-/// Skala UI: piksele fizyczne na piksel logiczny.
+/// UI scale: physical pixels per logical pixel.
 pub(crate) fn set_ui_scale(s: f32) {
     UI_SCALE.with(|c| c.set(s.max(0.25)));
 }
@@ -100,7 +100,7 @@ fn clear_clip() {
     set_clip([f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY]);
 }
 
-// ── Prymitywy ────────────────────────────────────────────────────────────
+// ── Primitives ───────────────────────────────────────────────────────────
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -286,7 +286,7 @@ pub(crate) fn draw_window_frame(
 /// Title bar height of floating windows [logical px].
 pub(crate) const WINDOW_TITLE_H: f32 = 18.0;
 
-/// Trafienie w wiersz listy.
+/// Hit on a list row.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum RowHit {
     Select,
@@ -306,7 +306,7 @@ pub(crate) enum UiInput {
 /// Text field edit state, persistent between frames (owned by the game).
 #[derive(Default)]
 pub(crate) struct UiState {
-    /// Edytowane pole: (id widgetu, bufor).
+    /// Edited field: (widget id, buffer).
     pub(crate) edit: Option<(u32, String)>,
     /// Committed value (Enter) waiting for its widget.
     pub(crate) commit: Option<(u32, String)>,
@@ -513,7 +513,7 @@ impl<'a> ImUi<'a> {
         self.y += cap_height(TXT_TITLE) + 16.0;
     }
 
-    /// Pole tekstowe: klik → edycja, Enter → zwraca zatwierdzony tekst.
+    /// Text field: click → edit, Enter → returns the committed text.
     pub(crate) fn text_field(&mut self, label: &str, value: &str) -> Option<String> {
         self.text_field_focus(label, value, false)
     }

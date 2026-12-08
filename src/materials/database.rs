@@ -105,10 +105,10 @@ const fn build_properties(m: Material) -> MaterialProps {
             movable: false,
             is_gas: false,
             flammable: true,
-            ignition_temperature: 600.0,       // ~327°C, uproszczone
+            ignition_temperature: 600.0,       // ~327°C, simplified
             fuel_energy_density: 15_000_000.0, // ~15 MJ/kg, actually consumed since this revision (see simulation/heat.rs)
             oxygen_required_per_kg_fuel: 1.3,  // order of magnitude from cellulose combustion
-            destruction_threshold_pa: 20_000.0, // ~20 kPa — deski/konstrukcje drewniane
+            destruction_threshold_pa: 20_000.0, // ~20 kPa: planks/wooden structures
             base_color: [120, 78, 42, 255],
         },
         Material::Ash => MaterialProps {
@@ -265,9 +265,9 @@ const fn build_properties(m: Material) -> MaterialProps {
             movable: true,
             is_gas: false,
             flammable: true,
-            ignition_temperature: 480.0, // autoignition, ok. 247°C
+            ignition_temperature: 480.0, // auto-ignition, around 247°C
             fuel_energy_density: 44_000_000.0, // 44 MJ/kg, very energy-dense
-            oxygen_required_per_kg_fuel: 3.5, // C8H18 + ok. 15.1 O2 (masowo ~3.5×)
+            oxygen_required_per_kg_fuel: 3.5, // C8H18 + about 15.1 O2 (by mass ~3.5×)
             destruction_threshold_pa: f32::INFINITY,
             base_color: [235, 215, 140, 180], // yellowish translucent
         },
@@ -282,7 +282,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 30_000_000.0, // 30 MJ/kg, much more than wood's 15 MJ
             oxygen_required_per_kg_fuel: 2.67, // C + O2 → CO2; mass: 12+32=44, but we burn 12g→32g O2
             destruction_threshold_pa: 40_000.0,
-            base_color: [30, 28, 25, 255], // niemal czarny
+            base_color: [30, 28, 25, 255], // almost black
         },
         Material::Diesel => MaterialProps {
             thermal_conductivity: 0.13,
@@ -295,7 +295,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 43_000_000.0,
             oxygen_required_per_kg_fuel: 3.47, // C12H26 + 18.5 O2
             destruction_threshold_pa: f32::INFINITY,
-            base_color: [200, 160, 60, 200], // bursztynowa
+            base_color: [200, 160, 60, 200], // amber
         },
         Material::Valve => MaterialProps {
             thermal_conductivity: 50.0,
@@ -308,7 +308,7 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            base_color: [70, 95, 125, 255], // stalowoniebieski
+            base_color: [70, 95, 125, 255], // steel blue
         },
         Material::ValveOpen => MaterialProps {
             thermal_conductivity: 0.026,
@@ -362,12 +362,12 @@ const fn build_properties(m: Material) -> MaterialProps {
             fuel_energy_density: 0.0,
             oxygen_required_per_kg_fuel: 0.0,
             destruction_threshold_pa: f32::INFINITY,
-            base_color: [40, 70, 120, 255], // ciemna woda
+            base_color: [40, 70, 120, 255], // dark water
         },
         Material::SparkPlug => MaterialProps {
             thermal_conductivity: 20.0,
             specific_heat: 800.0,
-            density: 3000.0, // ceramika (izolator) + stal
+            density: 3000.0, // ceramic (insulator) + steel
             movable: false,
             is_gas: false,
             flammable: false,

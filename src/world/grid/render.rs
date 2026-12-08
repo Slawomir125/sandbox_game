@@ -1,4 +1,4 @@
-//! Renderowanie stanu siatki do bufora RGBA.
+//! Rendering of the grid state into an RGBA buffer.
 
 use super::*;
 
@@ -129,7 +129,7 @@ impl Grid {
             ViewMode::Normal => 0.0,
             ViewMode::Pressure => {
                 let dp = self.pressure[i] - self.ambient_pressure_row((i / self.width) as isize) as f32;
-                // ±10 Pa … ±10 bar, logarytmicznie.
+                // ±10 Pa … ±10 bar, logarithmic.
                 dp.signum() * log01(dp.abs().max(10.0), 10.0, 1.0e6) * (dp.abs() > 10.0) as u8 as f32
             }
             ViewMode::Temperature => ((self.temperature[i] - 250.0) / 2750.0).clamp(0.0, 1.0),

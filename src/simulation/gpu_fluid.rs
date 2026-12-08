@@ -13,7 +13,7 @@ use super::gpu_transport::GpuTransport;
 pub(crate) static GPU_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) static GPU_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// `device.poll(Wait)` z pomiarem czasu oczekiwania.
+/// `device.poll(Wait)` with a measurement of the wait time.
 pub(crate) fn wait_gpu(device: &wgpu::Device) {
     wait_gpu_at(device, 3);
 }

@@ -64,7 +64,7 @@ struct Bufs {
     read: wgpu::Buffer,
     /// Denominators of the faces' convective term [u | v].
     ffac: wgpu::Buffer,
-    /// Wektory PCG w f64: [s | a | z poprzednie].
+    /// PCG vectors in f64: [s | a | previous z].
     cgv: wgpu::Buffer,
     /// Pressure solved in the previous step (from the CPU, convective term).
     psol: wgpu::Buffer,
@@ -538,7 +538,7 @@ impl GpuPressure {
         out
     }
 
-    /// Odczyt (kontrola): p*, ρ, [diag | ax | ay | b].
+    /// Readback (check): p*, ρ, [diag | ax | ay | b].
     pub fn download(&mut self, t: &GpuTransport) -> (Vec<f64>, Vec<f32>, Vec<f64>) {
         let (device, queue) = t.device_queue();
         let b = self.bufs.as_ref().unwrap();

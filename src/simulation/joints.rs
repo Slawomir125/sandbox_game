@@ -14,12 +14,12 @@
 //! - **RackPinion**: a pinion with a rack (rotation ↔ linear motion),
 //! - **Spring**: a damped spring.
 
-/// Silnik przegubu obrotowego.
+/// Revolute joint motor.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Motor {
     /// Target speed [rad/s] (body B relative to A).
     pub speed_rad_s: f32,
-    /// Maksymalny moment [N·m].
+    /// Maximum torque [N·m].
     pub max_torque: f32,
 }
 

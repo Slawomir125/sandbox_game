@@ -1,6 +1,6 @@
-//! Siatka świata: stan wszystkich komórek (SoA) + śledzenie aktywnych chunków.
-//! Fizyka żyje w podmodułach (`thermal`, `fluid`, `phase`, `cellular`, …),
-//! każdy jako osobny blok `impl Grid`.
+//! World grid: state of all cells (SoA) + tracking of active chunks.
+//! Physics lives in the submodules (`thermal`, `fluid`, `phase`, `cellular`, …),
+//! each as a separate `impl Grid` block.
 
 use crate::materials::composition::{self, Composition, SubstanceId, EMPTY_COMPOSITION};
 use crate::materials::{is_liquid, properties, Material, AMBIENT_TEMPERATURE};
@@ -38,14 +38,14 @@ mod scene_io;
 #[cfg(test)]
 mod tests;
 
-/// Krok 9 roadmapy: "dirty chunks". Świat dzielimy na kwadraty tej wielkości;
-/// tick fizyczny przetwarza TYLKO te chunki, w których faktycznie coś się
-/// dzieje (plus 1-chunkowy pierścień halo wokół nich, żeby dyfuzja/adwekcja
-/// mogła poprawnie "wejść" w sąsiedni, spokojny obszar). 32 komórki to
-/// świadomy margines bezpieczeństwa: maksymalna adwekcja polem velocity przy
-/// MAX_SPEED_M_S=50 i SIM_DT=1/60 daje ~17 komórek/tick w skrajnym przypadku
-/// (tuż po fali uderzeniowej) — 32 > 17 z zapasem, więc próbkowanie
-/// biliniowe nigdy nie sięga poza przetwarzany w tym ticku obszar.
+/// Roadmap step 9: "dirty chunks". The world is split into squares of this
+/// size; a physics tick processes ONLY the chunks where something is actually
+/// happening (plus a 1-chunk halo ring around them, so diffusion/advection can
+/// correctly "enter" a neighbouring calm area). 32 cells is a deliberate safety
+/// margin: the maximum advection by the velocity field at MAX_SPEED_M_S=50 and
+/// SIM_DT=1/60 gives ~17 cells/tick in the extreme case (right after a shock
+/// wave); 32 > 17 with headroom, so bilinear sampling never reaches outside the
+/// area processed this tick.
 const CHUNK_SIZE: usize = 32;
 
 pub struct Grid {
@@ -54,154 +54,150 @@ pub struct Grid {
     material: Vec<Material>,
     temperature: Vec<f32>,
     temp_scratch: Vec<f32>,
-    /// Właściwości cieplne komórek liczone raz na krok dyfuzji.
+    /// Thermal properties of cells computed once per diffusion step.
     heat_props_scratch: Vec<(f64, f64, f64)>,
-    /// Ułamek pozostałego paliwa (0..1) — tylko dla Material::Wood.
+    /// Fraction of remaining fuel (0..1), only for Material::Wood.
     fuel_fraction: Vec<f32>,
-    /// J — ciepło utajone zgromadzone przy topnieniu lodu.
+    /// J: latent heat accumulated while ice melts.
     latent_energy_buffer: Vec<f32>,
-    /// Skład cieczy woda/etanol (udziały masowe) — sens tylko dla
-    /// Material::Water. Dla innych materiałów: EMPTY_COMPOSITION.
+    /// Water/ethanol liquid composition (mass fractions), meaningful only for
+    /// Material::Water. For other materials: EMPTY_COMPOSITION.
     composition: Vec<Composition>,
-    /// Całka Livengooda–Wu opóźnienia samozapłonu oparów paliwa (≥1 → zapłon).
+    /// Livengood–Wu integral of the fuel vapour auto-ignition delay (≥1 → ignition).
     ignition_progress: Vec<f32>,
-    /// Moc wydzielana przez spalanie w komórce gazu w ostatnim ticku [W/m³]
-    /// (render płomienia, diagnostyka).
+    /// Power released by combustion in a gas cell in the last tick [W/m³] (flame
+    /// rendering, diagnostics).
     heat_release: Vec<f32>,
-    /// Reguły automatyki (krok 8): czujnik -> próg -> siłownik.
+    /// Automation rules (step 8): sensor -> threshold -> actuator.
     automation_rules: Vec<AutomationRule>,
-    /// Stan aktywności każdej reguły w poprzednim ticku (zbocza sygnału).
+    /// Activity state of each rule in the previous tick (signal edges).
     automation_prev: Vec<bool>,
-    /// Skład gazu: gęstości cząstkowe gatunków [kg/m³] (patrz
-    /// `simulation::species`). Niezerowe tylko w komórkach gazowych.
+    /// Gas composition: partial densities of the species [kg/m³] (see
+    /// `simulation::species`). Non-zero only in gas cells.
     gas: Vec<GasState>,
-    /// Prędkość gazu na ściankach pionowych (oś x), (width+1)×height [m/s].
+    /// Gas velocity on vertical faces (x axis), (width+1)×height [m/s].
     face_u: Vec<f32>,
-    /// Prędkość gazu na ściankach poziomych (oś y, +y w dół), width×(height+1).
+    /// Gas velocity on horizontal faces (y axis, +y down), width×(height+1).
     face_v: Vec<f32>,
     face_u_scratch: Vec<f32>,
     face_v_scratch: Vec<f32>,
-    /// Ciśnienie bezwzględne komórek gazowych [Pa] (z równania stanu, po
-    /// ostatnim kroku gazu) — diagnostyka/sensory/destrukcja.
+    /// Absolute pressure of gas cells [Pa] (from the equation of state, after the
+    /// last gas step): diagnostics/sensors/destruction.
     pressure: Vec<f32>,
-    /// Najwyższe ciśnienie bezwzględne komórki w trakcie ostatniego kroku gazu
-    /// [Pa]. Implicit krok 1/60 s wyrównuje falę wybuchu w jednym ticku
-    /// (realny front przechodzi ~5 m w tym czasie), więc obciążenie ścianek
-    /// liczymy ze szczytu w kroku, nie z jego stanu końcowego.
+    /// Highest absolute cell pressure during the last gas step [Pa]. The implicit
+    /// 1/60 s step evens out a blast wave within one tick (a real front travels
+    /// ~5 m in that time), so the load on walls is computed from the peak within the
+    /// step, not from its final state.
     pressure_peak: Vec<f32>,
-    /// Ciśnienie z rozwiązania implicit ostatniego kroku gazu [Pa] (bez
-    /// przejściowych przestrzeleń transportu) — do sił na bryły.
+    /// Pressure from the implicit solve of the last gas step [Pa] (without transient
+    /// transport overshoots), for the forces on bodies.
     pressure_solved: Vec<f32>,
-    /// Hydrostatyczne ciśnienie otoczenia per wiersz -1..=height (indeks y+1).
+    /// Hydrostatic ambient pressure per row -1..=height (index y+1).
     p_amb_row: Vec<f64>,
-    /// Bufory robocze solvera gazu.
+    /// Gas solver working buffers.
     pressure_scratch: fluid::PressureScratch,
-    /// Solver ciśnienia na GPU (None = CPU). Nie należy do stanu sceny.
+    /// Pressure solver on the GPU (None = CPU). Not part of the scene state.
     gpu: Option<Box<crate::simulation::gpu_fluid::GpuFluid>>,
-    /// Scratch: komórka przepuszcza gaz (gaz i nie zajęta przez bryłę).
+    /// Scratch: the cell lets gas through (gas and not occupied by a body).
     open_gas_scratch: Vec<bool>,
-    /// Parametry globalne solvera, zmienialne w locie (specyfikacja, sekcja 5:
-    /// "Ciśnienie otoczenia, grawitacja... zmienialne z poziomu configu/UI").
+    /// Global solver parameters, changeable on the fly (specification, section 5:
+    /// "Ambient pressure, gravity... changeable from the config/UI").
     pub ambient_pressure_pa: f32,
     pub gravity_m_s2: f32,
-    /// Temperatura docelowa płomieni [K] — sterowana suwakiem w UI.
-    /// Default 1200K (drewno/węgiel), może być zwiększona do 3000K dla intensywniejszego ognia.
+    /// Target flame temperature [K], driven by a slider in the UI.
+    /// Default 1200K (wood/coal), can be raised to 3000K for a more intense fire.
     pub flame_target_k: f32,
     tick: u64,
-    /// Czas symulacji od startu sceny [s] (czujnik TIME).
+    /// Simulation time since the scene started [s] (TIME sensor).
     pub(crate) sim_time_s: f64,
 
-    // ── Krok 9: dirty-chunk tracking ────────────────────────────────────────
+    // ── Step 9: dirty-chunk tracking ───────────────────────────────────────
     chunks_x: usize,
     chunks_y: usize,
-    /// Stan "aktywny" per chunk, przechowywany między tickami. Domyślnie
-    /// SAME true (patrz `Grid::new`) — dopóki nikt nie wywoła `begin_tick`/
-    /// `end_tick`, silnik zachowuje się DOKŁADNIE jak przed krokiem 9 (pełny
-    /// grid co tick). To celowe: testy jednostkowe wołają pojedyncze
-    /// `step_*` bezpośrednio, bez pętli gry — muszą dostać niezmienione,
-    /// zawsze-aktywne zachowanie.
+    /// Per-chunk "active" state, kept between ticks. ALL true by default (see
+    /// `Grid::new`): as long as nobody calls `begin_tick`/`end_tick`, the engine
+    /// behaves EXACTLY as before step 9 (the full grid every tick). This is
+    /// deliberate: unit tests call single `step_*` directly, without the game loop,
+    /// and must get the unchanged, always-active behaviour.
     chunk_active: Vec<bool>,
-    /// Zbiór chunków przetwarzanych W TYM ticku = chunk_active rozszerzone o
-    /// 1-chunkowe halo (przeliczane przez `begin_tick`, konsumowane przez
-    /// `end_tick`).
+    /// The set of chunks processed IN THIS tick = chunk_active expanded by a 1-chunk
+    /// halo (computed by `begin_tick`, consumed by `end_tick`).
     process_chunks: Vec<bool>,
-    /// Per-komórkowa wersja `process_chunks` — to właśnie tę tablicę
-    /// odpytują pętle fizyki (tańsze niż liczenie chunk_index() dla każdej
-    /// komórki osobno).
+    /// Per-cell version of `process_chunks`: this is the array the physics loops
+    /// query (cheaper than computing chunk_index() for each cell separately).
     process_mask: Vec<bool>,
-    /// Per-chunk: czy step_liquid_pressure_equalize ma w tym chunku
-    /// NIEDOKOŃCZONĄ pracę (zbiornik z wodą wciąż niewypoziomowaną, więcej
-    /// niż limit transferów/tick). end_tick MUSI to uwzględnić — inaczej
-    /// cell_is_active (który nic nie wie o globalnym wyrównywaniu, tylko o
-    /// lokalnym CA) usypia chunk, gdy tylko lokalnie "nic nie spada" (co dla
-    /// gęsto upakowanej wody bywa już po 1-2 tickach), permanentnie zatrzymując
-    /// wyrównywanie w połowie drogi.
+    /// Per chunk: whether step_liquid_pressure_equalize has UNFINISHED work in this
+    /// chunk (a reservoir with water still not levelled, more than the transfer
+    /// limit per tick). end_tick MUST take this into account; otherwise
+    /// cell_is_active (which knows nothing about global levelling, only about the
+    /// local CA) puts the chunk to sleep as soon as locally "nothing falls" (which
+    /// for densely packed water can be after 1-2 ticks), permanently stopping the
+    /// levelling halfway.
     liquid_pending_chunks: Vec<bool>,
 
-    // ── Faza 1: FallingBody (obiekty grawitacyjne, tylko translacja) ───────
+    // ── Phase 1: FallingBody (gravity objects, translation only) ───────────
     falling_bodies: Vec<FallingBody>,
-    /// Przeliczane na nowo na początku `step_falling_bodies`, KAŻDY tick —
-    /// nie utrzymywane przyrostowo. `true` = komórka aktualnie należy do
-    /// jakiejś aktywnej bryły; `step_cell_solid`/`step_cell_liquid` muszą to
-    /// sprawdzić i pominąć taką komórkę (patrz komentarz w
-    /// `simulation::falling_body`).
+    /// Recomputed from scratch at the start of `step_falling_bodies`, EVERY tick,
+    /// not maintained incrementally. `true` = the cell currently belongs to some
+    /// active body; `step_cell_solid`/`step_cell_liquid` must check this and skip
+    /// such a cell (see the comment in `simulation::falling_body`).
     falling_body_mask: Vec<bool>,
 
-    // ── Faza 2: RotatingBody (swobodna rotacja, NIGDY nie wraca do grid.material) ──
+    // ── Phase 2: RotatingBody (free rotation, NEVER goes back to grid.material) ──
     rotating_bodies: Vec<RotatingBody>,
-    /// Jak `falling_body_mask`, ale dla `RotatingBody`. UWAGA (ograniczenie
-    /// zakresu tego przejścia — patrz `simulation::rotating_body`): gaszone
-    /// tylko przez `step_cell_solid`/`step_cell_liquid`, NIE przez solver
-    /// ciśnienia/dyfuzję ciepła/gazu — te wciąż traktują komórki zajęte
-    /// przez obracającą się bryłę jak zwykłe puste powietrze. Świadomie
-    /// zostawione jako known-limitation, nie przeoczenie.
+    /// Like `falling_body_mask`, but for `RotatingBody`. NOTE (a scope limitation of
+    /// this pass, see `simulation::rotating_body`): honoured only by
+    /// `step_cell_solid`/`step_cell_liquid`, NOT by the pressure solver/heat/gas
+    /// diffusion, which still treat cells occupied by a rotating body as ordinary
+    /// empty air. Deliberately left as a known limitation, not an oversight.
     rotating_body_mask: Vec<bool>,
 
-    // ── Więzy między bryłami ───────────────────────────────────────────
+    // ── Constraints between bodies ─────────────────────────────────────
     joints: Vec<Joint>,
-    /// Ułamek zajęcia komórki przez bryły (0..1, rasteryzacja z nadpróbkowaniem).
+    /// Fraction of the cell occupied by bodies (0..1, rasterisation with supersampling).
     body_fraction: Vec<f32>,
-    /// Objętość otwarta, którą gaz komórki zajmuje po ostatnim kroku gazu
-    /// (φ sprzed ruchu brył w tym ticku). Ruch bryły zmienia geometrię (φ),
-    /// a różnica φ − φ_prev wchodzi do równania ciśnienia jako źródło
-    /// dywergencji — sprężanie rozkłada solver, a nie lokalne skoki.
+    /// Open volume the cell's gas occupies after the last gas step (φ before the
+    /// bodies moved this tick). A body's motion changes the geometry (φ), and the
+    /// difference φ − φ_prev enters the pressure equation as a divergence source;
+    /// the solver distributes the compression, not local jumps.
     phi_prev: Vec<f32>,
-    /// Nadpisanie limitów podkroków brył (maks. podkroków, maks. przesunięcie
-    /// powierzchni na podkrok [komórki]) — do pomiarów wierności.
+    /// Override of the body substep limits (max substeps, max surface displacement
+    /// per substep [cells]), for fidelity measurements.
     pub(crate) substep_override: Option<(usize, f32)>,
-    /// Przewodzenie następnego podkroku policzone już zaraz po transporcie
-    /// (w `step_pressure`, na karcie albo na CPU).
+    /// Conduction of the next substep already computed right after transport (in
+    /// `step_pressure`, on the card or on the CPU).
     pub(crate) heat_done_ahead: bool,
-    /// `step_pressure` może policzyć przewodzenie następnego podkroku.
+    /// `step_pressure` may compute the next substep's conduction.
     pub(crate) heat_ahead_allowed: bool,
-    /// Komórki, którym ostatnie `body_temps_to_grid` wpisało T bryły.
+    /// Cells into which the last `body_temps_to_grid` wrote a body's T.
     pub(crate) body_temp_cells: Vec<usize>,
-    /// Ciśnienie cieczy sprowadzone do y = 0 dla zbiornika komórki (p =
-    /// liquid_ref + ρ·g·y) i ciśnienie gazu nad nim; NaN — nieznane.
-    /// Przejściowe (co tick w `step_liquid_pressure_flow`).
+    /// Liquid pressure reduced to y = 0 for the cell's reservoir (p = liquid_ref +
+    /// ρ·g·y) and the gas pressure above it; NaN: unknown. Transient (every tick in
+    /// `step_liquid_pressure_flow`).
     liquid_ref: Vec<f32>,
     liquid_gas_p: Vec<f32>,
-    /// Dla każdej bryły: (p_ref, gęstość, p gazu) cieczy, w której jest
-    /// zanurzona (NaN/0 — nie dotyka cieczy). Przejściowe.
+    /// For each body: (p_ref, density, gas p) of the liquid it is submerged in
+    /// (NaN/0: does not touch liquid). Transient.
     body_liquid: Vec<(f32, f32, f32)>,
-    /// Ciśnienie małych kieszeni gazu zamkniętych cieczą przy mokrych
-    /// bryłach, używane w siłach na bryły (NaN — zwykły gaz). Przejściowe.
+    /// Pressure of small gas pockets enclosed by liquid next to wet bodies, used in
+    /// the forces on bodies (NaN: ordinary gas). Transient.
     bubble_p: Vec<f32>,
-    /// Ile razy strażnik naprawił wartości niefizyczne (NaN/∞) — diagnostyka.
+    /// How many times the guard repaired non-physical values (NaN/∞), diagnostics.
     pub(crate) nan_repairs: u64,
-    /// Audyt bilansu gazu per etap ticku (diagnostyka; `None` — wyłączony).
+    /// Gas ledger audit per tick stage (diagnostics; `None`: off).
     pub(crate) audit: Option<Box<ledger::StageAudit>>,
-    /// Co jest za brzegiem świata (ustawienie sceny).
+    /// What lies beyond the world boundary (a scene setting).
     pub(crate) world_boundary: WorldBoundary,
-    /// Bryła o największym udziale w komórce (−1 = brak).
+    /// Body with the largest share in the cell (−1 = none).
     body_owner: Vec<i16>,
-    /// Komórki zajęte w ostatniej rasteryzacji (do szybkiego czyszczenia).
+    /// Cells occupied in the last rasterisation (for fast clearing).
     body_cells_touched: Vec<usize>,
 }
 
-/// Brzeg świata: otwarta atmosfera (gaz i ciepło wymieniane z nieskończonym
-/// otoczeniem o ciśnieniu i temperaturze otoczenia) albo szczelna ściana —
-/// wtedy ilość gazu w świecie zmieniają tylko gracz, reakcje i przemiany faz.
+/// World boundary: open atmosphere (gas and heat exchanged with infinite
+/// surroundings at ambient pressure and temperature) or a sealed wall, in which
+/// case only the player, reactions and phase changes change the amount of gas in
+/// the world.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum WorldBoundary {
     #[default]
@@ -209,9 +205,9 @@ pub enum WorldBoundary {
     Sealed,
 }
 
-/// Czas [ns] etapów `Grid::step` (profilowanie): przed podkrokami,
-/// snapshot/próżnia, ciepło, gaz, bryły, automatyka+zawory, sanitize,
-/// promieniowanie/fazy/zniszczenia, ciecz, reszta.
+/// Time [ns] of `Grid::step` stages (profiling): before the substeps,
+/// snapshot/vacuum, heat, gas, bodies, automation+valves, sanitize,
+/// radiation/phases/destruction, liquid, rest.
 pub(crate) static TICK_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 impl Grid {
@@ -223,7 +219,7 @@ impl Grid {
             height,
             chunks_x,
             chunks_y,
-            // Wszystko aktywne na starcie — patrz komentarz przy polu chunk_active.
+            // Everything active at the start; see the comment at the chunk_active field.
             chunk_active: vec![true; chunks_x * chunks_y],
             process_chunks: vec![true; chunks_x * chunks_y],
             process_mask: vec![true; width * height],
@@ -298,9 +294,9 @@ impl Grid {
     }
 
     // ---------------------------------------------------------------
-    // Krok 9: dirty-chunk tracking — publiczne API dla main.rs (pętla gry)
-    // + wewnętrzne "wake" wołane przez każdą metodę, która modyfikuje stan
-    // gridu spoza gated pipeline'u (malowanie gracza, siłowniki automatyki).
+    // Step 9: dirty-chunk tracking, the public API for main.rs (game loop)
+    // + internal "wake" called by every method that modifies the grid state
+    // outside the gated pipeline (player painting, automation actuators).
     // ---------------------------------------------------------------
 
     #[inline]
@@ -308,8 +304,8 @@ impl Grid {
         (y / CHUNK_SIZE) * self.chunks_x + (x / CHUNK_SIZE)
     }
 
-    /// Budzi chunk zawierający (x,y). Bezpieczne dla współrzędnych poza
-    /// siatką (no-op).
+    /// Wakes the chunk containing (x,y). Safe for coordinates outside the grid
+    /// (no-op).
     pub fn wake_cell(&mut self, x: usize, y: usize) {
         if x < self.width && y < self.height {
             let c = self.chunk_of(x, y);
@@ -317,10 +313,9 @@ impl Grid {
         }
     }
 
-    /// Budzi wszystkie chunki nachodzące na prostokąt [x0..=x1]×[y0..=y1]
-    /// (współrzędne mogą być poza siatką/ujemne — przycinane). Używane przy
-    /// interakcjach gracza obejmujących obszar (fala uderzeniowa), żeby nie
-    /// wołać wake_cell per-komórka.
+    /// Wakes all chunks overlapping the rectangle [x0..=x1]×[y0..=y1] (coordinates
+    /// may be outside the grid/negative: clipped). Used for player interactions
+    /// covering an area (shock wave), so as not to call wake_cell per cell.
     pub fn wake_rect(&mut self, x0: isize, y0: isize, x1: isize, y1: isize) {
         let (x0, x1) = (x0.min(x1), x0.max(x1));
         let (y0, y1) = (y0.min(y1), y0.max(y1));
@@ -340,11 +335,11 @@ impl Grid {
         }
     }
 
-    /// Czy komórka `i` ma jeszcze "energię do rozładowania" i powinna
-    /// utrzymywać swój chunk aktywnym. Sprawdza dokładnie te same warunki
-    /// ruchu co step_cell_liquid/step_cell_solid (spadek pionowy, skos, u
-    /// cieczy też rozlewanie boczne) — więc w pełni osiadły stos piasku czy
-    /// płaska powierzchnia wody poprawnie usypia.
+    /// Whether cell `i` still has "energy to discharge" and should keep its chunk
+    /// active. Checks exactly the same motion conditions as
+    /// step_cell_liquid/step_cell_solid (vertical fall, diagonal, and for liquids
+    /// also sideways spreading), so a fully settled pile of sand or a flat water
+    /// surface correctly goes to sleep.
     fn cell_has_fall_potential(&self, x: usize, y: usize, m: Material) -> bool {
         let (xi, yi) = (x as isize, y as isize);
         let is_liquid = crate::materials::is_liquid(m);
@@ -357,35 +352,33 @@ impl Grid {
             .any(|&(dx, dy)| Self::can_displace(m, self.material_i(xi + dx, yi + dy)))
     }
 
-    /// Czy komórka `i` jest "aktywna" (ma coś, co jeszcze się zmienia) — użyte
-    /// przez `end_tick` do zdecydowania, czy jej chunk zostaje przy życiu na
-    /// następny tick. Celowo konserwatywne (łatwo popełnić błąd usypiając za
-    /// wcześnie, trudno zauważyć błąd usypiając za późno).
+    /// Whether cell `i` is "active" (has something still changing), used by
+    /// `end_tick` to decide whether its chunk stays alive for the next tick.
+    /// Deliberately conservative (it is easy to err by sleeping too early, hard to
+    /// notice an error by sleeping too late).
     fn cell_is_active(&self, i: usize) -> bool {
-        // VEL_EPS podniesiony z 0.01 → 0.1 m/s (Faza 0, profiling): przy
-        // 0.01 nawet znikomy, wizualnie niedostrzegalny prąd powrotny
-        // konwekcji trzymał ~86% mapy "aktywnej" bez końca przy zwykłym,
-        // pojedynczym ognisku (zmierzone: 98494/98550 aktywnych komórek
-        // było aktywnych WYŁĄCZNIE z powodu prędkości, nie temperatury/
-        // ciśnienia/tlenu/dymu) — solver ciśnienia nigdy realnie nie usypiał.
-        // 0.1 m/s to nadal bardzo wolny ruch (rząd delikatnego oddechu, dużo
-        // poniżej najlżejszego powiewu ~1 m/s) i w tym samym pomiarze NIE
-        // zaczyna jeszcze maskować realnych zjawisk ciśnieniowych (histogram
-        // przyczyn aktywności: pressure=58 przy tym progu, vs. pressure=1910
-        // przy 0.2 — 0.2 zaczynało już zamrażać coś, co wygląda na
-        // prawdziwe fale ciśnienia, więc świadomie NIE wybrano najbardziej
-        // agresywnej wartości z pomiaru). Efekt na scenie zbliżonej do
-        // rozgrywki (dwa małe ogniska): 86%→39% aktywnych chunków,
-        // 82.6ms→53.1ms/tick. Jeśli w praktyce okaże się zbyt agresywne
-        // (widoczne "zamarzanie" dalekiego zasięgu smug dymu/ciepła),
-        // pierwsza rzecz do przykręcenia z powrotem w dół.
+        // VEL_EPS raised from 0.01 → 0.1 m/s (Phase 0, profiling): at 0.01 even a
+        // negligible, visually imperceptible convective return current kept ~86% of the
+        // map "active" forever with an ordinary single fire (measured: 98494/98550
+        // active cells were active SOLELY because of velocity, not
+        // temperature/pressure/oxygen/smoke), so the pressure solver never really went
+        // to sleep. 0.1 m/s is still very slow motion (on the order of gentle
+        // breathing, far below the lightest breeze of ~1 m/s), and in the same
+        // measurement it does NOT yet start masking real pressure phenomena (histogram
+        // of activity causes: pressure=58 at this threshold vs. pressure=1910 at 0.2;
+        // 0.2 was already starting to freeze what looks like real pressure waves, so
+        // the most aggressive value from the measurement was deliberately NOT chosen).
+        // Effect on a gameplay-like scene (two small fires): 86%→39% active chunks,
+        // 82.6ms→53.1ms/tick. If in practice it turns out too aggressive (visible
+        // "freezing" of long-range smoke/heat trails), it is the first thing to turn
+        // back down.
         const VEL_EPS: f32 = 0.3;
         const TEMP_EPS: f32 = 0.25;
         const PRESSURE_EPS: f32 = 1.0;
-        /// Gęstość gatunku spoza powietrza, powyżej której gaz uznajemy za
-        /// "jeszcze mieszający się" [kg/m³].
+        /// Density of a non-air species above which the gas counts as "still mixing"
+        /// [kg/m³].
         const FOREIGN_SPECIES_EPS: f32 = 1e-4;
-        /// Odchylenie udziału masowego O₂ od składu powietrza.
+        /// Deviation of the O₂ mass fraction from the air composition.
         const O2_FRACTION_EPS: f64 = 1e-4;
         let (x, y) = (i % self.width, i / self.width);
         let face_max = self.face_u[self.u_idx(x, y)]
@@ -404,12 +397,11 @@ impl Grid {
         }
         let m = self.material[i];
         if properties(m).is_gas {
-            // Ruch wymusza tylko RÓŻNICA ciśnień między sąsiadami (ponad
-            // hydrostatyczną), nie stałe przesunięcie poziomu — spoczywający
-            // gaz w szczelnym zbiorniku albo płaska "górka" ciśnienia daleko
-            // od silnika nie wymaga liczenia. PRESSURE_EPS ≈ różnica, która
-            // przez jeden tick rozpędziłaby powietrze o ~VEL_EPS:
-            // Δp = VEL_EPS·ρ·Δx/Δt ≈ 0,3·1,2·0,05·60 ≈ 1 Pa.
+            // Motion is forced only by a pressure DIFFERENCE between neighbours (above
+            // hydrostatic), not by a constant shift of the level; gas resting in a sealed
+            // tank or a flat pressure "hill" far from the engine needs no computing.
+            // PRESSURE_EPS ≈ the difference that would accelerate air by ~VEL_EPS in one
+            // tick: Δp = VEL_EPS·ρ·Δx/Δt ≈ 0.3·1.2·0.05·60 ≈ 1 Pa.
             let dev = self.pressure[i] - self.ambient_pressure_row(y as isize) as f32;
             let (w, h) = (self.width, self.height);
             let neighbours = [
@@ -428,8 +420,8 @@ impl Grid {
                 }
             }
             let g = &self.gas[i];
-            // Wszystko poza N₂/O₂ (produkty, opary, sadza, mgła) jeszcze
-            // się miesza/opada.
+            // Everything except N₂/O₂ (products, vapours, soot, mist) is still
+            // mixing/settling.
             if g[Species::H2O as usize..].iter().any(|&r| r > FOREIGN_SPECIES_EPS) {
                 return true;
             }
@@ -440,11 +432,10 @@ impl Grid {
         if self.heat_release[i] > 0.0 || self.ignition_progress[i] > 0.0 {
             return true;
         }
-        // Pompa sama w sobie nigdy nie ma odchylonej temperatury/prędkości
-        // (to jej SĄSIEDZI dostają wstrzykiwaną prędkość) — bez tego
-        // wyjątku jej chunk usnąłby, step_pumps przestałby się wykonywać
-        // dla niej, i pompa "wyłączyłaby się" na stałe mimo ustawionego
-        // kierunku pracy.
+        // A pump itself never has a deviating temperature/velocity (its NEIGHBOURS get
+        // the injected velocity); without this exception its chunk would fall asleep,
+        // step_pumps would stop running for it, and the pump would "switch off"
+        // permanently despite its set working direction.
         if m == Material::Pump {
             return true;
         }
@@ -454,10 +445,10 @@ impl Grid {
         false
     }
 
-    /// Wołane RAZ na początku ticku (przed pipeline'em step_*), tylko przez
-    /// pętlę gry w main.rs. Rozszerza `chunk_active` (stan sprzed ticku) o
-    /// 1-chunkowe halo i zapisuje wynik jako `process_mask`, którego
-    /// odpytują wszystkie zoptymalizowane pętle fizyki poniżej.
+    /// Called ONCE at the start of a tick (before the step_* pipeline), only by the
+    /// game loop in main.rs. Expands `chunk_active` (the state before the tick) by a
+    /// 1-chunk halo and stores the result as `process_mask`, which all the optimised
+    /// physics loops below query.
     pub fn begin_tick(&mut self) {
         let (cx_n, cy_n) = (self.chunks_x, self.chunks_y);
         let mut process = vec![false; cx_n * cy_n];
@@ -485,12 +476,11 @@ impl Grid {
         self.process_chunks = process;
     }
 
-    /// Wołane RAZ na końcu ticku (po całym pipeline'ie step_*), tylko przez
-    /// pętlę gry. Dla każdego przetworzonego w tym ticku chunka sprawdza, czy
-    /// wciąż ma "aktywną" komórkę (patrz `cell_is_active`) i na tej
-    /// podstawie ustawia `chunk_active` na następny tick. Chunki spoza
-    /// tegorocznego zbioru zostają bez zmian (nic nie mogło ich dotknąć,
-    /// skoro nie były przetwarzane).
+    /// Called ONCE at the end of a tick (after the whole step_* pipeline), only by
+    /// the game loop. For each chunk processed this tick it checks whether it still
+    /// has an "active" cell (see `cell_is_active`) and sets `chunk_active` for the
+    /// next tick accordingly. Chunks outside this tick's set stay unchanged (nothing
+    /// could have touched them, since they were not processed).
     pub fn end_tick(&mut self) {
         let cx_n = self.chunks_x;
         for cy in 0..self.chunks_y {
@@ -518,13 +508,12 @@ impl Grid {
         }
     }
 
-    /// Pełny tick symulacji (kolejność kroków jak w grze).
+    /// A full simulation tick (step order as in the game).
     ///
-    /// Gdy bryły poruszają się szybko, tick jest dzielony na podkroki tak,
-    /// żeby żadna powierzchnia bryły nie przesunęła się o więcej niż pół
-    /// komórki na jeden krok gazu (tłok silnika przy 150 obr/min to ~3
-    /// komórki na tick) — w każdym podkroku ciepło/spalanie, gaz, bryły i
-    /// automatyka (rozdzielczość czasowa zaworów i iskry też rośnie).
+    /// When bodies move fast, the tick is split into substeps so that no body
+    /// surface moves by more than half a cell per gas step (an engine piston at
+    /// 150 rpm is ~3 cells per tick); each substep has heat/combustion, gas, bodies
+    /// and automation (the time resolution of valves and sparks also grows).
     pub fn step(&mut self, dt: f32) {
         let mut t = std::time::Instant::now();
         let mut lap = |k: usize| {
@@ -536,7 +525,7 @@ impl Grid {
         let h = dt / n as f32;
         self.begin_tick();
         if !self.rotating_bodies.is_empty() && self.material.iter().any(|&m| is_liquid(m)) {
-            // Hydrostatyka cieczy dla sił na bryły od pierwszego podkroku.
+            // Liquid hydrostatics for the forces on bodies from the first substep.
             self.refresh_liquid_refs();
         }
         self.sim_time_s += dt as f64;
@@ -550,18 +539,18 @@ impl Grid {
             self.audit_stage(Stage::Vacuum);
             let before = self.body_snapshots();
             lap(1);
-            // Przewodzenie w każdym podkroku: raz na tick (z pełnym Δt)
-            // psuło zapłon rzędowej czwórki (accept_inline4_runs). Zwykle
-            // policzone już zaraz po transporcie poprzedniego podkroku
-            // (`heat_done_ahead`; bez kroku gazu — tutaj).
+            // Conduction in every substep: once per tick (with the full Δt) broke the
+            // ignition of the inline four (accept_inline4_runs). Usually already computed
+            // right after the previous substep's transport (`heat_done_ahead`; without a
+            // gas step, here).
             if !std::mem::take(&mut self.heat_done_ahead) {
                 self.step_heat_conduction(h);
             }
             self.step_all_combustion(h);
             self.audit_stage(Stage::Combustion);
             lap(2);
-            // Przewodzenie następnego podkroku zaraz po transporcie — nie w
-            // ostatnim (stan nie przechodzi przez granicę ticku: zapis sceny).
+            // Conduction of the next substep right after transport, but not in the last one
+            // (the state does not cross the tick boundary: scene saving).
             self.heat_ahead_allowed = sub + 1 < n;
             self.step_pressure(h);
             self.heat_ahead_allowed = false;
@@ -588,8 +577,8 @@ impl Grid {
         for _ in 0..3 {
             self.step_gravity_liquid();
         }
-        // Naczynia połączone i przepływ od różnicy ciśnień gazu (dawne
-        // wyrównywanie samą grawitacją walczyło z ciśnieniem gazu).
+        // Communicating vessels and flow from the gas pressure difference (the old
+        // levelling by gravity alone fought against the gas pressure).
         self.step_liquid_pressure_flow();
         self.audit_stage(Stage::Liquid);
         lap(8);
@@ -600,22 +589,22 @@ impl Grid {
         lap(9);
     }
 
-    /// Liczba podkroków ticku wynikająca z najszybszej powierzchni bryły.
-    /// (Rasteryzacja brył jest gładka — `RotatingBody::inside_smooth` — więc
-    /// ruch styczny brzegu prawie nie zmienia zajęcia komórek.)
-    /// Liczba podkroków ticku: powierzchnia bryły ma przesunąć się wzdłuż
-    /// normalnej o ≤ 0,5 komórki na podkrok. Liczy się tylko składowa
-    /// normalna (ona wypycha gaz) — obracająca się tarcza prawie nie zmienia
-    /// zajęcia komórek. Normalne wygładzone po sąsiednich punktach brzegu
-    /// (promień ~2 komórek), żeby schodki rastra nie udawały ruchomych ścianek.
+    /// Number of tick substeps resulting from the fastest body surface.
+    /// (Body rasterisation is smooth, `RotatingBody::inside_smooth`, so tangential
+    /// motion of the edge barely changes cell occupancy.)
+    /// Number of tick substeps: a body surface should move along its normal by
+    /// ≤ 0.5 cell per substep. Only the normal component counts (it pushes gas); a
+    /// rotating disc barely changes cell occupancy. Normals smoothed over
+    /// neighbouring edge points (radius ~2 cells), so raster stairs do not pretend
+    /// to be moving walls.
     pub(crate) fn body_substeps_needed(&self, dt: f32) -> usize {
-        // Limit podkroków (SBX_MAX_SUBSTEPS — do eksperymentów).
+        // Substep limit (SBX_MAX_SUBSTEPS, for experiments).
         static MAX_OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let mut max_substeps = MAX_OVERRIDE.get_or_init(|| std::env::var("SBX_MAX_SUBSTEPS").ok().and_then(|v| v.parse().ok())).unwrap_or(8);
-        /// Limit dla brył bez kolizji: przy zbyt dużym kroku zamiatanie
-        /// komórek przy ścianie rozsadza gaz (NaN w całym świecie).
+        /// Limit for bodies without collision: with too large a step, sweeping the cells
+        /// at the wall blows the gas apart (NaN in the whole world).
         const MAX_SUBSTEPS_SLIDING: usize = 32;
-        /// Maks. przesunięcie powierzchni (wzdłuż normalnej) na podkrok [komórki].
+        /// Max surface displacement (along the normal) per substep [cells].
         const BODY_MAX_SHIFT_CELLS: f32 = 0.5;
         let mut max_shift = BODY_MAX_SHIFT_CELLS;
         if let Some((n, sh)) = self.substep_override {
@@ -623,9 +612,9 @@ impl Grid {
             max_shift = sh;
         }
         let cs = heat::CELL_SIZE_M;
-        // Przewidywana prędkość kątowa i liniowa: silnik może w tym ticku
-        // rozpędzić bryłę od zera do swojej prędkości, a przekładnie i listwy
-        // przenoszą ją dalej — podkroki muszą to uwzględnić z góry.
+        // Predicted angular and linear velocity: a motor can accelerate a body from
+        // zero to its speed this tick, and gears and racks pass it on; the substeps
+        // must account for that in advance.
         let nb = self.rotating_bodies.len();
         let mut w_pred: Vec<f32> = self.rotating_bodies.iter().map(|b| b.angular_vel.abs()).collect();
         let mut v_pred: Vec<f32> = vec![0.0; nb];
@@ -669,9 +658,9 @@ impl Grid {
                 let (vx, vy) = (b.vel_x - w_eff * ry, b.vel_y + w_eff * rx);
                 v_max = v_max.max((vx * wnx + vy * wny).abs());
                 if b.no_collide {
-                    // Bryła bez kolizji ślizga się ciasno po ścianie (wirnik
-                    // Wankla): jej ostre krawędzie zamiatają komórki przy
-                    // ścianie także ruchem stycznym — liczy się pełna prędkość.
+                    // A body without collision slides tightly along a wall (a Wankel rotor): its
+                    // sharp edges sweep the cells at the wall also with tangential motion, so the
+                    // full velocity counts.
                     v_slide = v_slide.max((vx * vx + vy * vy).sqrt());
                 }
             }
@@ -680,16 +669,15 @@ impl Grid {
         n(v_max).clamp(1, max_substeps).max(n(v_slide).min(MAX_SUBSTEPS_SLIDING))
     }
 
-    /// Diagnostyka dla pętli gry: (liczba aktywnych chunków, liczba
-    /// wszystkich chunków). Przydatne do wyświetlenia w UI/konsoli, żeby
-    /// widzieć, jak bardzo dirty-chunk tracking realnie odciąża silnik przy
-    /// konkretnej scenie gracza.
+    /// Diagnostics for the game loop: (number of active chunks, total number of
+    /// chunks). Useful to show in the UI/console, to see how much dirty-chunk
+    /// tracking really relieves the engine in a specific player scene.
     pub fn world_boundary(&self) -> WorldBoundary {
         self.world_boundary
     }
 
-    /// Zmienia brzeg świata (ustawienie sceny); budzi cały świat, żeby gaz
-    /// przy brzegu od razu poczuł nowy warunek.
+    /// Changes the world boundary (a scene setting); wakes the whole world so the gas
+    /// at the boundary feels the new condition right away.
     pub fn set_world_boundary(&mut self, boundary: WorldBoundary) {
         if self.world_boundary != boundary {
             self.world_boundary = boundary;
@@ -697,7 +685,7 @@ impl Grid {
         }
     }
 
-    /// Podłącza (albo odłącza) solver ciśnienia na GPU.
+    /// Attaches (or detaches) the GPU pressure solver.
     pub fn set_gpu_solver(&mut self, gpu: Option<Box<crate::simulation::gpu_fluid::GpuFluid>>) {
         self.gpu = gpu;
     }
@@ -718,7 +706,7 @@ impl Grid {
         self.material[self.idx(x, y)]
     }
 
-    #[allow(dead_code)] // API danych — użyte w testach, docelowo też pod czujniki (krok 8)
+    #[allow(dead_code)] // data API: used in tests, eventually also for sensors (step 8)
     pub fn temperature_at(&self, x: usize, y: usize) -> f32 {
         self.temperature[self.idx(x, y)]
     }
@@ -734,7 +722,7 @@ impl Grid {
         g[Species::CO2 as usize] + g[Species::Soot as usize]
     }
 
-    /// Gęstość cząstkowa gatunku w komórce [kg/m³].
+    /// Partial density of a species in a cell [kg/m³].
     #[allow(dead_code)]
     pub fn species_at(&self, x: usize, y: usize, s: Species) -> f32 {
         self.gas[self.idx(x, y)][s as usize]
@@ -757,8 +745,8 @@ impl Grid {
 
     #[allow(dead_code)]
     pub fn pressure_at(&self, x: usize, y: usize) -> f32 {
-        // Nadciśnienie względem hydrostatycznego otoczenia w tym wierszu
-        // (różnica liczona w f64 — wartości bezwzględne ~1e5 Pa).
+        // Overpressure relative to the hydrostatic ambient in this row (difference
+        // computed in f64: absolute values are ~1e5 Pa).
         let i = self.idx(x, y);
         let p = if properties(self.material[i]).is_gas {
             self.cell_gas_pressure(i)
@@ -768,8 +756,8 @@ impl Grid {
         (p - self.ambient_pressure_row(y as isize)) as f32
     }
 
-    /// Ciśnienie bezwzględne [Pa]: dla gazu z równania stanu, dla cieczy/
-    /// ciał stałych — ciśnienie gazu nad nimi (nagłowie).
+    /// Absolute pressure [Pa]: for gas from the equation of state, for
+    /// liquids/solids the gas pressure above them (the head).
     pub fn absolute_pressure_at(&self, x: usize, y: usize) -> f32 {
         let i = self.idx(x, y);
         if properties(self.material[i]).is_gas {
@@ -779,13 +767,13 @@ impl Grid {
         }
     }
 
-    /// Zmiana globalnych parametrów solvera w locie (spec. sekcja 5: "zmienialne
-    /// z poziomu configu/UI"). Dolne klamry chronią przed fizycznie bez sensu
-    /// wartościami (zerowe/ujemne ciśnienie bezwzględne, ujemna grawitacja).
+    /// Change of the global solver parameters on the fly (spec section 5:
+    /// "changeable from the config/UI"). Lower clamps guard against physically
+    /// meaningless values (zero/negative absolute pressure, negative gravity).
     pub fn set_ambient_pressure(&mut self, pa: f32) {
         self.ambient_pressure_pa = pa.max(100.0);
         self.rebuild_ambient_profile();
-        // Krawędzie świata (atmosfera) się zmieniły — budzimy brzeg.
+        // The world edges (atmosphere) changed: we wake the boundary.
         let (w, h) = (self.width as isize, self.height as isize);
         self.wake_rect(0, 0, w - 1, 0);
         self.wake_rect(0, h - 1, w - 1, h - 1);
@@ -804,9 +792,9 @@ impl Grid {
         self.set_cell_face_velocity(x, y, vx, vy);
     }
 
-    /// Czy chunk zawierający (x, y) jest aktywny NA NASTĘPNY tick (stan
-    /// `chunk_active` ustawiony przez ostatnie `end_tick`) — do testowania
-    /// usypiania/wybudzania konkretnego obszaru bez zgadywania progów.
+    /// Whether the chunk containing (x, y) is active FOR THE NEXT tick (the
+    /// `chunk_active` state set by the last `end_tick`), for testing the sleeping/
+    /// waking of a specific area without guessing thresholds.
     #[cfg(test)]
     fn chunk_active_at_for_test(&self, x: usize, y: usize) -> bool {
         let cx = x / CHUNK_SIZE;
@@ -814,7 +802,7 @@ impl Grid {
         self.chunk_active[cy * self.chunks_x + cx]
     }
 
-    /// Dywergencja prędkości ścianek komórki [1/s].
+    /// Divergence of the cell's face velocities [1/s].
     #[cfg(test)]
     fn measure_divergence_for_test(&self, x: usize, y: usize) -> f32 {
         let dx = heat::CELL_SIZE_M;
@@ -824,20 +812,20 @@ impl Grid {
             / dx
     }
 
-    /// Ustawia materiał komórki i resetuje wszystkie pola do stanu spójnego z
-    /// nowym materiałem — stawianie nowego materiału to inna "cząstka", nie
-    /// powinna dziedziczyć żaru/paliwa/tlenu tego, co tu wcześniej było.
+    /// Sets a cell's material and resets all fields to a state consistent with the
+    /// new material: placing a new material is a different "particle", it should not
+    /// inherit the glow/fuel/oxygen of what was here before.
     pub fn set_material(&mut self, x: usize, y: usize, m: Material) {
         self.wake_cell(x, y);
         let i = self.idx(x, y);
         self.material[i] = m;
         self.temperature[i] = match m {
-            Material::Ice => 273.0,              // lód zawsze zaczyna zimny
-            Material::LiquidNitrogen => 77.0,    // LN2 zawsze zaczyna ultra-zimny
+            Material::Ice => 273.0,              // ice always starts cold
+            Material::LiquidNitrogen => 77.0,    // LN2 always starts ultra-cold
             _ => AMBIENT_TEMPERATURE,
         };
-        // fuel_fraction: paliwo stałe — pozostały ułamek paliwa; ciecz —
-        // wypełnienie komórki (1 = pełna).
+        // fuel_fraction: solid fuel: the remaining fuel fraction; liquid: the cell fill
+        // (1 = full).
         self.fuel_fraction[i] = if properties(m).flammable || is_liquid(m) { 1.0 } else { 0.0 };
         self.latent_energy_buffer[i] = 0.0;
         self.ignition_progress[i] = 0.0;
@@ -846,10 +834,9 @@ impl Grid {
             Material::Water => composition::pure(SubstanceId::Water),
             _ => EMPTY_COMPOSITION,
         };
-        // Gaz: nowa komórka gazowa dostaje gaz o ciśnieniu otoczenia w tym
-        // wierszu (powietrze, a dla pary — czystą parę wodną), zamknięty zawór
-        // — kieszeń powietrza (otwarcie ją odsłania); inny nie-gaz nie niesie
-        // gazu.
+        // Gas: a new gas cell gets gas at this row's ambient pressure (air, and for
+        // steam pure water vapour); a closed valve gets an air pocket (opening uncovers
+        // it); any other non-gas carries no gas.
         let p_amb = self.ambient_pressure_row(y as isize);
         let t = self.temperature[i] as f64;
         let holds_air = properties(m).is_gas || matches!(m, Material::Valve | Material::CheckValve);
@@ -858,15 +845,15 @@ impl Grid {
         self.pressure_peak[i] = self.pressure[i];
         self.pressure_solved[i] = self.pressure[i];
         if !properties(m).is_gas {
-            // Nowa przeszkoda: zerujemy prędkości ścianek komórki.
+            // A new obstacle: we zero the cell's face velocities.
             self.set_cell_face_velocity(x, y, 0.0, 0.0);
         }
     }
 
-    /// Stawia ciecz o zadanym, dowolnym składzie (krok 7) — np. zacier do
-    /// bimbrownicy (mieszanina wody i etanolu). `paint_circle` zawsze stawia
-    /// CZYSTĄ wodę; to osobna metoda, żeby nie przeciążać najczęstszego,
-    /// prostego przypadku opcjonalnym parametrem składu.
+    /// Places liquid with a given, arbitrary composition (step 7), e.g. mash for a
+    /// still (a mixture of water and ethanol). `paint_circle` always places PURE
+    /// water; this is a separate method so as not to burden the most common, simple
+    /// case with an optional composition parameter.
     pub fn paint_liquid_mixture(&mut self, cx: isize, cy: isize, radius: isize, mix: Composition) {
         self.wake_rect(cx - radius, cy - radius, cx + radius, cy + radius);
         self.paint_circle(cx, cy, radius, Material::Water);
@@ -885,8 +872,8 @@ impl Grid {
         }
     }
 
-    /// Ustawia skład i temperaturę gazu w komórce gazowej (sceny startowe,
-    /// np. kocioł z parą pod ciśnieniem). `gas` — gęstości gatunków [kg/m³].
+    /// Sets the gas composition and temperature in a gas cell (starting scenes, e.g.
+    /// a boiler with pressurised steam). `gas`: species densities [kg/m³].
     pub fn set_gas_state(&mut self, x: usize, y: usize, gas: GasState, t: f32) {
         let i = self.idx(x, y);
         if !properties(self.material[i]).is_gas {
@@ -906,12 +893,12 @@ impl Grid {
         self.temperature[i] = t;
     }
 
-    /// Wprost ustawia stężenie tlenu — głównie do testów (np. symulacja
-    /// "zadymionej piwnicy" bez czekania na dyfuzję).
+    /// Sets the oxygen concentration directly, mainly for tests (e.g. simulating a
+    /// "smoky cellar" without waiting for diffusion).
     #[allow(dead_code)]
     pub fn set_oxygen(&mut self, x: usize, y: usize, o2_density: f32) {
-        // Zmienia tlen, zachowując ciśnienie: brakująca/nadmiarowa masa
-        // molowo uzupełniana azotem.
+        // Changes the oxygen while keeping the pressure: the missing/excess mass is made
+        // up molarly with nitrogen.
         self.wake_cell(x, y);
         let i = self.idx(x, y);
         let mo2 = species::props(Species::O2).molar_mass;
@@ -923,9 +910,9 @@ impl Grid {
         *n2 = (*n2 as f64 + dn2).max(0.0) as f32;
     }
 
-    /// Materiał sąsiada dla logiki ruchu grawitacyjnego: poza siatką = Wall
-    /// (świat jest zamkniętym pudełkiem). Inny warunek brzegowy niż w dyfuzji
-    /// gazów/ciepła (tam poza siatką jest otwarta atmosfera, nie kamień).
+    /// Neighbour material for the gravity motion logic: outside the grid = Wall (the
+    /// world is a closed box). A different boundary condition than in gas/heat
+    /// diffusion (there, outside the grid is open atmosphere, not stone).
     fn material_i(&self, x: isize, y: isize) -> Material {
         if x < 0 || y < 0 || x as usize >= self.width || y as usize >= self.height {
             Material::Wall
@@ -949,9 +936,9 @@ impl Grid {
         }
     }
 
-    /// "Iskra" — podnosi temperaturę w promieniu bez zmiany materiału. Jedyne
-    /// źródło zapłonu: ogień to stan energetyczny drewna w kontakcie z
-    /// powietrzem, nie osobna, stawialna substancja.
+    /// "Spark": raises the temperature within a radius without changing the material.
+    /// The only ignition source: fire is an energy state of wood in contact with air,
+    /// not a separate, placeable substance.
     pub fn heat_circle(&mut self, cx: isize, cy: isize, radius: isize, temperature: f32) {
         for dy in -radius..=radius {
             for dx in -radius..=radius {
@@ -968,7 +955,7 @@ impl Grid {
     }
 }
 
-/// Gęstość O₂ w powietrzu otoczenia przy standardowych warunkach [kg/m³].
+/// O₂ density in ambient air at standard conditions [kg/m³].
 fn ambient_o2_density() -> f32 {
     (species::air_density(pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64, AMBIENT_TEMPERATURE as f64)
         * species::AIR_MASS_FRACTION_O2) as f32

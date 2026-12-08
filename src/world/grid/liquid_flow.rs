@@ -172,7 +172,7 @@ impl Grid {
         let rho = properties(liquid).density as f64;
         let cs = heat::CELL_SIZE_M as f64;
         let g = self.gravity_m_s2 as f64;
-        // Granice: (ciecz, gaz, p_ref).
+        // Boundaries: (liquid, gas, p_ref).
         let mut sources: Vec<(usize, usize, f64)> = Vec::new();
         let mut min_ref = f64::MAX;
         let mut targets = 0usize;

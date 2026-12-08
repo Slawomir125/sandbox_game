@@ -19,7 +19,7 @@ const BLOCK_SWEEPS: u32 = 3;
 /// Levels with this many cells (or fewer) are computed together by one `mg_tail`
 /// kernel (one workgroup) instead of separate dispatches.
 const TAIL_CELLS: usize = 512;
-/// Przebiegi red-black na poziomach ogona (przed i po korekcie).
+/// Red-black passes on the tail levels (before and after the correction).
 const TAIL_SWEEPS: u32 = 4;
 const WG: u32 = 256;
 /// Coarse faces = FACE_SCALE · sum of the fine ones (matches bilinear
@@ -287,7 +287,7 @@ impl GpuPcg {
 
     /// Solves A·q ≈ r (A = level 0 operator of the hierarchy) with `iterations`
     /// MG-PCG iterations from q = 0. Returns q (length w₀·h₀).
-    #[allow(dead_code)] // wygodne API jednorazowe (testy)
+    #[allow(dead_code)] // convenient one-shot API (tests)
     pub fn solve(&mut self, levels: &[LevelView], r: &[f64], iterations: usize, coarse_scale: f32) -> Vec<f32> {
         self.set_matrix(levels, coarse_scale);
         self.solve_rhs(r, iterations)
@@ -538,7 +538,7 @@ impl GpuPcg {
         self.run_cmds(pass, &cmds);
     }
 
-    /// Wynik q do `rhs_buffer`.
+    /// Result q into `rhs_buffer`.
     pub(crate) fn encode_finish<'a>(&'a self, pass: &mut wgpu::ComputePass<'a>) {
         let m = self.matrix.as_ref().expect("set_matrix first");
         let g = ((m.n as u32).div_ceil(WG), 1);

@@ -68,7 +68,7 @@ fn walled_in_wood_never_ignites_for_lack_of_air_contact() {
     for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
         g.set_material((1 + dx) as usize, (1 + dy) as usize, Material::Wall);
     }
-    g.set_temperature(1, 1, 900.0); // dużo powyżej progu zapłonu
+    g.set_temperature(1, 1, 900.0); // well above the ignition threshold
 
     for _ in 0..600 {
         g.step_heat_and_combustion(1.0 / 60.0);
@@ -83,9 +83,9 @@ fn wood_with_open_air_access_burns_fuel_and_eventually_becomes_ash() {
     let mut g = Grid::new(5, 5);
     g.set_material(2, 2, Material::Wood);
     g.set_temperature(2, 2, 900.0);
-    // Otoczone powietrzem ze wszystkich stron. Świeży tlen dowozi solver
-    // gazu (konwekcja + dyfuzja), produkty spalania odpływają — dlatego
-    // krok gazu jest tu wołany razem ze spalaniem.
+    // Surrounded by air on all sides. The gas solver brings fresh oxygen
+    // (convection + diffusion) and carries the combustion products away, which is
+    // why the gas step is called here together with combustion.
     let mut ticks = 0u32;
     while g.material_at(2, 2) == Material::Wood && ticks < 200_000 {
         g.step_heat_and_combustion(1.0 / 60.0);
@@ -102,15 +102,14 @@ fn wood_with_open_air_access_burns_fuel_and_eventually_becomes_ash() {
 
 #[test]
 fn fire_crosses_an_air_gap_between_two_wood_blocks() {
-    // Odtwarza realny scenariusz "ogień nie chce się rozprzestrzeniać":
-    // dwa oddzielne bloki drewna (tak buduje gracz), przez pełen
-    // otagowany pipeline. Przed naprawą (zasięg promieniowania 1
-    // komórka + gaszenie po ŚREDNIEJ tlenu z sąsiednich stron) blok B
-    // nie ogrzewał się NAWET O UŁAMEK STOPNIA przez 30 000 ticków.
-    // Zapłon przy samej szczelinie: rozprzestrzenianie się płomienia PO
-    // drewnie jest realnie wolne (~1 mm/s, komórka 5 cm na ~minutę), więc
-    // testujemy sam przeskok przez 2 komórki powietrza (płomień + gorące
-    // spaliny + promieniowanie), nie przejście całej deski.
+    // Reproduces the real "the fire won't spread" scenario: two separate blocks of
+    // wood (the way a player builds), through the full gated pipeline. Before the
+    // fix (radiation range of 1 cell + extinction by the MEAN oxygen of the
+    // neighbouring sides) block B did not warm up EVEN BY A FRACTION OF A DEGREE
+    // over 30,000 ticks. Ignition right at the gap: flame spread ALONG wood is
+    // really slow (~1 mm/s, a 5 cm cell in ~a minute), so we test only the jump
+    // across 2 cells of air (flame + hot exhaust + radiation), not crossing the
+    // whole plank.
     let mut g = Grid::new(24, 10);
     for x in 0..10 { g.set_material(x, 5, Material::Wood); }
     for x in 12..15 { g.set_material(x, 5, Material::Wood); }
@@ -143,24 +142,24 @@ fn fire_crosses_an_air_gap_between_two_wood_blocks() {
 
 #[test]
 fn mixed_scene_stays_numerically_stable_no_nan_or_infinity() {
-    // Test stabilności numerycznej na realistycznej, mieszanej scenie przez
-    // pełen pipeline main.rs. NaN/nieskończoność w polu fizyki propaguje
-    // się po cichu (każde działanie z NaN daje NaN) i objawia się jako
-    // "błędy graficzne" — renderer liczy kolor z temperatury, więc NaN
-    // daje śmieci kolorystyczne zamiast crasha. Ten test łapie to u
-    // źródła, zanim zobaczy to gracz.
+    // Numerical stability test on a realistic, mixed scene through the full main.rs
+    // pipeline. NaN/infinity in a physics field propagates silently (every
+    // operation with NaN gives NaN) and shows up as "graphical glitches": the
+    // renderer computes colour from temperature, so NaN gives colour garbage
+    // instead of a crash. This test catches it at the source, before the player
+    // sees it.
     let mut g = Grid::new(64, 40);
-    // Podłoga + ściany zbiornika
+    // Floor + tank walls
     for x in 0..64 { g.set_material(x, 39, Material::Wall); }
     for y in 20..39 { g.set_material(10, y, Material::Wall); }
     for y in 20..39 { g.set_material(30, y, Material::Wall); }
-    // Woda w zbiorniku
+    // Water in the tank
     for x in 11..30 { for y in 30..39 { g.set_material(x, y, Material::Water); } }
-    // Drewniana konstrukcja + benzyna + zapłon
+    // Wooden structure + gasoline + ignition
     for x in 40..55 { g.set_material(x, 30, Material::Wood); }
     for x in 42..46 { g.set_material(x, 29, Material::Gasoline); }
     g.set_temperature(42, 29, 900.0);
-    // Piasek do opadania i fala uderzeniowa dla turbulencji
+    // Sand to fall and a shock wave for turbulence
     for x in 20..25 { g.set_material(x, 5, Material::Sand); }
     g.inject_blast(35, 20, 12, 20_000.0);
 
@@ -179,7 +178,7 @@ fn mixed_scene_stays_numerically_stable_no_nan_or_infinity() {
         g.end_tick();
     }
 
-    // Każde pole fizyki musi zostać skończoną liczbą.
+    // Every physics field must stay a finite number.
     for y in 0..40 {
         for x in 0..64 {
             let t = g.temperature_at(x, y);
@@ -197,19 +196,18 @@ fn mixed_scene_stays_numerically_stable_no_nan_or_infinity() {
 
 #[test]
 fn liquid_equalize_does_not_drain_across_a_wide_open_world() {
-    // Regresja na realny bug zgłoszony przez użytkownika: mała, płytka
-    // sadzawka na DUŻEJ, w większości otwartej mapie (jak "niebo" w
-    // prawdziwej rozgrywce) nie powinna zostać potraktowana jako "jeden
-    // wielki zbiornik" sięgający najniższego punktu całej mapy — bo
-    // technicznie puste komórki są ze sobą połączone przez otwartą
-    // przestrzeń. WAŻNE: sadzawka musi SPOCZYWAĆ na półce (nie unosić
-    // się w otwartym powietrzu) — inaczej zwykła grawitacja (nie
-    // wyrównywanie) i tak ściągnęłaby ją w dół, maskując prawdziwy wynik.
+    // Regression for a real bug reported by the user: a small, shallow pond on a
+    // LARGE, mostly open map (like the "sky" in real gameplay) should not be
+    // treated as "one big reservoir" reaching the lowest point of the whole map,
+    // just because empty cells are technically connected through open space.
+    // IMPORTANT: the pond must REST on a shelf (not float in open air); otherwise
+    // ordinary gravity (not levelling) would pull it down anyway, masking the real
+    // result.
     let mut g = Grid::new(200, 200);
-    for x in 0..200 { g.set_material(x, 199, Material::Wall); } // dno daleko w dole
-    for x in 45..60 { g.set_material(x, 12, Material::Wall); } // półka POD sadzawką
-    // Mała sadzawka wody wysoko, spoczywająca na półce, otoczona OTWARTĄ
-    // przestrzenią ze wszystkich stron poza dnem.
+    for x in 0..200 { g.set_material(x, 199, Material::Wall); } // the bottom far below
+    for x in 45..60 { g.set_material(x, 12, Material::Wall); } // shelf UNDER the pond
+    // A small pond of water high up, resting on a shelf, surrounded by OPEN space
+    // on all sides except the bottom.
     for x in 50..55 { for y in 10..12 { g.set_material(x, y, Material::Water); } }
 
     for _ in 0..300 {
@@ -220,10 +218,10 @@ fn liquid_equalize_does_not_drain_across_a_wide_open_world() {
         g.end_tick();
     }
 
-    // Sadzawka spoczywa na półce — zwykła grawitacja nie ma czego robić.
-    // Jeśli po 300 tickach woda zniknęła stąd i pojawiła się przy dnie
-    // (~187 komórek niżej), to WYŁĄCZNIE wina flood-filla traktującego
-    // całą mapę jako jeden zbiornik.
+    // The pond rests on the shelf: ordinary gravity has nothing to do. If after 300
+    // ticks the water vanished from here and appeared at the bottom (~187 cells
+    // lower), it is SOLELY the fault of a flood fill treating the whole map as one
+    // reservoir.
     let still_on_shelf = (50..55).any(|x| g.material_at(x, 10) == Material::Water || g.material_at(x, 11) == Material::Water);
     assert!(
         still_on_shelf,
@@ -233,21 +231,20 @@ fn liquid_equalize_does_not_drain_across_a_wide_open_world() {
 
 #[test]
 fn liquid_equalize_does_not_stall_partway_on_a_large_vessel() {
-    // Regresja na subtelny bug: end_tick usypiał chunk na podstawie
-    // WYŁĄCZNIE lokalnej (CA) aktywności (cell_is_active), która nic nie
-    // wie o globalnym wyrównywaniu poziomu — gęsto upakowana woda bardzo
-    // szybko wygląda "spokojnie" lokalnie (żadna komórka nie ma gdzie
-    // spaść), więc chunk usypiał, zanim step_liquid_pressure_equalize
-    // (ograniczony do MAX_TRANSFERS_PER_BODY_PER_TICK=6/tick) zdążył
-    // dokończyć wyrównanie większego zbiornika — wyrównywanie utykało w
-    // połowie na stałe. Zbiornik rozciągnięty na 3+ chunki (szeroki kanał
-    // u dołu, daleka komora docelowa) — potrzeba wielu ticków transferu.
+    // Regression for a subtle bug: end_tick put a chunk to sleep based SOLELY on
+    // local (CA) activity (cell_is_active), which knows nothing about global level
+    // equalisation. Densely packed water very quickly looks "calm" locally (no cell
+    // has anywhere to fall), so the chunk fell asleep before
+    // step_liquid_pressure_equalize (limited to MAX_TRANSFERS_PER_BODY_PER_TICK=6
+    // per tick) managed to finish levelling a larger reservoir, and levelling got
+    // permanently stuck halfway. A reservoir spanning 3+ chunks (a wide channel at
+    // the bottom, a distant target chamber) needs many ticks of transfer.
     let mut g = Grid::new(100, 20);
     for x in 0..100 { g.set_material(x, 19, Material::Wall); }
     for y in 0..15 { g.set_material(5, y, Material::Wall); }
-    for y in 3..15 { g.set_material(90, y, Material::Wall); } // przegroda nie sięga dna
+    for y in 3..15 { g.set_material(90, y, Material::Wall); } // the partition does not reach the bottom
     for y in 0..15 { g.set_material(95, y, Material::Wall); }
-    // Prawa komora (x=91..95) wypełniona wodą wysoko, daleko od lewej.
+    // Right chamber (x=91..95) filled with water high up, far from the left one.
     for x in 91..95 { for y in 4..19 { g.set_material(x, y, Material::Water); } }
 
     for _ in 0..6000 {
@@ -268,19 +265,19 @@ fn liquid_equalize_does_not_stall_partway_on_a_large_vessel() {
 
 #[test]
 fn u_tube_with_open_top_levels_out_on_a_real_sized_open_world() {
-    // Regresja na realny bug: naczynia połączone z OTWARTĄ GÓRĄ, postawione
-    // w normalnym, otwartym świecie o rozmiarze z main.rs (480x270).
-    // Poprzednia wersja flood-filla wychodziła otwartym szczytem w niebo,
-    // obejmowała całą mapę, przebijała MAX_BODY_CELLS/SPAN i nie robiła
-    // ANI JEDNEGO transferu — poziom nigdy się nie wyrównywał, mimo że ten
-    // sam układ zamknięty sufitem działał poprawnie.
+    // Regression for a real bug: communicating vessels with an OPEN TOP, placed in
+    // a normal, open world of the main.rs size (480x270). The previous flood fill
+    // version went out through the open top into the sky, covered the whole map,
+    // exceeded MAX_BODY_CELLS/SPAN and made NOT A SINGLE transfer; the level never
+    // equalised, even though the same layout closed by a ceiling worked correctly.
     let mut g = Grid::new(480, 270);
-    for x in 0..480 { g.set_material(x, 269, Material::Wall); }    // dno świata
-    for y in 178..269 { g.set_material(200, y, Material::Wall); }  // lewa ściana zewn.
-    for y in 220..262 { g.set_material(210, y, Material::Wall); }  // przegroda, NIE sięga dna
-    for y in 178..269 { g.set_material(220, y, Material::Wall); }  // prawa ściana zewn.
-    // Prawa komora pełna wody + kanał na dole wypełniony wodą (rzędy 262..268),
-    // lewa komora pusta powyżej kanału. BEZ sufitu nad żadną z komór.
+    for x in 0..480 { g.set_material(x, 269, Material::Wall); }    // world floor
+    for y in 178..269 { g.set_material(200, y, Material::Wall); }  // outer left wall
+    for y in 220..262 { g.set_material(210, y, Material::Wall); }  // partition, does NOT reach the bottom
+    for y in 178..269 { g.set_material(220, y, Material::Wall); }  // outer right wall
+    // Right chamber full of water + the channel at the bottom filled with water
+    // (rows 262..268), the left chamber empty above the channel. NO ceiling above
+    // either chamber.
     for x in 211..220 { for y in 228..269 { g.set_material(x, y, Material::Water); } }
     for x in 201..211 { for y in 262..269 { g.set_material(x, y, Material::Water); } }
 
@@ -294,7 +291,7 @@ fn u_tube_with_open_top_levels_out_on_a_real_sized_open_world() {
     let left: usize = (201..210).map(|x| (178..269).filter(|&y| g.material_at(x, y) == Material::Water).count()).sum();
     let right: usize = (211..220).map(|x| (178..269).filter(|&y| g.material_at(x, y) == Material::Water).count()).sum();
     assert!(left > 0, "woda nie weszła do lewej komory mimo otwartej góry");
-    // Poziomy powinny być zbliżone — dopuszczamy margines na trwający transfer.
+    // The levels should be close; we allow a margin for an ongoing transfer.
     let diff = left.abs_diff(right);
     assert!(
         diff * 5 < left + right,
@@ -304,19 +301,19 @@ fn u_tube_with_open_top_levels_out_on_a_real_sized_open_world() {
 
 #[test]
 fn u_tube_water_rises_in_the_empty_chamber_to_match_the_full_one() {
-    // Odtwarza scenariusz ze screenshotu: dwie komory (lewa pusta, prawa
-    // pełna wody) połączone kanałem u dołu, jak rura w kształcie U.
-    // Bez step_liquid_pressure_equalize woda NIGDY nie wejdzie do lewej
-    // komory (step_cell_liquid nie umie pchać cieczy w górę).
-    // Ściany zewnętrzne sięgają dna (wcześniej kończyły się 2 komórki nad
-    // nim, więc woda fizycznie wyciekała na boki całego świata — stary
-    // algorytm wyrównywania to ignorował).
+    // Reproduces the scenario from the screenshot: two chambers (left empty, right
+    // full of water) connected by a channel at the bottom, like a U-shaped pipe.
+    // Without step_liquid_pressure_equalize water would NEVER enter the left
+    // chamber (step_cell_liquid cannot push liquid upwards). The outer walls reach
+    // the bottom (previously they ended 2 cells above it, so water physically
+    // leaked out to the sides of the whole world; the old levelling algorithm
+    // ignored that).
     let mut g = Grid::new(20, 15);
-    for x in 0..20 { g.set_material(x, 14, Material::Wall); } // dno
-    for y in 0..14 { g.set_material(3, y, Material::Wall); }  // lewa ściana zewnętrzna
-    for y in 2..12 { g.set_material(10, y, Material::Wall); } // środkowa przegroda (nie sięga dna!)
-    for y in 0..14 { g.set_material(16, y, Material::Wall); } // prawa ściana zewnętrzna
-    // Prawa komora (x=11..16) wypełniona wodą od góry.
+    for x in 0..20 { g.set_material(x, 14, Material::Wall); } // bottom
+    for y in 0..14 { g.set_material(3, y, Material::Wall); }  // outer left wall
+    for y in 2..12 { g.set_material(10, y, Material::Wall); } // middle partition (does not reach the bottom!)
+    for y in 0..14 { g.set_material(16, y, Material::Wall); } // outer right wall
+    // Right chamber (x=11..16) filled with water from the top.
     for x in 11..16 { for y in 3..12 { g.set_material(x, y, Material::Water); } }
 
     for _ in 0..3000 {
@@ -336,12 +333,12 @@ fn u_tube_water_rises_in_the_empty_chamber_to_match_the_full_one() {
 
 #[test]
 fn wood_ignites_and_burns_through_full_gated_pipeline() {
-    // Regresja na CAŁYM pipeline'ie main.rs (begin_tick/step_*/end_tick
-    // razem, nie pojedynczo jak w innych testach) — to jedyny test w
-    // tym pliku, który faktycznie przechodzi tą samą ścieżką co żywa
-    // gra. Sprawdza, że zapłon i spalanie działają identycznie jak w
-    // izolowanym `wood_with_open_air_access_burns_fuel...` również w
-    // obecności reszty fizyki (ciśnienie, grawitacja, promieniowanie...).
+    // Regression over the WHOLE main.rs pipeline (begin_tick/step_*/end_tick
+    // together, not one at a time as in other tests); the only test in this file
+    // that actually goes through the same path as the live game. Checks that
+    // ignition and combustion work exactly as in the isolated
+    // `wood_with_open_air_access_burns_fuel...` also in the presence of the rest of
+    // the physics (pressure, gravity, radiation...).
     let mut g = Grid::new(24, 10);
     for x in 2..5 { g.set_material(x, 5, Material::Wood); }
     g.set_temperature(2, 5, 900.0);
@@ -371,15 +368,14 @@ fn wood_ignites_and_burns_through_full_gated_pipeline() {
 
 #[test]
 fn shockwave_destroys_wood_across_a_chunk_boundary() {
-    // Test celowany w MOJĄ zmianę: cel zniszczenia leży w INNYM chunku
-    // niż epicentrum wybuchu, więc to sprawdza, czy wake_rect() +
-    // halo w begin_tick() poprawnie budzą sąsiedni chunk, żeby
-    // step_destruction() w ogóle go przetworzył. Parametry (peak_v,
-    // promień, odległość) dobrane tak, żeby cel leżał w obszarze wybuchu
-    // (promień 35 > odległość 25) z nadciśnieniem wyraźnie ponad progiem
-    // drewna.
+    // A test aimed at MY change: the destruction target lies in a DIFFERENT chunk
+    // than the blast epicentre, so this checks whether wake_rect() + the halo in
+    // begin_tick() correctly wake the neighbouring chunk so that step_destruction()
+    // processes it at all. Parameters (peak_v, radius, distance) chosen so the
+    // target lies within the blast (radius 35 > distance 25) with an overpressure
+    // clearly above the wood threshold.
     let mut g = Grid::new(80, 10);
-    // Epicentrum w chunku 0 (x=15), cel w chunku 1 (x=40, odległość 25, promień 35).
+    // Epicentre in chunk 0 (x=15), target in chunk 1 (x=40, distance 25, radius 35).
     for y in 3..7 { g.set_material(40, y, Material::Wood); }
 
     g.begin_tick();
@@ -399,12 +395,11 @@ fn shockwave_destroys_wood_across_a_chunk_boundary() {
 
 #[test]
 fn liquid_chunk_stays_active_while_water_is_still_spreading() {
-    // Nie testujemy TU, czy woda w N tickach osiągnie idealnie płaski
-    // poziom (to zależy od tempa zbieżności samego modelu CA cieczy,
-    // niezwiązanego z dirty-chunk trackingiem) — testujemy WŁAŚCIWOŚĆ
-    // MOJEJ zmiany: dopóki woda faktycznie się przemieszcza, jej chunk
-    // NIE MOŻE zostać usypiany. Zamrożenie w trakcie ruchu byłoby błędem
-    // w cell_is_active/end_tick.
+    // We do NOT test HERE whether water reaches a perfectly flat level in N ticks
+    // (that depends on the convergence rate of the liquid CA model itself,
+    // unrelated to dirty-chunk tracking); we test the PROPERTY of MY change: while
+    // the water is actually moving, its chunk MUST NOT be put to sleep. Freezing
+    // during motion would be a bug in cell_is_active/end_tick.
     let mut g = Grid::new(40, 12);
     for x in 0..40 { g.set_material(x, 11, Material::Wall); }
     for x in 0..5 { for y in 4..10 { g.set_material(x, y, Material::Water); } }
@@ -453,7 +448,7 @@ fn low_oxygen_neighborhood_prevents_fuel_consumption() {
     let mut g = Grid::new(3, 3);
     g.set_material(1, 1, Material::Wood);
     g.set_temperature(1, 1, 900.0);
-    // Sztucznie duszymy otoczenie poniżej progu gaśnięcia, zanim spalanie ruszy.
+    // We artificially choke the surroundings below the extinction threshold before combustion starts.
     for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
         g.set_oxygen((1 + dx) as usize, (1 + dy) as usize, 0.0);
     }
@@ -467,7 +462,7 @@ fn low_oxygen_neighborhood_prevents_fuel_consumption() {
 #[test]
 fn hot_air_accelerates_upward_via_buoyancy() {
     let mut g = Grid::new(5, 5);
-    g.set_temperature(2, 2, 800.0); // dużo cieplejsze niż otoczenie (293.15K)
+    g.set_temperature(2, 2, 800.0); // much warmer than the surroundings (293.15K)
 
     g.step_pressure(1.0 / 60.0);
 
@@ -477,9 +472,9 @@ fn hot_air_accelerates_upward_via_buoyancy() {
 
 #[test]
 fn cold_air_accelerates_downward_via_buoyancy() {
-    // Zimne powietrze o ciśnieniu otoczenia (dwa razy gęstsze). Sama zmiana
-    // temperatury bez gęstości dawałaby komórkę z połową ciśnienia — wtedy
-    // napływ z sąsiadów, a nie wypór, decyduje o znaku prędkości.
+    // Cold air at ambient pressure (twice as dense). Changing only the temperature
+    // without the density would give a cell with half the pressure; then inflow
+    // from the neighbours, not buoyancy, would decide the sign of the velocity.
     let mut g = Grid::new(5, 5);
     let p = g.ambient_pressure_row(2);
     g.set_gas_state(2, 2, species::air_state(p, 150.0), 150.0);
@@ -495,7 +490,7 @@ fn solid_and_water_cells_never_carry_velocity() {
     let mut g = Grid::new(5, 5);
     g.set_material(2, 2, Material::Wall);
     g.set_material(2, 3, Material::Water);
-    g.set_temperature(1, 2, 900.0); // sąsiedni silny gradient, żeby było co zerować
+    g.set_temperature(1, 2, 900.0); // a strong neighbouring gradient, so there is something to zero
 
     for _ in 0..10 {
         g.step_pressure(1.0 / 60.0);
@@ -508,8 +503,8 @@ fn solid_and_water_cells_never_carry_velocity() {
 #[test]
 fn single_projection_pass_measurably_reduces_divergence() {
     let mut g = Grid::new(8, 8);
-    // Sztuczne, mocno dywergentne pole: "źródło" na środku, cztery komórki
-    // z prędkością skierowaną na zewnątrz.
+    // An artificial, strongly divergent field: a "source" in the middle, four cells
+    // with velocity pointing outwards.
     g.set_velocity_for_test(4, 4, 5.0, 0.0);
     g.set_velocity_for_test(3, 4, -5.0, 0.0);
     g.set_velocity_for_test(4, 3, 0.0, -5.0);
@@ -519,9 +514,9 @@ fn single_projection_pass_measurably_reduces_divergence() {
     g.step_pressure(1.0 / 60.0);
     let div_after = g.measure_divergence_for_test(4, 4);
 
-    // Gaz jest ściśliwy, ale przy prędkościach rzędu m/s człon ściśliwości
-    // jest znikomy wobec laplasjanu — jeden krok implicit (PCG zbieżny do
-    // tolerancji) usuwa praktycznie całą dywergencję.
+    // Gas is compressible, but at velocities of a few m/s the compressibility term
+    // is negligible against the Laplacian; one implicit step (PCG converged to the
+    // tolerance) removes practically all of the divergence.
     assert!(
         div_after.abs() < div_before.abs() * 0.05,
         "jeden krok solvera powinien usunąć dywergencję: przed={div_before}, po={div_after}"
@@ -549,11 +544,11 @@ fn repeated_projection_over_many_ticks_drives_divergence_toward_zero() {
     );
 }
 
-// ── Regresje dla ograniczenia solvera ciśnienia do aktywnego zakresu ──
-// (Faza 0 profilowania: `project()` robił 40 pełnych przejść po całej
-// siatce na tick niezależnie od tego, ile było realnie aktywne —
-// `active_row_range` ogranicza to do wierszy faktycznie przetwarzanych
-// chunków. Te testy pilnują, żeby to ograniczenie nie psuło fizyki.)
+// ── Regressions for limiting the pressure solver to the active range ──
+// (Profiling phase 0: `project()` did 40 full passes over the whole grid per
+// tick regardless of how much was really active; `active_row_range` limits that
+// to the rows of actually processed chunks. These tests make sure the limit
+// does not break the physics.)
 
 #[test]
 fn step_pressure_does_nothing_on_a_completely_idle_world() {
@@ -571,9 +566,9 @@ fn step_pressure_does_nothing_on_a_completely_idle_world() {
     );
     for y in 0..96 {
         for x in 0..96 {
-            // Tolerancja 0.05 Pa: gęstości gatunków są w f32 (~7 cyfr), co
-            // przy ~101 kPa daje rozdzielczość ~0.01 Pa. Fizycznie pomijalne
-            // (różnica hydrostatyczna między wierszami to ~0.6 Pa).
+            // Tolerance 0.05 Pa: species densities are f32 (~7 digits), which at ~101 kPa
+            // gives a resolution of ~0.01 Pa. Physically negligible (the hydrostatic
+            // difference between rows is ~0.6 Pa).
             assert!(
                 g.pressure_at(x, y).abs() < 0.05,
                 "bezczynny świat nie powinien generować realnego ciśnienia (x={x}, y={y}, p={})",
@@ -590,35 +585,34 @@ fn step_pressure_does_nothing_on_a_completely_idle_world() {
 
 #[test]
 fn dormant_region_pressure_stays_bit_exact_while_a_distant_region_stays_active() {
-    // Trzy chunki w jednym rzędzie (96 = 3×32): chunk 0 dostaje z góry
-    // wstrzyknięte, PODPROGOWE ciśnienie (poniżej PRESSURE_EPS=1.0 z
-    // `cell_is_active`) — więc usypia praktycznie od razu i już nigdy nie
-    // powinien być ruszany. Chunk 2 (daleko, bez wspólnego halo) dostaje
-    // realny, ciągły ogień — zostaje aktywny przez cały test. Oba chunki
-    // leżą w TYM SAMYM paśmie wierszy, więc `active_row_range` (który
-    // tnie tylko po Y, nie po X) i tak obejmie cały wiersz — to właśnie
-    // sprawdza, czy ograniczona do wiersza pętla solvera POPRAWNIE
-    // zostawia nietknięte komórki nieaktywnego chunka w tym samym
-    // paśmie (przez `process_mask`), zamiast je przypadkiem nadpisać.
-    // Szeroki świat (10 chunków w poziomie), duży odstęp (8 chunków /
-    // 256 komórek) między obserwowanym punktem a ogniem — z dużym
-    // marginesem na to, żeby dyfuzja/konwekcja z ognia fizycznie nie
-    // zdążyła tam dotrzeć w oknie czasowym tego testu.
+    // Three chunks in one row (96 = 3×32): chunk 0 gets an injected, SUBTHRESHOLD
+    // pressure (below PRESSURE_EPS=1.0 from `cell_is_active`) from the start, so it
+    // falls asleep almost immediately and should never be touched again. Chunk 2
+    // (far away, no shared halo) gets a real, continuous fire and stays active for
+    // the whole test. Both chunks lie in THE SAME band of rows, so
+    // `active_row_range` (which cuts only by Y, not X) covers the whole row anyway;
+    // this is exactly what checks whether the row-limited solver loop CORRECTLY
+    // leaves the cells of an inactive chunk in the same band untouched (via
+    // `process_mask`) instead of accidentally overwriting them.
+    // A wide world (10 chunks horizontally), a large gap (8 chunks / 256 cells)
+    // between the observed point and the fire, with a large margin so that
+    // diffusion/convection from the fire physically cannot reach it within this
+    // test's time window.
     let mut g = Grid::new(320, 32);
     let watch_idx = g.idx(10, 10);
-    // Podprogowe zaburzenie (poniżej TEMP_EPS w `cell_is_active`) — chunk
-    // usypia po pierwszym ticku. (Zastrzyk masy narzędziem ciśnienia nie
-    // nadaje się: rozprężanie chłodzi gaz adiabatycznie o kilka K i zimna
-    // plama długo, realnie, miesza się z otoczeniem.)
+    // A subthreshold disturbance (below TEMP_EPS in `cell_is_active`): the chunk
+    // falls asleep after the first tick. (A mass injection with the pressure tool
+    // does not work: the expansion cools the gas adiabatically by a few K, and the
+    // cold patch takes a long, real time to mix with the surroundings.)
     g.set_temperature(10, 10, AMBIENT_TEMPERATURE + 0.2);
 
     g.set_material(300, 16, Material::Wood);
     g.heat_circle(300, 16, 3, 900.0);
 
-    // Czekamy, aż chunk 0 faktycznie uśnie (fizyczne osiadanie fali
-    // ciśnienia trwa kilka-kilkanaście ticków — nie zgadujemy liczby,
-    // sprawdzamy realny stan chunk_active). Chunk z ogniem zostaje
-    // aktywny niezależnie od tego, ile to zajmie.
+    // We wait until chunk 0 actually falls asleep (physical settling of the
+    // pressure wave takes a few to a dozen or so ticks; we do not guess the number,
+    // we check the real chunk_active state). The chunk with the fire stays active
+    // regardless of how long that takes.
     let mut ticks = 0u32;
     while g.chunk_active_at_for_test(10, 10) && ticks < 10_000 {
         g.begin_tick();
@@ -633,9 +627,9 @@ fn dormant_region_pressure_stays_bit_exact_while_a_distant_region_stays_active()
     );
     let frozen_value = g.pressure[watch_idx];
 
-    // 1 symulowana sekunda dalszej pracy solvera na odległym chunku —
-    // krótkie okno celowo: chcemy sprawdzić zamrożenie, nie testować
-    // (osobna sprawa) jak daleko realnie sięga dyfuzja w dłuższej grze.
+    // 1 simulated second of further solver work on the distant chunk; a short
+    // window on purpose: we want to check freezing, not test (a separate matter)
+    // how far diffusion really reaches in a longer game.
     for _ in 0..60 {
         g.begin_tick();
         g.step_heat_and_combustion(1.0 / 60.0);
@@ -663,11 +657,11 @@ fn dormant_region_pressure_stays_bit_exact_while_a_distant_region_stays_active()
 
 #[test]
 fn convection_speeds_up_oxygen_resupply_compared_to_pure_diffusion() {
-    // To jest test spinający krok 3 i krok 4: ten sam scenariusz płonącego
-    // drewna, raz z solverem ciśnienia (konwekcja) w pętli, raz bez —
-    // z konwekcją tlen powinien odnawiać się szybciej wokół płomienia,
-    // dokładnie to, co obiecywał komentarz w README z kroku 3.
-    let ticks = 600u32; // 10s symulacji
+    // This test ties step 3 and step 4 together: the same burning wood scenario,
+    // once with the pressure solver (convection) in the loop, once without; with
+    // convection oxygen should renew faster around the flame, exactly what the
+    // step 3 comment in the README promised.
+    let ticks = 600u32; // 10s of simulation
 
     let mut with_pressure = Grid::new(9, 9);
     with_pressure.set_material(4, 4, Material::Wood);
@@ -692,9 +686,9 @@ fn convection_speeds_up_oxygen_resupply_compared_to_pure_diffusion() {
     );
 }
 
-/// Wspólny scenariusz dla testów zniszczeń: epicentrum na (15,15),
-/// łamliwy materiał w odległości ~10 komórek nad nim, kilka ticków
-/// solvera ciśnienia + sprawdzenie progu zniszczeń.
+/// Shared scenario for the destruction tests: epicentre at (15,15), breakable
+/// material ~10 cells above it, a few pressure solver ticks + a check of the
+/// destruction threshold.
 fn run_shockwave_scenario(material: Material, energy_j: f32) -> Material {
     let mut g = Grid::new(31, 31);
     g.set_material(15, 5, material);
@@ -708,22 +702,22 @@ fn run_shockwave_scenario(material: Material, energy_j: f32) -> Material {
 
 #[test]
 fn weak_shockwave_does_not_destroy_wood_or_wall() {
-    // 1.5 kJ w kole r=14 (~0.077 m³) → Δp ≈ (γ−1)·E/V ≈ 8 kPa:
-    // poniżej progu drewna (20 kPa) i ściany (70 kPa).
+    // 1.5 kJ in a circle r=14 (~0.077 m³) → Δp ≈ (γ−1)·E/V ≈ 8 kPa: below the
+    // wood (20 kPa) and wall (70 kPa) thresholds.
     assert_eq!(run_shockwave_scenario(Material::Wood, 1_500.0), Material::Wood);
     assert_eq!(run_shockwave_scenario(Material::Wall, 1_500.0), Material::Wall);
 }
 
 #[test]
 fn moderate_shockwave_breaks_wood_but_not_wall() {
-    // 6 kJ → Δp ≈ 31 kPa: > próg drewna (20 kPa), < próg ściany (70 kPa).
+    // 6 kJ → Δp ≈ 31 kPa: > wood threshold (20 kPa), < wall threshold (70 kPa).
     assert_eq!(run_shockwave_scenario(Material::Wood, 6_000.0), Material::Rubble);
     assert_eq!(run_shockwave_scenario(Material::Wall, 6_000.0), Material::Wall);
 }
 
 #[test]
 fn strong_shockwave_breaks_both_wood_and_wall() {
-    // 30 kJ → Δp ≈ 150 kPa: > próg ściany (70 kPa).
+    // 30 kJ → Δp ≈ 150 kPa: > wall threshold (70 kPa).
     assert_eq!(run_shockwave_scenario(Material::Wood, 30_000.0), Material::Rubble);
     assert_eq!(run_shockwave_scenario(Material::Wall, 30_000.0), Material::Rubble);
 }
@@ -733,7 +727,7 @@ fn rubble_is_movable_and_falls_after_destruction() {
     let mut g = Grid::new(31, 31);
     g.set_material(15, 5, Material::Wall);
     for x in 0..31 {
-        g.set_material(x, 30, Material::Wall); // podłoga, żeby gruz miał na czym wylądować
+        g.set_material(x, 30, Material::Wall); // a floor, so the rubble has something to land on
     }
     g.inject_blast(15, 15, 14, 30_000.0);
     for _ in 0..5 {
@@ -761,8 +755,8 @@ fn shockwave_never_injects_velocity_into_solid_cells() {
     assert_eq!(g.velocity_at(4, 4), (0.0, 0.0), "epicentrum w ścianie nie powinno nadać jej prędkości");
 }
 
-/// Całkowita masa substancji w świecie [kg]: ciecz (komórki cieczy) +
-/// para + mgła w gazie.
+/// Total mass of a substance in the world [kg]: liquid (liquid cells) + vapour
+/// + mist in the gas.
 fn total_water_mass(g: &Grid) -> f64 {
     let v = combustion::CELL_VOLUME_M3 as f64;
     let mut m = 0.0;
@@ -779,13 +773,13 @@ fn total_water_mass(g: &Grid) -> f64 {
 fn water_temperature_plateaus_at_boiling_point_instead_of_rising_further() {
     let mut g = Grid::new(3, 3);
     g.set_material(1, 1, Material::Water);
-    g.set_temperature(1, 1, 400.0); // wyraźnie powyżej 373 K
+    g.set_temperature(1, 1, 400.0); // clearly above 373 K
 
     g.step_phase_transitions(1.0 / 60.0);
 
-    // Nadwyżka ciepła jawnego poszła w parę: temperatura stoi na punkcie
-    // wrzenia (parowanie do chłodnego powietrza może ją jeszcze minimalnie
-    // obniżyć, ale nigdy podnieść).
+    // The excess sensible heat went into vapour: the temperature stays at the
+    // boiling point (evaporation into cool air may lower it slightly, but never
+    // raise it).
     let t = g.temperature_at(1, 1);
     assert!(t <= 373.2 && t > 370.0, "temperatura powinna stanąć na punkcie wrzenia, wyszło {t}");
     assert_eq!(g.material_at(1, 1), Material::Water, "pojedyncze przegrzanie nie powinno od razu odparować całej komórki");
@@ -794,12 +788,12 @@ fn water_temperature_plateaus_at_boiling_point_instead_of_rising_further() {
 
 #[test]
 fn continuous_heating_boils_a_water_cell_away_conserving_water_mass() {
-    // Zamknięte, ale obszerne naczynie: para ma dokąd odpłynąć, a masa nie
-    // ucieka przez krawędź świata. Grzanie realną mocą (20 kW na komórkę
-    // 5 cm — i tak bardzo dużo): przy ustawianiu sztywno 400 K co tick
-    // (~800 kW) para nie nadąża odpływać, ciśnienie lokalnie rośnie i punkt
-    // wrzenia razem z nim (wrzenie wybuchowe) — to też fizyka, ale nie to,
-    // co tu sprawdzamy.
+    // A closed but roomy vessel: the vapour has somewhere to go, and mass does not
+    // escape through the world edge. Heating with real power (20 kW per 5 cm cell,
+    // a lot anyway): when rigidly setting 400 K every tick (~800 kW) the vapour
+    // cannot flow away fast enough, the pressure rises locally and the boiling
+    // point with it (explosive boiling); that is physics too, but not what we check
+    // here.
     let mut g = closed_box(40, 40);
     g.set_material(20, 30, Material::Water);
     let before = total_water_mass(&g);
@@ -821,8 +815,8 @@ fn continuous_heating_boils_a_water_cell_away_conserving_water_mass() {
         let t = g.temperature_at(20, 30);
         g.set_temperature(20, 30, t + heater_w * dt / c);
         g.step_heat_and_combustion(dt);
-        // Ciśnienie, przy którym model liczy wrzenie (średnia gazowych
-        // sąsiadów przed krokiem fazowym).
+        // The pressure at which the model computes boiling (the mean of the gaseous
+        // neighbours before the phase step).
         let nbs: Vec<f64> = [(19, 30), (21, 30), (20, 29), (20, 31)]
             .iter()
             .filter(|&&(x, y)| g.gas_open(g.idx(x, y)))
@@ -845,13 +839,13 @@ fn continuous_heating_boils_a_water_cell_away_conserving_water_mass() {
             dev_n += 1;
         }
     }
-    // Lokalne ciśnienie przy wrzeniu w zimnym, zamkniętym naczyniu waha się
-    // (para dopływa, skrapla się w mgłę) — sprawdzamy plateau średnio i to,
-    // że temperatura nigdy nie ucieka ponad punkt wrzenia.
+    // The local pressure during boiling in a cold, closed vessel fluctuates (vapour
+    // flows in, condenses into mist); we check the plateau on average and that the
+    // temperature never escapes above the boiling point.
     let mean_dev = dev_sum / dev_n.max(1) as f64;
     assert!(mean_dev < 3.0, "średnie odchylenie od punktu wrzenia {mean_dev:.2} K");
-    // Naczynie zamknięte: para podnosi ciśnienie (szybkowar), więc górna
-    // granica to punkt wrzenia przy najwyższym zaobserwowanym ciśnieniu.
+    // Closed vessel: the vapour raises the pressure (a pressure cooker), so the
+    // upper bound is the boiling point at the highest observed pressure.
     let t_b_max = species::boiling_temperature(species::Volatile::Water, p_max) as f32;
     assert!(t_max < t_b_max + 1.0, "temperatura uciekła z plateau: max {t_max}, T_wrz(p_max) = {t_b_max}");
     assert!(boiled_once, "woda powinna dojść do wrzenia");
@@ -862,8 +856,8 @@ fn continuous_heating_boils_a_water_cell_away_conserving_water_mass() {
 
 #[test]
 fn steam_rises_even_at_ambient_temperature_due_to_lower_molar_mass() {
-    // Czysta para wodna w temperaturze otoczenia jest lżejsza od powietrza
-    // (18 vs 29 g/mol) — sam skład daje wypór.
+    // Pure water vapour at ambient temperature is lighter than air (18 vs 29
+    // g/mol); the composition alone gives buoyancy.
     let mut g = Grid::new(5, 5);
     let i = g.idx(2, 2);
     let p = g.absolute_pressure_at(2, 2) as f64;
@@ -883,7 +877,7 @@ fn cooled_steam_condenses_into_mist_down_to_saturation() {
     let vapor0 = g.gas[i][Species::H2O as usize];
 
     for _ in 0..30 {
-        g.set_temperature(1, 1, 350.0); // ciągłe chłodzenie poniżej punktu rosy
+        g.set_temperature(1, 1, 350.0); // continuous cooling below the dew point
         g.step_vapor_mist(1.0 / 60.0);
     }
     let vapor = g.gas[i][Species::H2O as usize] as f64;
@@ -912,7 +906,7 @@ fn boiling_mash_produces_ethanol_enriched_vapor() {
     let mut g = Grid::new(5, 5);
     g.paint_liquid_mixture(2, 2, 0, composition::binary_mix(SubstanceId::Water, 0.7, SubstanceId::Ethanol));
     for _ in 0..5 {
-        g.set_temperature(2, 2, 400.0); // ciągłe dogrzewanie ponad punkt wrzenia mieszaniny
+        g.set_temperature(2, 2, 400.0); // continuous heating above the mixture's boiling point
         g.step_phase_transitions(1.0 / 60.0);
     }
     let (mut water, mut ethanol) = (0.0f64, 0.0f64);
@@ -931,14 +925,14 @@ fn boiling_mash_produces_ethanol_enriched_vapor() {
 fn vacuum_lets_water_boil_well_below_373k() {
     let mut g = Grid::new(3, 3);
     g.set_material(1, 1, Material::Water);
-    g.set_ambient_pressure(30_000.0); // silna próżnia (~0.3 atm)
-    // Gaz w świecie musi się najpierw rozprężyć do nowego ciśnienia otoczenia.
+    g.set_ambient_pressure(30_000.0); // strong vacuum (~0.3 atm)
+    // The gas in the world must first expand to the new ambient pressure.
     for _ in 0..60 {
         g.step_pressure(1.0 / 60.0);
     }
     g.set_temperature(1, 1, 350.0);
     g.step_phase_transitions(1.0 / 60.0);
-    // Przy 30 kPa woda wrze w ~342 K — 350 K to już nadwyżka nad punktem wrzenia.
+    // At 30 kPa water boils at ~342 K; 350 K is already above the boiling point.
     assert!(
         g.temperature_at(1, 1) < 345.0,
         "pod próżnią woda powinna wrzeć poniżej normalnego punktu wrzenia, T = {}",
@@ -957,24 +951,24 @@ fn temperature_sensor_reads_the_cell_temperature() {
 
 #[test]
 fn pressure_sensor_vs_real_compression_in_a_static_sealed_tank() {
-    // Buduje realne nadciśnienie w zamkniętym zbiorniku (tak jak sprawdziłem
-    // wcześniej: step_pumps realnie przenosi gas_moles), czeka aż prędkości
-    // wygasną (DAMPING w step_pressure), i porównuje co widzi:
-    //   (a) Sensor::Pressure (pressure_at -> self.pressure, pole Stable Fluids)
-    //   (b) rzeczywiste ciśnienie bezwzględne z gas_moles (to, co faktycznie
-    //       napędza wrzenie/skraplanie i wypór)
+    // Builds a real overpressure in a closed tank (as checked earlier: step_pumps
+    // really moves gas_moles), waits for the velocities to die out (DAMPING in
+    // step_pressure), and compares what it sees:
+    //   (a) Sensor::Pressure (pressure_at -> self.pressure, the Stable Fluids field)
+    //   (b) the real absolute pressure from gas_moles (what actually drives
+    //       boiling/condensation and buoyancy)
     let mut g = Grid::new(12, 10);
     for x in 2..9 { g.set_material(x, 2, Material::Wall); }
     for x in 2..9 { g.set_material(x, 8, Material::Wall); }
     for y in 2..9 { g.set_material(2, y, Material::Wall); }
     for y in 2..9 { g.set_material(8, y, Material::Wall); }
-    // Pompa WBUDOWANA w lewą ścianę, tłoczy w kierunku +x (dir=0):
-    // zasysa z (1,5) - otwarty świat na zewnątrz, tłoczy do (3,5) -
-    // wnętrze szczelnego zbiornika (x=3..7, y=3..7, otoczone ścianami).
+    // A pump BUILT INTO the left wall, delivering in the +x direction (dir=0): it
+    // sucks from (1,5), the open world outside, and delivers into (3,5), the inside
+    // of a sealed tank (x=3..7, y=3..7, surrounded by walls).
     g.set_material(2, 5, Material::Pump);
     g.set_pump_direction(2, 5, 0);
 
-    // Sprężamy przez wiele sekund realnego czasu.
+    // We compress for many seconds of real time.
     for _ in 0..600 {
         g.step_pumps();
         g.step_pressure(1.0 / 60.0);
@@ -997,10 +991,10 @@ fn pressure_sensor_reads_the_cell_pressure() {
     g.inject_blast(4, 4, 4, 10_000.0);
     g.step_pressure(1.0 / 60.0);
     let sensed = g.read_sensor(&Sensor::Pressure { x: 4, y: 4 });
-    // Sensor::Pressure to teraz rzeczywiste ciśnienie bezwzględne (gas_moles),
-    // NIE surowe pole korekcji Stable Fluids (patrz
-    // pressure_sensor_vs_real_compression_in_a_static_sealed_tank powyżej
-    // za uzasadnienie tej zmiany).
+    // Sensor::Pressure is now the real absolute pressure (gas_moles), NOT the raw
+    // Stable Fluids correction field (see
+    // pressure_sensor_vs_real_compression_in_a_static_sealed_tank above for the
+    // reasoning behind this change).
     assert!((sensed - g.absolute_pressure_at(4, 4)).abs() < 1e-6);
 }
 
@@ -1017,8 +1011,8 @@ fn liquid_level_sensor_reports_continuous_fill_fraction() {
 #[test]
 fn heater_raises_temperature_using_real_thermal_mass() {
     let mut g = Grid::new(3, 3);
-    // Wall ma dużą masę cieplną (gęstość×ciepło właściwe) — sprawdzamy,
-    // że grzałka faktycznie dzieli moc przez masę, nie dodaje stałego ΔT.
+    // Wall has a large thermal mass (density×specific heat); we check that the
+    // heater really divides the power by the mass instead of adding a constant ΔT.
     g.set_material(1, 1, Material::Wall);
     let props = properties(Material::Wall);
     let mass = props.density * combustion::CELL_VOLUME_M3;
@@ -1043,9 +1037,9 @@ fn pump_sets_velocity_of_gas_cells_but_not_solids() {
 
     g.apply_actuator(&Actuator::Pump { x: 2, y: 2, radius: 2, vx: 10.0, vy: -5.0 }, true, 1.0 / 60.0);
 
-    // (2,1): komórka gazu w zasięgu pompy, nie stykająca się ze ścianą —
-    // wszystkie jej ścianki są otwarte. (2,2) sąsiaduje ze ścianą, więc jej
-    // dolna ścianka ma z definicji zerową prędkość normalną.
+    // (2,1): a gas cell within the pump's range, not touching the wall: all its
+    // faces are open. (2,2) borders the wall, so its bottom face by definition has
+    // zero normal velocity.
     assert_eq!(g.velocity_at(2, 1), (10.0, -5.0), "gaz w zasięgu pompy powinien dostać wymuszoną prędkość");
     assert_eq!(g.velocity_at(2, 3), (0.0, 0.0), "ściana nigdy nie niesie prędkości, nawet w zasięgu pompy");
 }
@@ -1070,9 +1064,8 @@ fn thermostat_keeps_water_temperature_stable_near_target() {
         max_temp = max_temp.max(g.temperature_at(2, 2));
     }
 
-    // Termostat powinien utrzymać temperaturę W POBLIŻU progu, nie pozwolić
-    // jej uciec bez ograniczeń (prawdziwa pętla sprzężenia zwrotnego, nie
-    // tylko "grzałka zawsze włączona").
+    // The thermostat should keep the temperature NEAR the threshold, not let it run
+    // away without bound (a real feedback loop, not just "heater always on").
     assert!(
         max_temp < 340.0,
         "termostat powinien ograniczyć maksymalną temperaturę blisko progu 320K, wyszło {max_temp}"
@@ -1085,10 +1078,10 @@ fn thermostat_keeps_water_temperature_stable_near_target() {
 
 #[test]
 fn copper_conducts_heat_faster_than_stone_wall() {
-    // Miedź to najlepszy przewodnik w bazie (401 vs 2.8 W/(m·K) dla Wall,
-    // dyfuzyjność cieplna ~90× wyższa) — sprawdzamy, że to faktycznie
-    // przekłada się na szybsze nagrzewanie sąsiada w symulacji, nie tylko
-    // na papierze w bazie materiałów.
+    // Copper is the best conductor in the database (401 vs 2.8 W/(m·K) for Wall,
+    // ~90× higher thermal diffusivity); we check that this really translates into
+    // faster heating of the neighbour in the simulation, not just on paper in the
+    // material database.
     let mut copper_bar = Grid::new(5, 1);
     let mut wall_bar = Grid::new(5, 1);
     for x in 0..5 {
@@ -1098,9 +1091,9 @@ fn copper_conducts_heat_faster_than_stone_wall() {
     copper_bar.set_temperature(0, 0, 1000.0);
     wall_bar.set_temperature(0, 0, 1000.0);
 
-    // ~5s symulacji — tyle potrzeba, żeby długość dyfuzji miedzi (rząd
-    // sqrt(4·α·t)) dotarła do sąsiedniej komórki (5cm); kamień w tym
-    // czasie ledwo drgnie, co jest właśnie sprawdzaną tu różnicą.
+    // ~5s of simulation: what it takes for copper's diffusion length (order of
+    // sqrt(4·α·t)) to reach the neighbouring cell (5cm); stone barely moves in
+    // that time, which is exactly the difference checked here.
     for _ in 0..300 {
         copper_bar.step_heat_and_combustion(1.0 / 60.0);
         wall_bar.step_heat_and_combustion(1.0 / 60.0);
@@ -1116,15 +1109,14 @@ fn copper_conducts_heat_faster_than_stone_wall() {
 
 #[test]
 fn iron_and_copper_survive_blasts_that_shatter_stone() {
-    // Metale są ciągliwe (bardzo wysoki próg zniszczeń w tym uproszczonym
-    // modelu), więc ten sam wybuch, który łamie kamień, nie powinien
-    // niszczyć żelaza ani miedzi.
+    // Metals are ductile (a very high destruction threshold in this simplified
+    // model), so the same blast that breaks stone should not destroy iron or copper.
     assert_eq!(run_shockwave_scenario(Material::Wall, 30_000.0), Material::Rubble);
     assert_eq!(run_shockwave_scenario(Material::Iron, 30_000.0), Material::Iron);
     assert_eq!(run_shockwave_scenario(Material::Copper, 30_000.0), Material::Copper);
 }
 
-// ── Faza 1 (TODO): FallingBody ──────────────────────────────────────
+// ── Phase 1 (TODO): FallingBody ─────────────────────────────────────
 
 fn run_falling_body_until_rest(g: &mut Grid, max_ticks: u32) -> u32 {
     let mut ticks = 0;
@@ -1145,7 +1137,7 @@ fn falling_body_lands_on_flat_terrain_and_petrifies() {
     for x in 0..40 {
         g.set_material(x, 39, Material::Wall);
     }
-    // Mała "kłoda" 2×1 z Wood, upuszczona kilka komórek nad podłogą.
+    // A small 2×1 "log" of Wood, dropped a few cells above the floor.
     let cells = vec![
         FallingBodyCellSpec { dx: 0, dy: 0, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 },
         FallingBodyCellSpec { dx: 1, dy: 0, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 },
@@ -1157,7 +1149,7 @@ fn falling_body_lands_on_flat_terrain_and_petrifies() {
     assert!(ticks < 2000, "bryła powinna w końcu osiąść na podłodze");
     assert_eq!(g.falling_body_count(), 0, "po spoczynku bryła znika z listy aktywnych (skamienienie)");
 
-    // Podłoga na y=39 (Wall) -> bryła powinna osiąść na y=38.
+    // Floor at y=39 (Wall) -> the body should settle at y=38.
     assert_eq!(g.material_at(10, 38), Material::Wood);
     assert_eq!(g.material_at(11, 38), Material::Wood);
 }
@@ -1189,7 +1181,7 @@ fn falling_body_displaces_water_on_entry_and_settles() {
     let ticks = run_falling_body_until_rest(&mut g, 3000);
     assert!(ticks < 3000, "gruz powinien w końcu osiąść w/na basenie");
 
-    // Kilka dodatkowych ticków, żeby plusk zdążył osiąść.
+    // A few extra ticks so the splash can settle.
     for _ in 0..60 {
         g.begin_tick();
         for _ in 0..3 { g.step_gravity_liquid(); }
@@ -1251,8 +1243,8 @@ fn spawn_falling_body_respects_cell_and_body_count_limits() {
 
 #[test]
 fn falling_body_material_is_usable_immediately_after_landing() {
-    // TODO Faza 1, kryterium akceptacji: "właściwości materiału
-    // (palność) działają od razu po lądowaniu".
+    // TODO Phase 1, acceptance criterion: "material properties (flammability)
+    // work right after landing".
     let mut g = Grid::new(40, 40);
     for x in 0..40 {
         g.set_material(x, 39, Material::Wall);
@@ -1278,7 +1270,7 @@ fn falling_body_material_is_usable_immediately_after_landing() {
     );
 }
 
-// ── Faza 2 (TODO): RotatingBody ─────────────────────────────────────
+// ── Phase 2 (TODO): RotatingBody ────────────────────────────────────
 
 #[test]
 fn rotating_body_mass_and_com_correct_for_two_different_materials() {
@@ -1301,8 +1293,8 @@ fn rotating_body_mass_and_com_correct_for_two_different_materials() {
         "masa: oczekiwano {expected_mass}, jest {}", body.mass_kg
     );
 
-    // Iron jest dużo gęstsze niż Wood, więc środek masy powinien
-    // wypaść bliżej komórki Iron (dx=0) niż geometrycznego środka (0.5).
+    // Iron is much denser than Wood, so the centre of mass should fall closer to
+    // the Iron cell (dx=0) than to the geometric centre (0.5).
     let expected_com_dx = (m_iron * 0.0 + m_wood * 1.0) / expected_mass;
     let actual_com_dx = body.pos_x - 10.0; // anchor_x = 10.0
     assert!(
@@ -1311,8 +1303,8 @@ fn rotating_body_mass_and_com_correct_for_two_different_materials() {
     );
     assert!(expected_com_dx < 0.5, "środek masy powinien być przesunięty w stronę cięższego Iron");
 
-    // Moment bezwładności: każda komórka jako kwadrat o boku s:
-    // m·(r² + s²/6) względem środka masy bryły.
+    // Moment of inertia: each cell as a square of side s: m·(r² + s²/6) about the
+    // body's centre of mass.
     let cell_size = heat::CELL_SIZE_M;
     let r_iron = expected_com_dx * cell_size;
     let r_wood = (1.0 - expected_com_dx) * cell_size;
@@ -1330,7 +1322,7 @@ fn rotating_body_drops_collides_at_an_angle_and_settles_without_numerical_blowup
     for x in 0..60 {
         g.set_material(x, 59, Material::Wall);
     }
-    // Prostokąt 3×2 z Rubble ("gruz" — dokładny przykład z TODO).
+    // A 3×2 rectangle of Rubble (the exact example from the TODO).
     let mut cells = Vec::new();
     for dx in 0..3 {
         for dy in 0..2 {
@@ -1340,8 +1332,8 @@ fn rotating_body_drops_collides_at_an_angle_and_settles_without_numerical_blowup
         }
     }
     assert!(g.spawn_rotating_body(20.0, 10.0, cells).is_some());
-    // Startowa rotacja — bez tego test sprawdzałby tylko prosty spadek,
-    // nie kolizję pod kątem i impuls kątowy.
+    // Initial rotation: without it the test would check only a straight fall, not a
+    // collision at an angle and angular impulse.
     g.rotating_bodies[0].angular_vel = 2.0;
 
     let max_ticks = 3000;
@@ -1370,7 +1362,7 @@ fn rotating_body_drops_collides_at_an_angle_and_settles_without_numerical_blowup
         "RotatingBody, w przeciwieństwie do FallingBody, NIE skamienieje - zostaje aktywną encją nawet śpiąc"
     );
 
-    // Po uśnięciu nie powinna dryfować dalej.
+    // After falling asleep it should not drift any further.
     let pos_after_sleep = (g.rotating_bodies[0].pos_x, g.rotating_bodies[0].pos_y);
     for _ in 0..60 {
         g.begin_tick();
@@ -1381,7 +1373,7 @@ fn rotating_body_drops_collides_at_an_angle_and_settles_without_numerical_blowup
     assert_eq!(pos_after_sleep, pos_later, "śpiąca bryła nie powinna się dalej ruszać");
 }
 
-// ── Więzy ───────────────────────────────────────────────────────────
+// ── Constraints ──────────────────────────────────────────────────────
 
 fn iron_cell(dx: i32, dy: i32) -> RotatingBodyCellSpec {
     RotatingBodyCellSpec { dx, dy, material: Material::Iron, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0 }
@@ -1389,8 +1381,8 @@ fn iron_cell(dx: i32, dy: i32) -> RotatingBodyCellSpec {
 
 #[test]
 fn crank_rod_piston_mechanism_produces_correct_reciprocating_period() {
-    // Korba napędzana silnikiem przegubu (dynamicznie, nie kinematycznie),
-    // korbowód = więz odległości, tłok na prowadnicy.
+    // A crank driven by a joint motor (dynamically, not kinematically), connecting
+    // rod = a distance constraint, piston on a guide.
     use crate::simulation::joints::Motor;
     let mut g = Grid::new(200, 100);
     let cs = heat::CELL_SIZE_M;
@@ -1441,12 +1433,12 @@ fn free_pendulum_swings_with_the_physical_pendulum_period() {
     let cs = heat::CELL_SIZE_M;
     let pivot = (50.0f32, 20.0f32);
     let l_cells = 20.0f32;
-    let theta0 = 0.15f32; // rad — mała amplituda
+    let theta0 = 0.15f32; // rad: small amplitude
     let (bx, by) = (pivot.0 + l_cells * theta0.sin(), pivot.1 + l_cells * theta0.cos());
     let bob = g.spawn_rotating_body(bx, by, vec![iron_cell(0, 0)]).expect("ciężarek");
     g.add_revolute_joint(None, bob, pivot, None, 0.0).expect("zawieszenie");
 
-    // T = 2π·√(I/(m·g·L)), I = m·(L² + s²/6) względem osi obrotu.
+    // T = 2π·√(I/(m·g·L)), I = m·(L² + s²/6) about the axis of rotation.
     let l_m = l_cells * cs;
     let i_over_m = l_m * l_m + cs * cs / 6.0;
     let expected = std::f32::consts::TAU * (i_over_m / (g.gravity_m_s2 * l_m)).sqrt();
@@ -1458,7 +1450,7 @@ fn free_pendulum_swings_with_the_physical_pendulum_period() {
         g.step_rotating_bodies(dt);
         let x = g.rotating_bodies[bob].pos_x - pivot.0;
         if prev > 0.0 && x <= 0.0 {
-            // Interpolacja liniowa momentu przejścia przez pion.
+            // Linear interpolation of the moment of crossing the vertical.
             crossings.push((t as f32 - 1.0 + prev / (prev - x)) * dt);
         }
         prev = x;
@@ -1471,7 +1463,7 @@ fn free_pendulum_swings_with_the_physical_pendulum_period() {
     );
 }
 
-// ── Bryły blokują gaz ───────────────────────────────────────────────
+// ── Bodies block gas ─────────────────────────────────────────────────
 
 #[test]
 fn rotating_body_plugs_a_gap_and_blocks_pressure_leak() {
@@ -1481,7 +1473,7 @@ fn rotating_body_plugs_a_gap_and_blocks_pressure_leak() {
             g.set_material(30, y, Material::Wall);
         }
     }
-    // Nieruchoma bryła dokładnie w szparze.
+    // A static body exactly in the gap.
     let plug = g.spawn_rotating_body(30.0, 10.0, vec![iron_cell(0, 0)]).expect("zatyczka");
     g.set_body_fixed(plug, true);
 
@@ -1503,7 +1495,7 @@ fn two_rotating_bodies_collide_with_each_other_instead_of_overlapping() {
         g.set_material(x, 59, Material::Wall);
     }
 
-    // Bryła A: osiada na podłodze pierwsza.
+    // Body A: settles on the floor first.
     let a = g
         .spawn_rotating_body(28.0, 40.0, vec![RotatingBodyCellSpec {
             dx: 0, dy: 0, material: Material::Rubble, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0,
@@ -1520,10 +1512,10 @@ fn two_rotating_bodies_collide_with_each_other_instead_of_overlapping() {
     assert!(ticks < 3000, "bryła A powinna osiąść na podłodze");
     let a_y_settled = g.rotating_bodies[a].pos_y;
 
-    // Bryła B: spada DOKŁADNIE nad A -- bez kolizji bryła-bryła
-    // przeleciałaby przez A i osiadła na podłodze obok/pod nią (błędnie
-    // przenikając), z kolizją powinna wylądować NA A, czyli wyraźnie
-    // wyżej (mniejsze y) niż podłoga.
+    // Body B: falls EXACTLY above A; without body-body collision it would pass
+    // through A and settle on the floor next to/under it (wrongly penetrating),
+    // with collision it should land ON A, i.e. clearly higher (smaller y) than the
+    // floor.
     let b = g
         .spawn_rotating_body(28.0, 10.0, vec![RotatingBodyCellSpec {
             dx: 0, dy: 0, material: Material::Rubble, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0,
@@ -1555,9 +1547,8 @@ fn two_rotating_bodies_collide_with_each_other_instead_of_overlapping() {
     );
 }
 
-/// Profil kosztu poszczególnych kroków pipeline'u na scenie zbliżonej do
-/// rozgrywki (pełny świat 480x270, dwa ogniska, woda, piasek). Nie jest
-/// testem poprawności — uruchamiaj ręcznie:
+/// Cost profile of the individual pipeline steps on a gameplay-like scene (full
+/// 480x270 world, two fires, water, sand). Not a correctness test; run it by hand:
 /// `cargo test --release profile_pipeline -- --ignored --nocapture`
 #[test]
 #[ignore]
@@ -1619,9 +1610,9 @@ fn profile_pipeline_steps_on_gameplay_scene() {
     }
 }
 
-// ── M1: ściśliwy gaz wieloskładnikowy ────────────────────────────────
+// ── M1: compressible multi-species gas ───────────────────────────────
 
-/// Zamknięte pudło (ściany dookoła) — nic nie wpływa ani nie wypływa.
+/// A closed box (walls all around): nothing flows in or out.
 fn closed_box(w: usize, h: usize) -> Grid {
     let mut g = Grid::new(w, h);
     for x in 0..w {
@@ -1648,7 +1639,7 @@ fn total_species_mass(g: &Grid) -> [f64; species::NS] {
 #[test]
 fn gas_mass_of_every_species_is_conserved_in_a_closed_box() {
     let mut g = closed_box(40, 30);
-    // Gorąca plama (silna konwekcja) i domieszka CO₂/pary, żeby było co mieszać.
+    // A hot patch (strong convection) and an admixture of CO₂/vapour, so there is something to mix.
     g.heat_circle(20, 20, 4, 900.0);
     for (x, y) in [(10, 10), (11, 10), (30, 8)] {
         let i = g.idx(x, y);
@@ -1672,10 +1663,11 @@ fn gas_mass_of_every_species_is_conserved_in_a_closed_box() {
 
 #[test]
 fn pressure_equalizes_between_two_halves_of_a_sealed_vessel() {
-    // Lewa połowa naczynia sprężona do ~2 atm, prawa w 1 atm, oddzielone
-    // ścianką, która znika na starcie. Po wyrównaniu ciśnienie musi być
-    // jednorodne i bliskie wartości wynikającej z zachowania masy i energii
-    // (dla gazu doskonałego o stałym składzie: p_końc = (E_całk)·(γ−1)/V).
+    // The left half of the vessel compressed to ~2 atm, the right at 1 atm,
+    // separated by a wall that disappears at the start. After equalisation the
+    // pressure must be uniform and close to the value following from mass and
+    // energy conservation (for an ideal gas of constant composition:
+    // p_final = (E_total)·(γ−1)/V).
     let (w, h) = (40, 12);
     let mut g = closed_box(w, h);
     for y in 1..h - 1 {
@@ -1695,8 +1687,8 @@ fn pressure_equalizes_between_two_halves_of_a_sealed_vessel() {
     }
     let pressures: Vec<f64> = gas_cells.iter().map(|&i| g.cell_gas_pressure(i)).collect();
     let (pmin, pmax) = pressures.iter().fold((f64::MAX, 0.0f64), |(a, b), &p| (a.min(p), b.max(p)));
-    // Rozrzut ~ różnica hydrostatyczna + resztki ruchu (gaz bez lepkości
-    // turbulentnej w spoczynku tłumi się wolno).
+    // Spread ~ the hydrostatic difference + leftover motion (gas without turbulent
+    // viscosity at rest is damped slowly).
     assert!(pmax - pmin < 0.02 * expected_p, "ciśnienie nie wyrównało się: [{pmin:.0}, {pmax:.0}]");
     let mean = pressures.iter().sum::<f64>() / pressures.len() as f64;
     assert!(
@@ -1705,12 +1697,12 @@ fn pressure_equalizes_between_two_halves_of_a_sealed_vessel() {
     );
 }
 
-// ── M2: spalanie oparów, samozapłon, parowanie ───────────────────────
+// ── M2: vapour combustion, auto-ignition, evaporation ─────────────────
 
-/// Mieszanka stechiometryczna opary paliwa + powietrze przy (p, T).
+/// Stoichiometric fuel vapour + air mixture at (p, T).
 fn stoich_mixture(fuel: Species, o2_per_kg: f64, p: f64, t: f64) -> GasState {
-    // Udział masowy paliwa w mieszance stechiometrycznej: 1 kg paliwa na
-    // (o2_per_kg / 0.233) kg powietrza.
+    // Fuel mass fraction in a stoichiometric mixture: 1 kg of fuel per
+    // (o2_per_kg / 0.233) kg of air.
     let air_per_fuel = o2_per_kg / species::AIR_MASS_FRACTION_O2;
     let yf = 1.0 / (1.0 + air_per_fuel);
     let ya = 1.0 - yf;
@@ -1731,8 +1723,8 @@ fn stoichiometric_gasoline_burns_at_constant_volume_to_realistic_temperature() {
     let mut g = stoich_mixture(Species::Gasoline, 3.501, 101_325.0, 300.0);
     let mass0 = species::total_density(&g);
     let fuel0 = g[Species::Gasoline as usize];
-    // Iskra = gorące jądro: podgrzewamy komórkę do 1000 K i odejmujemy tę
-    // energię z bilansu, żeby dostać temperaturę spalania ze startu 300 K.
+    // Spark = a hot kernel: we heat the cell to 1000 K and subtract that energy from
+    // the balance, to get the combustion temperature from a 300 K start.
     let e_spark = species::internal_energy(&g, 1000.0) - species::internal_energy(&g, 300.0);
     let mut t = 1000.0f32;
     let mut ign = 0.0f32;
@@ -1741,8 +1733,8 @@ fn stoichiometric_gasoline_burns_at_constant_volume_to_realistic_temperature() {
     }
     let e_end = species::internal_energy(&g, t as f64);
     let t_ad = species::temperature_from_energy(&g, e_end - e_spark);
-    // Adiabatycznie przy stałej objętości ze startu 300 K, bez dysocjacji:
-    // ~3000–3100 K (realnie, z dysocjacją, ~2800 K).
+    // Adiabatic at constant volume from a 300 K start, without dissociation:
+    // ~3000–3100 K (in reality, with dissociation, ~2800 K).
     assert!(t_ad > 2600.0 && t_ad < 3400.0, "adiabatyczna temperatura spalania {t_ad} K");
     assert!(g[Species::Gasoline as usize] < 0.01 * fuel0, "paliwo powinno się wypalić");
     let mass1 = species::total_density(&g);
@@ -1753,7 +1745,7 @@ fn stoichiometric_gasoline_burns_at_constant_volume_to_realistic_temperature() {
 
 #[test]
 fn diesel_autoignites_from_compression_alone_and_sooner_than_gasoline() {
-    // Warunki końca sprężania silnika wysokoprężnego: 40 bar, 850 K.
+    // End-of-compression conditions of a diesel engine: 40 bar, 850 K.
     let ticks_to_ignite = |fuel: Species, o2: f64| -> Option<u32> {
         let mut g = stoich_mixture(fuel, o2, 40.0e5, 850.0);
         let mut t = 850.0f32;
@@ -1771,7 +1763,7 @@ fn diesel_autoignites_from_compression_alone_and_sooner_than_gasoline() {
     if let Some(g) = g {
         assert!(g > d, "benzyna ({g}) powinna zapalić się później niż diesel ({d})");
     }
-    // Zimna mieszanka (500 K, 5 bar) nie zapala się sama przez 2 s.
+    // A cold mixture (500 K, 5 bar) does not ignite by itself within 2 s.
     let mut cold = stoich_mixture(Species::Gasoline, 3.501, 5.0e5, 480.0);
     let (mut t, mut ign) = (480.0f32, 0.0f32);
     for _ in 0..120 {
@@ -1809,10 +1801,10 @@ fn gasoline_evaporates_far_faster_than_diesel() {
     assert!(gas > 100.0 * die, "opary benzyny {gas} vs oleju {die}");
 }
 
-// ── M3: bryły w gazie i cieczy ──────────────────────────────────────
+// ── M3: bodies in gas and liquid ────────────────────────────────────
 
-/// Cylinder pionowy: ściany x = x0−1 i x0+w, dno y = y1; wnętrze x0..x0+w,
-/// y0..y1. Tłok (żelazo) w szerokości wnętrza na górze.
+/// Vertical cylinder: walls x = x0−1 and x0+w, bottom y = y1; interior x0..x0+w,
+/// y0..y1. A piston (iron) as wide as the interior at the top.
 fn cylinder_with_piston(w: i32, y0: usize, y1: usize, x0: usize) -> (Grid, usize) {
     let mut g = Grid::new(x0 + w as usize + 10, y1 + 5);
     for y in 0..=y1 {
@@ -1833,7 +1825,7 @@ fn cylinder_with_piston(w: i32, y0: usize, y1: usize, x0: usize) -> (Grid, usize
 }
 
 fn mean_gas_state_in(g: &Grid, x0: usize, x1: usize, y0: usize, y1: usize) -> (f64, f64, f64) {
-    // Średnia temperatura (ważona masą), ciśnienie i objętość gazu.
+    // Mean temperature (mass-weighted), pressure and volume of the gas.
     let (mut m, mut mt, mut pv, mut vol) = (0.0, 0.0, 0.0, 0.0);
     for y in y0..y1 {
         for x in x0..x1 {
@@ -1861,7 +1853,7 @@ fn slow_piston_compression_is_adiabatic() {
     let below0 = (g.rotating_bodies[piston].pos_y + 1.0).floor() as usize;
     let (t1, p1, v1) = mean_gas_state_in(&g, x0, x0 + w as usize, below0, y1);
     let gamma = species::gamma(&species::air_state(p1, t1), t1);
-    // Tłok w dół o połowę wysokości słupa gazu, powoli (quasi-statycznie).
+    // Piston down by half the height of the gas column, slowly (quasi-statically).
     let travel = (y1 - y0) as f32 / 2.0;
     let steps = 1200;
     for _ in 0..steps {
@@ -1872,7 +1864,7 @@ fn slow_piston_compression_is_adiabatic() {
     for _ in 0..120 {
         g.step_pressure(1.0 / 60.0);
     }
-    // Tylko gaz POD tłokiem (nad nim komórki otwierają się do atmosfery).
+    // Only the gas UNDER the piston (above it the cells open to the atmosphere).
     let below = (g.rotating_bodies[piston].pos_y + 1.0).floor() as usize;
     let (t2, p2, v2) = mean_gas_state_in(&g, x0, x0 + w as usize, below, y1);
     let ratio = v1 / v2;
@@ -1890,7 +1882,7 @@ fn gas_pressure_accelerates_a_free_piston() {
     g.set_gravity(0.0);
     g.add_prismatic_joint(None, piston, (x0 as f32 + 4.5, y0 as f32 - 2.0), (0.0, 1.0), None, 0.0)
         .expect("prowadnica");
-    // Gaz pod tłokiem sprężony 2×.
+    // The gas under the piston compressed 2×.
     for y in y0..y1 {
         for x in x0..x0 + w as usize {
             let i = g.idx(x, y);
@@ -1904,7 +1896,7 @@ fn gas_pressure_accelerates_a_free_piston() {
     let p_above = g.pressure_solved[g.idx(x0 + 5, y0 - 6)] as f64;
     let area = w as f64 * (heat::CELL_SIZE_M as f64).powi(2);
     let mass = g.rotating_bodies[piston].mass_kg as f64;
-    let a_expected = -(p_below - p_above) * area / mass; // w górę (−y)
+    let a_expected = -(p_below - p_above) * area / mass; // upwards (−y)
     g.step_rotating_bodies(1.0 / 60.0);
     let a = g.rotating_bodies[piston].vel_y as f64 * 60.0;
     assert!(a < 0.0, "tłok powinien ruszyć w górę");
@@ -1925,10 +1917,10 @@ fn wooden_block_floats_in_water() {
             cells.push(RotatingBodyCellSpec { dx, dy, material: Material::Wood, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 1.0 });
         }
     }
-    // Zanurzony całkowicie, głęboko pod powierzchnią.
+    // Fully submerged, deep below the surface.
     let b = g.spawn_rotating_body(17.0, 32.0, cells).expect("klocek");
     let y_start = g.rotating_bodies[b].pos_y;
-    // Pełny krok (z podziałem ticku przy szybkim ruchu bryły).
+    // Full step (with tick splitting for fast body motion).
     let mut y_min = y_start;
     for _ in 0..600 {
         g.step(1.0 / 60.0);
@@ -1937,13 +1929,13 @@ fn wooden_block_floats_in_water() {
     let rb = &g.rotating_bodies[b];
     let y_end = rb.pos_y;
     assert!(y_end < y_start - 3.0, "klocek powinien wypłynąć w górę: {y_start} → {y_end}");
-    // Drewno (ρ≈0,6 g/cm³) pływa: środek przy powierzchni (y = 25), nie
-    // wystrzeliwuje w powietrze.
+    // Wood (ρ≈0.6 g/cm³) floats: its centre at the surface (y = 25), it does not
+    // shoot up into the air.
     assert!(y_min > 20.0, "klocek nie powinien wyskoczyć z wody: min y = {y_min}");
     assert!((rb.vel_x.powi(2) + rb.vel_y.powi(2)).sqrt() < 0.5, "klocek powinien się uspokoić: v=({}, {})", rb.vel_x, rb.vel_y);
 }
 
-// ── M5: elementy silnika ────────────────────────────────────────────
+// ── M5: engine parts ────────────────────────────────────────────────
 
 #[test]
 fn valve_actuator_opens_and_closes_a_whole_valve_group() {
@@ -1972,7 +1964,7 @@ fn valve_actuator_opens_and_closes_a_whole_valve_group() {
 
 #[test]
 fn closed_valve_seals_and_open_valve_lets_pressure_through() {
-    // Zbiornik z nadciśnieniem po lewej, zawór w ścianie działowej.
+    // A pressurised tank on the left, a valve in the partition wall.
     let run = |open: bool| -> f32 {
         let mut g = closed_box(30, 12);
         for y in 1..11 {
@@ -2013,8 +2005,8 @@ fn window_mode_handles_angle_wraparound() {
     assert!(n.is_active(120.0, 0.0) && !n.is_active(200.0, 0.0));
 }
 
-/// Wtryskiwacz z dawką: na każde okno kąta wału trafia ta sama masa paliwa
-/// niezależnie od obrotów (wtrysk ciągły: dawka ∝ 1/obroty).
+/// Dosed injector: every crank angle window gets the same fuel mass regardless
+/// of rpm (continuous injection: dose ∝ 1/rpm).
 #[test]
 fn dose_injector_delivers_the_same_fuel_per_cycle_at_any_rpm() {
     let per_rev = |rpm: f32, dose_g: f32, nozzle: f32| -> f64 {
@@ -2069,11 +2061,11 @@ fn injector_sprays_fuel_droplets_until_backpressure_exceeds_rail_pressure() {
     let injected = mist as f64 * combustion::CELL_VOLUME_M3 as f64;
     let used = (fill0 - g.fuel_fraction_at(3, 5)) as f64 * 832.0 * combustion::CELL_VOLUME_M3 as f64;
     assert!((injected - used).abs() < 1e-6 + 1e-3 * used, "masa paliwa zachowana: {injected} vs {used}");
-    // ṁ = 0.7·A·√(2ρΔp): 5 × 1/600 s przy ~199 bar.
+    // ṁ = 0.7·A·√(2ρΔp): 5 × 1/600 s at ~199 bar.
     let expected = 0.7 * 4.0e-6 * (2.0 * 832.0 * 199.0e5f64).sqrt() * 5.0 / 600.0;
     assert!((injected - expected).abs() < 0.05 * expected, "wydatek {injected} kg, z równania kryzy {expected} kg");
 
-    // Komora sprężona ponad ciśnienie wtrysku — nic nie wpływa.
+    // Chamber compressed above the injection pressure: nothing flows in.
     let mut g = make();
     let i = g.idx(5, 5);
     for k in 0..species::NS {
@@ -2183,7 +2175,7 @@ fn debug_crank_energy() {
         g.automation_rules.clear();
         g.automation_prev.clear();
         if variant == 0 {
-            // tylko koło: usuń prowadnicę i korbowód
+            // wheel only: remove the guide and the connecting rod
             g.joints.truncate(1);
             g.rotating_bodies[sc.piston].fixed = true;
         }
@@ -2340,7 +2332,7 @@ fn debug_engine_activity() {
     println!("{reasons:?} active={:?}", g.active_chunk_stats());
     for cy in 0..g.chunks_y { let row: String = (0..g.chunks_x).map(|cx| if g.chunk_active[cy*g.chunks_x+cx] {'#'} else {'.'}).collect(); println!("{row}"); }
     for s in far_samples { println!("{s:?}"); }
-    // Mapa: maks. |u| na chunk (cyfra = m/s, zaokrąglone; '.' < 0.3).
+    // Map: max |u| per chunk (digit = m/s, rounded; '.' < 0.3).
     let cs = g.width / g.chunks_x;
     for cy in 0..g.chunks_y {
         let row: String = (0..g.chunks_x).map(|cx| {
@@ -2601,8 +2593,8 @@ fn profile_sandbox_idle() {
     println!("iters {} rows {:?}", g.last_pressure_iterations(), g.active_row_range());
 }
 
-/// Zapis → odczyt daje stan, z którego symulacja biegnie identycznie jak z
-/// oryginału (silnik w trakcie pracy: bryły, więzy z impulsami, reguły).
+/// Save → load gives a state from which the simulation runs identically to the
+/// original (a running engine: bodies, constraints with impulses, rules).
 #[test]
 fn scene_roundtrip_continues_bit_identically() {
     let mut sc = crate::scenes::engine_otto();
@@ -2617,9 +2609,9 @@ fn scene_roundtrip_continues_bit_identically() {
     assert_eq!(g.save_scene_bytes((0, 0)), copy.save_scene_bytes((0, 0)), "simulation diverged after reload");
 }
 
-/// Solver GPU daje tę samą fizykę co CPU (z dokładnością tolerancji):
-/// krótki horyzont silnika z rozruchem, porównanie ciśnienia w komorze i
-/// prędkości wału.
+/// The GPU solver gives the same physics as the CPU (up to the tolerance): a
+/// short horizon of an engine with start-up, comparing the chamber pressure and
+/// the shaft speed.
 #[test]
 fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
     let Some(gpu) = crate::simulation::gpu_fluid::GpuFluid::new() else {
@@ -2655,8 +2647,8 @@ fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
     assert!((ea - eb).abs() / ea < 1e-3, "gas energy differs: {ea} vs {eb}");
     assert!((pa - pb).abs() / pa < 0.01, "cylinder pressure differs: {pa} vs {pb}");
     assert!((wa - wb).abs() < 0.05 * wa.abs().max(1.0), "crank speed differs: {wa} vs {wb}");
-    // Pola: RMS różnicy ciśnienia (względem nadciśnienia) i prędkości ścianek
-    // po komórkach otwartych w obu siatkach.
+    // Fields: RMS of the pressure difference (relative to the overpressure) and of
+    // face velocities over cells open in both grids.
     let (ga, gb) = (&a.grid, &b.grid);
     let (mut dp2, mut p2, mut du2, mut u2, mut n) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0usize);
     for i in 0..ga.material.len() {
@@ -2680,12 +2672,11 @@ fn gpu_and_cpu_pressure_solvers_agree_on_engine_scene() {
 }
 
 
-// ── M8: testy akceptacyjne silników (wolne — uruchamiać z --ignored) ──
+// ── M8: engine acceptance tests (slow: run with --ignored) ──
 
-/// Silnik Otto jest dwustanowy (chaos): przebiegi różniące się o 0,001 K w
-/// jednej komórce kończą się na ~80 albo ~300 obr/min. Ziarno ≠ 0 zaburza
-/// temperaturę jednej komórki komory o ziarno·10⁻³ K — testy oceniają kilka
-/// przebiegów zamiast jednego.
+/// The Otto engine is bistable (chaos): runs differing by 0.001 K in one cell end
+/// at ~80 or ~300 rpm. A seed ≠ 0 perturbs the temperature of one chamber cell
+/// by seed·10⁻³ K; the tests judge several runs instead of one.
 fn otto_perturbed(seed: u32) -> crate::scenes::EngineScene {
     let mut sc = crate::scenes::engine_otto();
     if seed > 0 {
@@ -2720,7 +2711,7 @@ fn accept_engine_seeded(diesel: bool, remove_spark: bool, ticks: usize, remove_s
         g.step(1.0 / 60.0);
         let w = g.body_kinematics(sc.flywheel).unwrap().3;
         rpm.push(w * 60.0 / std::f32::consts::TAU);
-        // Zapłon: komórka w komorze powyżej 1500 K.
+        // Ignition: a cell in the chamber above 1500 K.
         let tmax = (111..=130).flat_map(|x| (135..180).map(move |y| (x, y))).filter(|&(x, y)| g.gas_open(g.idx(x, y))).map(|(x, y)| g.temperature_at(x, y)).fold(0.0f32, f32::max);
         let hot = tmax > 1500.0;
         if hot && !was_hot {
@@ -2737,7 +2728,7 @@ fn accept_engine_seeded(diesel: bool, remove_spark: bool, ticks: usize, remove_s
 #[test]
 #[ignore]
 fn accept_otto_keeps_running_without_starter() {
-    // Większość z trzech przebiegów (silnik dwustanowy — patrz otto_perturbed).
+    // The majority of three runs (bistable engine, see otto_perturbed).
     let (mut ok, mut bad) = (0, 0);
     for seed in 0..3 {
         let (rpm, fires) = accept_engine_seeded(false, false, 900, Some(200), seed);
@@ -2757,12 +2748,12 @@ fn accept_otto_keeps_running_without_starter() {
 #[test]
 #[ignore]
 fn accept_otto_without_spark_does_not_start() {
-    // Rozrusznik kręci 5 s, potem zostaje odłączony: bez iskry nie ma
-    // zapłonu (benzyna przy tym sprężeniu nie zapala się sama) i wał staje.
+    // The starter cranks for 5 s, then is disconnected: without a spark there is no
+    // ignition (gasoline does not self-ignite at this compression) and the shaft stops.
     let (rpm, fires) = accept_engine(false, true, 600, Some(300));
     let tail = &rpm[480..];
-    // Wał może się jeszcze kołysać na sprężynie gazowej (zamknięte zawory),
-    // ale nie obraca się: średnia prędkość ze znakiem ≈ 0.
+    // The shaft may still rock on the gas spring (closed valves), but it does not
+    // turn: the mean signed speed ≈ 0.
     let mean = tail.iter().sum::<f32>() / tail.len() as f32;
     println!("fires={fires} tail mean rpm={mean:.1}");
     assert_eq!(fires, 0, "petrol must not ignite without a spark at this compression");
@@ -2780,8 +2771,8 @@ fn accept_diesel_ignites_by_compression() {
 }
 
 
-/// Stabilność silnika: brak skoków prędkości gazu (> 700 m/s) i NaN przez
-/// 300 ticków z zapłonami (wolny, --ignored).
+/// Engine stability: no gas velocity spikes (> 700 m/s) and no NaN over 300
+/// ticks with ignitions (slow, --ignored).
 #[test]
 #[ignore]
 fn engine_gas_stays_physical() {
@@ -2820,8 +2811,8 @@ fn engine_gas_stays_physical() {
 #[ignore]
 fn tune_otto_firing_rate() {
     use crate::simulation::automation::Actuator;
-    // Strojenie dema: GATE (obr/min), NOZZLE (mm²), LOAD (N·m), TICKS —
-    // bez zmiennych środowiska używa wartości ze sceny.
+    // Demo tuning: GATE (rpm), NOZZLE (mm²), LOAD (N·m), TICKS; without environment
+    // variables it uses the scene's values.
     let gate: Option<f32> = std::env::var("GATE").ok().and_then(|v| v.parse().ok());
     let nozzle: Option<f32> = std::env::var("NOZZLE").ok().and_then(|v| v.parse().ok());
     let ticks: usize = std::env::var("TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
@@ -2852,7 +2843,7 @@ fn tune_otto_firing_rate() {
         {
             let ang = g.body_kinematics(sc.flywheel).unwrap().2.to_degrees().rem_euclid(720.0);
             if ang >= 330.0 && ang < 345.0 && t >= 200 && t < 700 {
-                // Mieszanka w cylindrze nad tłokiem i przy świecy.
+                // Mixture in the cylinder above the piston and at the plug.
                 let ptop = g.rotating_bodies[sc.piston].pos_y - 2.0;
                 let (mut fv, mut fm, mut o2, mut n) = (0.0f32, 0.0f32, 0.0f32, 0);
                 for x in 111..=130 { for y in 140..(ptop as usize) {
@@ -2884,8 +2875,8 @@ fn tune_otto_firing_rate() {
     println!("GATE={gate:?} NOZZLE={nozzle:?}: fires={fires} cycles={:.1}{line}", (a - a0) / (4.0 * std::f32::consts::PI));
 }
 
-/// Zapłon jest widoczny w obrazie: podczas spalania w cylindrze pojawiają
-/// się jasne (żółto-pomarańczowe) piksele (wolny, --ignored).
+/// Ignition is visible in the image: during combustion bright (yellow-orange)
+/// pixels appear in the cylinder (slow, --ignored).
 #[test]
 #[ignore]
 fn combustion_is_visible_in_render() {
@@ -2916,16 +2907,16 @@ fn combustion_is_visible_in_render() {
 
 
 
-/// Silnik da się zatrzymać jak prawdziwy: zatkanie dolotu albo wydechu stalą
-/// albo odcięcie paliwa (reguła wtrysku wyłączona) — po kilku sekundach wał
-/// stoi (rozrusznik działa tylko przez pierwsze 8 s). Wolny, --ignored.
+/// The engine can be stopped like a real one: blocking the intake or exhaust with
+/// steel or cutting the fuel (injection rule disabled); after a few seconds the
+/// shaft stands still (the starter works only for the first 8 s). Slow, --ignored.
 #[test]
 #[ignore]
 fn accept_otto_stops_when_choked_or_starved() {
     use crate::simulation::automation::Actuator;
     for which in ["intake", "exhaust", "fuel"] {
-        // Silnik musi pracować w chwili zatkania; dwustanowy silnik czasem
-        // pracuje wolno (patrz otto_perturbed) — wtedy kolejne ziarno.
+        // The engine must be running at the moment of blocking; the bistable engine
+        // sometimes runs slowly (see otto_perturbed), then the next seed.
         let mut tested = false;
         for seed in 0..3 {
             let mut sc = otto_perturbed(seed);
@@ -2957,9 +2948,9 @@ fn accept_otto_stops_when_choked_or_starved() {
             }
             let rpm = g.body_kinematics(sc.flywheel).unwrap().3 * 60.0 / std::f32::consts::TAU;
             println!("{which} seed {seed}: rpm before {rpm_at_block:.0}, after 16 s {rpm:.1}");
-            // Zatkany wydech jest przypadkiem granicznym: przy 40° zachodzenia
-            // zaworów spaliny potrafią uciekać przez dolot (kanał dolotowy jest
-            // otwarty), więc wynik zależy od chaotycznych szczegółów przebiegu.
+            // A blocked exhaust is an edge case: with 40° valve overlap the exhaust can
+            // escape through the intake (the intake port is open), so the result depends on
+            // chaotic details of the run.
             if which != "exhaust" {
                 assert!(rpm.abs() < 5.0, "{which}: engine should have stopped, rpm {rpm}");
             }
@@ -2970,7 +2961,7 @@ fn accept_otto_stops_when_choked_or_starved() {
     }
 }
 
-// ── Mechanika: przekładnie, listwa, sprężyna, sprzęgło ──────────────────
+// ── Mechanics: gears, rack, spring, clutch ──────────────────────────────
 
 fn disc(g: &mut Grid, cx: i32, cy: i32, r: i32) -> usize {
     let mut cells = Vec::new();
@@ -3027,7 +3018,7 @@ fn rack_and_pinion_converts_rotation_to_travel() {
     let p = disc(&mut g, 60, 30, 8);
     let (px, py, _, _) = g.body_kinematics(p).unwrap();
     g.add_revolute_joint(None, p, (px, py), Some(crate::simulation::joints::Motor { speed_rad_s: 2.0, max_torque: 1.0e5 }), 0.0).unwrap();
-    // Listwa 60×3 pod kołem, na prowadnicy poziomej.
+    // A 60×3 rack under the wheel, on a horizontal guide.
     let mut cells = Vec::new();
     for dx in 0..60 {
         for dy in 0..3 {
@@ -3047,7 +3038,7 @@ fn rack_and_pinion_converts_rotation_to_travel() {
     let travel_m = (rx1 - rx) * heat::CELL_SIZE_M;
     let r_m = g.body_radius_cells(p) * heat::CELL_SIZE_M;
     println!("rotation {:.3} rad, travel {travel_m:.4} m, r = {r_m:.3} m", a1 - a0);
-    // Styk pod kołem: obwód w dole porusza się w −x przy ω > 0 (y w dół).
+    // Contact under the wheel: the rim at the bottom moves in −x for ω > 0 (y down).
     assert!((travel_m - (-r_m * (a1 - a0))).abs() < 0.02 * (r_m * (a1 - a0)).abs(), "travel {travel_m} vs {}", -r_m * (a1 - a0));
     assert!((ry1 - ry).abs() < 0.05, "rack stays on its slide");
 }
@@ -3060,7 +3051,7 @@ fn spring_oscillates_with_the_right_period() {
     let (mx, my, _, _) = g.body_kinematics(m).unwrap();
     let k = 2000.0;
     g.add_spring_joint(None, (mx, my - 20.0), m, (mx, my), k, 0.0).unwrap();
-    // Wychylenie o 0,25 m w dół i swobodne drgania.
+    // A 0.25 m downward displacement and free oscillation.
     g.rotating_bodies[m].pos_y += 5.0;
     let mass = g.body_mass_kg(m);
     let mut crossings = Vec::new();
@@ -3100,7 +3091,7 @@ fn clutch_disengages_and_reengages_without_a_jolt() {
     println!("disengaged: wa={:.2} wb={:.2}", omega(&g, a), omega(&g, b));
     assert!(omega(&g, a).abs() < 0.1, "driver stopped");
     assert!(omega(&g, b) > 4.5, "free wheel keeps spinning while disengaged");
-    // Ponowne sprzęgnięcie: wspólna prędkość, bez skoku kąta.
+    // Re-engaging: a common speed, no angle jump.
     let b_angle = g.body_kinematics(b).unwrap().2;
     g.set_joint_engaged(belt, true);
     g.step_rotating_bodies(1.0 / 60.0);
@@ -3114,7 +3105,7 @@ fn clutch_disengages_and_reengages_without_a_jolt() {
 #[test]
 fn mechanisms_demo_works() {
     let (mut g, _) = crate::scenes::mechanisms_demo();
-    // Bryły: 0 mała zębatka, 1 duża, 2 koło pasowe, 3 zębatka podnośnika, 4 listwa, 5 ciężar, 6 ciężarek.
+    // Bodies: 0 small gear, 1 large, 2 pulley, 3 lift pinion, 4 rack, 5 weight, 6 spring weight.
     let rack_y0 = g.body_kinematics(4).unwrap().1;
     let bob_y0 = g.body_kinematics(6).unwrap().1;
     let mut pulley_before = 0.0;
@@ -3143,8 +3134,8 @@ fn mechanisms_demo_works() {
 }
 
 
-/// Rzędowa czwórka: każdy cylinder zapala, wał kręci się bez rozrusznika
-/// (wolny, --ignored).
+/// Inline four: every cylinder fires, the shaft turns without the starter (slow,
+/// --ignored).
 #[test]
 #[ignore]
 fn accept_inline4_runs() {
@@ -3175,8 +3166,8 @@ fn accept_inline4_runs() {
     assert!(mean > 100.0 && min > 40.0, "crankshaft keeps turning without the starter: mean {mean}, min {min}");
 }
 
-/// Silnik z maszyną: sprzęgło łączy pasek dopiero powyżej 220 obr/min, a
-/// koło robocze kręci się razem z silnikiem (wolny, --ignored).
+/// Engine with a machine: the clutch engages the belt only above 220 rpm, and the
+/// work wheel turns together with the engine (slow, --ignored).
 #[test]
 #[ignore]
 fn accept_engine_drives_machine_through_clutch() {
@@ -3211,7 +3202,7 @@ fn max_t_in(g: &Grid, x0: usize, x1: usize, y0: usize, y1: usize) -> f32 {
     (x0..x1).flat_map(|x| (y0..y1).map(move |y| (x, y))).filter(|&(x, y)| g.gas_open(g.idx(x, y))).map(|(x, y)| g.temperature_at(x, y)).fold(0.0f32, f32::max)
 }
 
-/// V2 (90°): zapalają oba cylindry, wał kręci się bez rozrusznika.
+/// V2 (90°): both cylinders fire, the shaft turns without the starter.
 #[test]
 #[ignore]
 fn accept_v2_runs() {
@@ -3237,8 +3228,8 @@ fn accept_v2_runs() {
     assert!(mean > 100.0, "runs without starter: {mean}");
 }
 
-/// Bokser: dwa przeciwległe cylindry, oba zapalają na przemian, wał kręci
-/// się bez rozrusznika.
+/// Boxer: two opposed cylinders, both fire alternately, the shaft turns without
+/// the starter.
 #[test]
 #[ignore]
 fn accept_boxer_runs() {
@@ -3264,8 +3255,8 @@ fn accept_boxer_runs() {
     assert!(mean > 100.0, "runs without starter: {mean}");
 }
 
-/// Bokser z wtryskiem dawkowanym rozkręca się do ~600 obr/min (cel 650,
-/// lekkie obciążenie) i zapala w obu cylindrach prawie w każdym cyklu.
+/// Boxer with dosed injection spins up to ~600 rpm (target 650, light load) and
+/// fires in both cylinders in almost every cycle.
 #[test]
 #[ignore]
 fn accept_boxer_revs_high_with_dose_injection() {
@@ -3293,7 +3284,7 @@ fn accept_boxer_revs_high_with_dose_injection() {
     assert!(fires[0].min(fires[1]) as f32 > 0.8 * fires[0].max(fires[1]) as f32, "both cylinders fire alike: {fires:?}");
 }
 
-/// Suwak docelowych obrotów: obniżenie progu bramek RPM zwalnia silnik.
+/// Target speed slider: lowering the RPM gate threshold slows the engine down.
 #[test]
 #[ignore]
 fn accept_target_rpm_slows_engine() {
@@ -3316,15 +3307,15 @@ fn accept_target_rpm_slows_engine() {
     let (f, s) = (fast.iter().sum::<f32>() / fast.len() as f32, slow.iter().sum::<f32>() / slow.len() as f32);
     println!("target 300: {f:.0} rpm, target 200: {s:.0} rpm");
     assert!(f > 250.0, "runs near the default target: {f}");
-    // Regulator „hit-and-miss” (pomija cały cykl wtrysku) trzyma średnią
-    // trochę powyżej progu; poniżej ~170 obr/min lekkie koło przy 600 N·m
-    // obciążenia nie przeciąga przez sprężanie i silnik gaśnie.
+    // The "hit-and-miss" governor (skips a whole injection cycle) keeps the mean a
+    // little above the threshold; below ~170 rpm a light wheel with a 600 N·m load
+    // does not pull through compression and the engine stalls.
     assert!(s < 0.85 * f && s > 170.0, "slows down to the new target but keeps running: {s} vs {f}");
 }
 
-/// Docelowe obroty: odczyt i zmiana progów bramek RPM, także przez łańcuch
-/// wału (rzędowa czwórka: cztery koła, każde z własną bramką), oraz
-/// dodanie ograniczenia do reguł wtrysku silnika gracza.
+/// Target speed: reading and changing RPM gate thresholds, also through the shaft
+/// chain (inline four: four wheels, each with its own gate), and adding a limit
+/// to the injection rules of the player's engine.
 #[test]
 fn target_rpm_sets_rpm_gates_through_chained_shafts() {
     let mut sc = crate::scenes::engine_inline4();
@@ -3333,10 +3324,10 @@ fn target_rpm_sets_rpm_gates_through_chained_shafts() {
     assert_eq!(g.set_rpm_limit(sc.flywheel, 180.0), 4, "all four cylinders' injector gates");
     let gates: Vec<f32> = g.automation_rules().iter().filter_map(|r| r.gate).filter(|g| matches!(g.sensor, Sensor::BodyRpm { .. })).map(|g| g.threshold).collect();
     assert_eq!(gates, vec![180.0; 4]);
-    // Starter (reguła na czujniku RPM, nie bramka) bez zmian.
+    // The starter (a rule on the RPM sensor, not a gate) unchanged.
     assert_eq!(g.automation_rules()[sc.starter_rule].threshold, 40.0);
 
-    // Silnik gracza bez bramki: przycisk dodaje ją do reguł wtrysku.
+    // A player engine without a gate: the button adds one to the injection rules.
     for r in 0..g.automation_rules().len() {
         if let Some(rule) = g.automation_rule_mut(r) {
             if matches!(rule.gate, Some(crate::simulation::automation::Gate { sensor: Sensor::BodyRpm { .. }, .. })) {
@@ -3351,7 +3342,7 @@ fn target_rpm_sets_rpm_gates_through_chained_shafts() {
     assert_eq!(g.rpm_limit(sc.flywheel), Some(250.0));
 }
 
-/// Sprężarka: silnik przez sprzęgło pompuje powietrze do zbiornika.
+/// Compressor: the engine pumps air into the tank through the clutch.
 #[test]
 #[ignore]
 fn accept_compressor_fills_tank() {
@@ -3377,7 +3368,7 @@ fn accept_compressor_fills_tank() {
 }
 
 
-/// Wiatrak: dmuchawa rozkręca wirnik, pasek ×4 kręci kołem roboczym.
+/// Windmill: the blower spins up the rotor, the ×4 belt turns the work wheel.
 #[test]
 #[ignore]
 fn accept_windmill_spins() {
@@ -3393,8 +3384,8 @@ fn accept_windmill_spins() {
 
 
 
-/// Koło wodne: woda spływająca na czerpaki kręci koło w jedną stronę;
-/// woda zachowana.
+/// Water wheel: water flowing onto the scoops turns the wheel one way; water is
+/// conserved.
 #[test]
 #[ignore]
 fn accept_water_wheel_turns() {
@@ -3424,8 +3415,8 @@ fn accept_water_wheel_turns() {
 }
 
 
-/// Zawór zwrotny: zbiornik 3 bar z zaworem w prawej ścianie. Zawór skierowany
-/// na zewnątrz wypuszcza gaz (otwiera się sam), skierowany do środka trzyma.
+/// Check valve: a 3 bar tank with a valve in the right wall. A valve pointing
+/// outwards releases gas (opens by itself), one pointing inwards holds.
 #[test]
 fn check_valve_passes_one_way_only() {
     use crate::simulation::species;
@@ -3464,8 +3455,8 @@ fn check_valve_passes_one_way_only() {
 }
 
 
-/// Zbiorniki połączone przy dnie przez zawór zwrotny: woda przepływa z
-/// wyższego poziomu do niższego tylko w kierunku zaworu.
+/// Tanks connected at the bottom through a check valve: water flows from the
+/// higher level to the lower one only in the valve's direction.
 #[test]
 fn liquid_flows_through_check_valve_one_way() {
     let run = |dir: u8| -> (usize, usize) {
@@ -3488,18 +3479,18 @@ fn liquid_flows_through_check_valve_one_way() {
     let (_, a_back) = run(1);
     println!("tank A water: start {a0}, valve forward {a_fwd}, valve backward {a_back}");
     assert!(a_fwd + 40 < a0, "water flows from the high tank through the valve: {a0} -> {a_fwd}");
-    // Kilka komórek z górnej warstwy rozpryskuje automat cieczy w pierwszym
-    // ticku niezależnie od zaworu — dopuszczalna różnica.
+    // The liquid automaton splashes a few cells of the top layer in the first tick
+    // regardless of the valve; an acceptable difference.
     assert!(a_back + 5 >= a0, "reversed check valve blocks the flow: {a0} -> {a_back}");
 }
 
-/// Zbiornik z powietrzem pod nadciśnieniem wypycha wodę rurą do góry.
+/// A tank with pressurised air pushes water up a pipe.
 #[test]
 fn pressurized_air_pushes_water_up_a_pipe() {
     use crate::simulation::species;
     let mut g = Grid::new(48, 64);
     let steel = Material::SteelPipe;
-    // Zbiornik x 4..30, y 4..44 (ścianki), połączony przy dnie z rurą x 31..32.
+    // Tank x 4..30, y 4..44 (walls), connected at the bottom to a pipe x 31..32.
     for x in 4..=33 { g.set_material(x, 45, steel); }
     for x in 4..=30 { g.set_material(x, 4, steel); }
     for y in 4..=45 { g.set_material(4, y, steel); g.set_material(33, y, steel); }
@@ -3519,8 +3510,8 @@ fn pressurized_air_pushes_water_up_a_pipe() {
 }
 
 
-/// Pompa wody: tłok bezpośrednio na wodzie i dwa zawory zwrotne przenoszą
-/// wodę z dolnego zbiornika do górnego; woda zachowana.
+/// Water pump: a piston directly on the water and two check valves move water
+/// from the lower tank to the upper one; water is conserved.
 #[test]
 #[ignore]
 fn accept_water_pump_lifts_water() {
@@ -3540,9 +3531,9 @@ fn accept_water_pump_lifts_water() {
 
 
 
-/// Urządzenie GPU przenoszone między światami (wczytanie sceny w grze):
-/// silnik → piaskownica innych wymiarów z wybuchem → świeży silnik, który
-/// musi zgadzać się z CPU jak przy pierwszym użyciu.
+/// GPU device carried between worlds (loading a scene in the game): engine →
+/// sandbox of different dimensions with an explosion → a fresh engine, which
+/// must agree with the CPU as on first use.
 #[test]
 #[ignore]
 fn gpu_solver_survives_world_switch() {
@@ -3578,12 +3569,12 @@ fn gpu_solver_survives_world_switch() {
     assert!(rel < 0.05, "engine after world switch differs from CPU: {rel}");
 }
 
-/// Woda w jednym czerpaku unieruchomionego koła wodnego: moment od płynu =
-/// ciężar wody × ramię (hydrostatyka w czerpaku, ciśnienie pod bryłą).
+/// Water in one scoop of an immobilised water wheel: torque from the fluid =
+/// water weight × arm (hydrostatics in the scoop, pressure under the body).
 #[test]
 fn water_in_a_wheel_bucket_gives_weight_torque() {
     let (mut g, _) = crate::scenes::water_wheel_demo();
-    // Bez zbiornika i rynny.
+    // Without the tank and the chute.
     for y in 10..=50 {
         for x in 10..=139 {
             if g.material_at(x, y) != Material::Empty {
@@ -3615,9 +3606,8 @@ fn water_in_a_wheel_bucket_gives_weight_torque() {
     assert!((torque - expected).abs() < 0.15 * expected, "fluid torque = weight × lever: {torque} vs {expected}");
 }
 
-/// Drewniane klocki różnych kształtów, wypuszczone z różnych głębokości,
-/// wypływają i uspokajają się przy powierzchni (y = 25) bez wyrzucania z
-/// wody.
+/// Wooden blocks of various shapes, released from various depths, float up and
+/// settle at the surface (y = 25) without being thrown out of the water.
 #[test]
 fn wooden_blocks_of_any_shape_settle_at_the_surface() {
     for &(x0, y0, w, hgt) in &[(12.0f32, 30.0f32, 6, 4), (20.0, 34.0, 6, 4), (16.0, 31.0, 8, 3), (18.0, 33.0, 4, 4), (14.0, 30.5, 10, 2)] {
@@ -3657,8 +3647,8 @@ fn wooden_blocks_of_any_shape_settle_at_the_surface() {
 
 
 
-/// Siłownik pneumatyczny: powietrze ze zbiornika podnosi tłok z ciężarem
-/// (zawór zamyka się u góry), po otwarciu spustu ciężar wraca na dół.
+/// Pneumatic actuator: air from the tank lifts the piston with a weight (the
+/// valve closes at the top), after the exhaust opens the weight returns down.
 #[test]
 #[ignore]
 fn accept_pneumatic_actuator_lifts_and_lowers() {
@@ -3689,9 +3679,9 @@ fn accept_pneumatic_actuator_lifts_and_lowers() {
 
 
 
-/// Diagnostyka: wydatek przez szczelinę w ściance zbiornika vs teoria
-/// izentropowa (poddźwiękowa / dławiona), Mach w gardle, wrażliwość na Δt.
-/// Parametry: DIAG_RATIOS, DIAG_WIDTHS, DIAG_DT (listy rozdzielone przecinkami).
+/// Diagnostics: flow through a gap in a tank wall vs isentropic theory
+/// (subsonic / choked), Mach in the throat, sensitivity to Δt.
+/// Parameters: DIAG_RATIOS, DIAG_WIDTHS, DIAG_DT (comma-separated lists).
 #[test]
 #[ignore]
 fn diag_orifice_discharge() {
@@ -3706,8 +3696,8 @@ fn diag_orifice_discharge() {
     let t_meas0 = 0.0167f32;
     let cs = heat::CELL_SIZE_M as f64;
     let (w, h) = (240usize, 140usize);
-    let (tx0, tx1, ty0, ty1) = (10usize, 170usize, 20usize, 120usize); // wnętrze zbiornika [x0,x1)×[y0,y1)
-    let wall_x = tx1; // prawa ścianka
+    let (tx0, tx1, ty0, ty1) = (10usize, 170usize, 20usize, 120usize); // tank interior [x0,x1)×[y0,y1)
+    let wall_x = tx1; // right wall
     println!("ratio width dt     | mdot_sim  mdot_th   sim/th | Ma_max  umax   p_tank/pa  T_tank");
     for &width in &widths {
         for &ratio in &ratios {
@@ -3755,7 +3745,7 @@ fn diag_orifice_discharge() {
                     if s >= s0 {
                         let (p, t) = tank_pt(&g);
                         p_sum += p; t_sum += t; ns += 1.0;
-                        // Ścianki u wokół gardła.
+                        // u faces around the throat.
                         for y in hy0..hy0 + width {
                             for x in wall_x - 2..=wall_x + 3 {
                                 let u = g.face_u[y * (w + 1) + x] as f64;
@@ -3790,8 +3780,8 @@ fn diag_orifice_discharge() {
     }
 }
 
-/// Diagnostyka: przebieg ciśnienia w zbiorniku 2×2 m przy szczelinie
-/// 0 (szczelność) i 1 komórki, p0 = 2 bar.
+/// Diagnostics: pressure trace in a 2×2 m tank with a gap of 0 (tightness) and
+/// 1 cell, p0 = 2 bar.
 #[test]
 #[ignore]
 fn diag_orifice_trace() {
@@ -3838,10 +3828,10 @@ fn diag_orifice_trace() {
     }
 }
 
-/// Diagnostyka: bokser przy wysokim docelowym RPM (DIAG_TARGET, domyślnie
-/// 650) — per cylinder i cykl 720°: zapłon (szczyt T w suwie pracy),
-/// ciśnienie w cylindrze przy otwarciu dolotu, cofanie się gazu w kanale
-/// dolotowym (najmniejsza prędkość wlotu) i najwięcej CO₂ w kanale.
+/// Diagnostics: boxer at a high target RPM (DIAG_TARGET, default 650); per
+/// cylinder and 720° cycle: ignition (peak T in the power stroke), cylinder
+/// pressure at intake opening, gas backflow in the intake port (lowest inlet
+/// velocity) and the most CO₂ in the port.
 #[test]
 #[ignore]
 fn diag_boxer_high_rpm() {
@@ -3855,7 +3845,7 @@ fn diag_boxer_high_rpm() {
     if let Some(load) = std::env::var("DIAG_LOAD").ok().and_then(|s| s.parse::<f32>().ok()) {
         g.set_joint_friction(sc.crank_joint, load);
     }
-    // (faza GMP zapłonu, środek cylindra, komórka kanału dolotowego, znak wlotu)
+    // (firing TDC phase, cylinder centre, intake port cell, inlet sign)
     let cyl = [(270.0f32, (80usize, 200usize), (57usize, 193usize), 1.0f32), (630.0, (160, 200), (183, 193), -1.0)];
     #[derive(Default, Clone, Copy)]
     struct Acc { peak_t: f32, p_ivo: f32, min_in: f32, co2: f32, prev_r: f32, n: usize, fires: usize, phi: f32, fuel_g: f32 }
@@ -3867,10 +3857,10 @@ fn diag_boxer_high_rpm() {
         let a = g.sensor_value(&angle);
         let rpm = g.body_kinematics(fly).unwrap().3 * 60.0 / std::f32::consts::TAU;
         for (k, &(phase, (cx, cy), (dx, dy), s)) in cyl.iter().enumerate() {
-            let r = (a - phase + 360.0).rem_euclid(720.0); // 0 = GMP wydechu (początek dolotu ~700..)
+            let r = (a - phase + 360.0).rem_euclid(720.0); // 0 = exhaust TDC (intake starts ~700..)
             let c = &mut acc[k];
             if c.prev_r >= 0.0 && r < c.prev_r - 360.0 {
-                // nowy cykl: wypisz poprzedni
+                // new cycle: print the previous one
                 c.n += 1;
                 let fired = c.peak_t > 1800.0;
                 if fired { c.fires += 1; }
@@ -3881,8 +3871,8 @@ fn diag_boxer_high_rpm() {
                 c.peak_t = 0.0; c.min_in = f32::MAX; c.co2 = 0.0; c.p_ivo = 0.0;
             }
             c.prev_r = r;
-            // r: dolot ~(−20..200)+360 → tu przesunięte o 360: dolot 340..560, praca 0..140 (720..860)
-            let rel = (r + 360.0).rem_euclid(720.0); // jak w regułach: 0/720 GMP wydechu, 360 GMP zapłonu
+            // r: intake ~(−20..200)+360 → shifted by 360 here: intake 340..560, power 0..140 (720..860)
+            let rel = (r + 360.0).rem_euclid(720.0); // as in the rules: 0/720 exhaust TDC, 360 firing TDC
             if (360.0..520.0).contains(&rel) {
                 c.peak_t = c.peak_t.max(max_t_in(g, cx - 18, cx + 18, cy - 10, cy + 10));
             }
@@ -3890,7 +3880,7 @@ fn diag_boxer_high_rpm() {
                 c.p_ivo = g.absolute_pressure_at(cx, cy) / 1e5;
             }
             if (300.0..330.0).contains(&rel) {
-                // Skład ładunku tuż przed iskrą (cała przestrzeń gazu w cylindrze).
+                // Charge composition right before the spark (the whole gas space in the cylinder).
                 let (mut fuel, mut o2) = (0.0f32, 0.0f32);
                 for x in cx - 18..cx + 18 { for y in cy - 10..cy + 10 {
                     let i = g.idx(x, y);
@@ -3916,8 +3906,8 @@ fn diag_boxer_high_rpm() {
     println!("fuel: left drop {} / 108, right drop {} / 108, tank {tank}, manifold samples {manifold:?}", col(45), col(195));
 }
 
-/// Wankel: wirnik bez kolizji, przekładnia 1:3 i łańcuch 1:1 do koła;
-/// zapis sceny zachowuje flagę kolizji.
+/// Wankel: rotor without collision, 1:3 gear and 1:1 chain to the wheel; saving
+/// the scene keeps the collision flag.
 #[test]
 fn wankel_scene_builds_and_saves_no_collide() {
     let sc = crate::scenes::engine_wankel();
@@ -3932,7 +3922,7 @@ fn wankel_scene_builds_and_saves_no_collide() {
     assert!(!g2.body_collides(rotor) && g2.body_collides(sc.flywheel));
 }
 
-/// Wankel: zapala, po rozruchu kręci się sam w okolicy regulatora (300).
+/// Wankel: fires, after start-up it runs by itself near the governor (300).
 #[test]
 #[ignore]
 fn accept_wankel_runs() {
@@ -3943,7 +3933,7 @@ fn accept_wankel_runs() {
     let mut tail = Vec::new();
     for t in 0..900 {
         g.step(1.0 / 60.0);
-        // Komora pracy: prawa połowa obudowy pod świecami.
+        // Working chamber: the right half of the housing under the plugs.
         let h = max_t_in(g, 121, 146, 140, 176) > 1800.0;
         if h && !hot { fires += 1; }
         hot = h;
@@ -3957,9 +3947,9 @@ fn accept_wankel_runs() {
     assert!(mean > 200.0 && mean < 420.0, "runs near the governor without starter: {mean}");
 }
 
-/// Wankel: co obrót wału szczytowa temperatura, ciśnienie przy świecach i
-/// błąd przekładni wirnika. DIAG_MOTOR=rad/s — wał napędzany bez paliwa
-/// (sprężanie, szczelność), DIAG_LOAD — obciążenie [N·m], DIAG_SECS.
+/// Wankel: per shaft revolution the peak temperature, the pressure at the plugs
+/// and the rotor gear error. DIAG_MOTOR=rad/s: shaft driven without fuel
+/// (compression, tightness), DIAG_LOAD: load [N·m], DIAG_SECS.
 #[test]
 #[ignore]
 fn diag_wankel() {
@@ -4020,8 +4010,8 @@ fn diag_wankel() {
     }
 }
 
-/// Strażnik NaN: NaN w komórce gazu i w bryle zostaje naprawiony po
-/// podkroku, zamiast rozlać się na cały świat (wtedy gra się zawieszała).
+/// NaN guard: NaN in a gas cell and in a body is repaired after the substep
+/// instead of spreading to the whole world (the game used to hang then).
 #[test]
 fn nan_in_gas_or_body_is_repaired_instead_of_spreading() {
     let mut sc = crate::scenes::engine_wankel();
@@ -4043,7 +4033,7 @@ fn nan_in_gas_or_body_is_repaired_instead_of_spreading() {
     }
 }
 
-/// Świat dema o kluczu z menu (`app::DEMOS`) — do profilowania.
+/// World of the demo with the menu key (`app::DEMOS`), for profiling.
 fn demo_grid(key: &str) -> Grid {
     use crate::scenes as s;
     match key {
@@ -4066,8 +4056,8 @@ fn demo_grid(key: &str) -> Grid {
     }
 }
 
-/// Obciążenie free play: piaskownica ze stosem drewna i kałużą benzyny,
-/// zapalonymi (płomień, dym, gorący pióropusz przez pół świata).
+/// Free play load: a sandbox with a pile of wood and a pool of gasoline, ignited
+/// (flame, smoke, a hot plume across half the world).
 fn sandbox_fire() -> Grid {
     let mut g = crate::scenes::sandbox_world();
     let floor = g.height - 2;
@@ -4088,7 +4078,7 @@ fn sandbox_fire() -> Grid {
     g
 }
 
-/// Ticki rozgrzewki (SBX_WARM, domyślnie 10 s — silniki są już na obrotach).
+/// Warm-up ticks (SBX_WARM, default 10 s: the engines are already up to speed).
 fn profile_warm() -> usize {
     std::env::var("SBX_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(600)
 }
@@ -4096,7 +4086,7 @@ fn profile_warm() -> usize {
 const PROFILE_DEMOS: [&str; 15] =
     ["otto", "diesel", "inline4", "v2", "boxer", "wankel", "clutch", "compressor", "windmill", "pump", "wheel", "pneumatic", "gears", "sandbox", "fire"];
 
-/// Wynik profilu jednej sceny: (ms/tick, średnie podkroki, ms/tick czekania na GPU, oczekiwań/tick).
+/// Profile result of one scene: (ms/tick, mean substeps, ms/tick waiting for the GPU, waits/tick).
 fn profile_demo(key: &str, warm: usize, n: usize, gpu: bool) -> (f64, f64, f64, f64) {
     use crate::simulation::gpu_fluid::{GPU_WAITS, GPU_WAIT_NS};
     use std::sync::atomic::Ordering;
@@ -4195,7 +4185,7 @@ fn bench_diffuse_temperature() {
     println!("compute_body_fluid_forces: {:.3} ms", t.elapsed().as_secs_f64() * 1000.0 / n as f64);
 }
 
-/// Zapis układów ciśnienia ze sceny silnika (do `simulation::mg_lab`):
+/// Capture of pressure systems from an engine scene (for `simulation::mg_lab`):
 /// `SBX_CAPTURE_DIR=/tmp/x SBX_SCENE=otto cargo test --release capture_pressure_systems -- --ignored --nocapture`.
 #[test]
 #[ignore]
@@ -4209,8 +4199,8 @@ fn capture_pressure_systems() {
     let mut g = demo_grid(&key);
     g.set_gpu_solver(crate::simulation::gpu_fluid::GpuFluid::new().map(Box::new));
     for _ in 0..warm { g.step(1.0 / 60.0); }
-    // Dalej na CPU (tam budowany jest układ do zapisu); pierwszy tick bez
-    // zapisu — rozgrzewka q na CPU.
+    // Then on the CPU (where the system for capture is built); the first tick
+    // without capture: the q warm start on the CPU.
     let _ = g.take_gpu_solver();
     g.step(1.0 / 60.0);
     super::fluid::MG_CAPTURE_ON.store(true, Ordering::Relaxed);
@@ -4230,12 +4220,12 @@ fn capture_pressure_systems() {
     println!("saved {} systems to {dir}", caps.len());
 }
 
-/// Wierność przy mniejszej liczbie podkroków brył:
+/// Fidelity with fewer body substeps:
 /// `SBX_FID_SCENES=otto,inline4 SBX_FID_CFG=16:0.25,8:0.5,4:2 cargo test --release substep_fidelity -- --ignored --nocapture`.
-/// SBX_CPU=1 — ścieżka CPU. Dla każdej sceny i konfiguracji (maks. podkroków : maks. przesunięcie
-/// powierzchni na podkrok [komórki]) — średnie obr/min w oknie, szczyt
-/// ciśnienia w pełnych komórkach gazu, najgorszy nadmiar ciśnienia komórki
-/// ciętej nad pełnymi sąsiadami (skoki w rogach), maks. prędkość ścianki.
+/// SBX_CPU=1: the CPU path. For each scene and configuration (max substeps : max
+/// surface displacement per substep [cells]): mean rpm in the window, peak
+/// pressure in full gas cells, the worst pressure excess of a cut cell over its
+/// full neighbours (spikes in corners), max face velocity.
 #[test]
 #[ignore]
 fn substep_fidelity() {
@@ -4287,8 +4277,8 @@ fn substep_fidelity() {
                         if !g.gas_open(i) {
                             continue;
                         }
-                        // Pełne komórki: ciśnienie z równania stanu (zawsze aktualne);
-                        // cięte: rozwiązane (z niego liczą się siły na bryły).
+                        // Full cells: pressure from the equation of state (always current); cut ones:
+                        // the solved one (the forces on bodies are computed from it).
                         let phi = g.cell_phi(i);
                         if phi >= 0.99 {
                             pfull = pfull.max(g.pressure[i]);
@@ -4296,7 +4286,7 @@ fn substep_fidelity() {
                         }
                         let p = g.pressure_solved[i].max(g.pressure[i]);
                         pcut = pcut.max(p);
-                        // Nadmiar nad najwyższym pełnym sąsiadem w promieniu 2.
+                        // Excess over the highest full neighbour within radius 2.
                         let mut nb = 0.0f32;
                         for yy in y.saturating_sub(2)..(y + 3).min(g.height) {
                             for xx in x.saturating_sub(2)..(x + 3).min(w) {
@@ -4329,12 +4319,12 @@ fn substep_fidelity() {
     }
 }
 
-// ── Bilans moli i mas molowych (spalanie, spaliny, detonacje) ──────────
+// ── Mole and molar mass balance (combustion, exhaust, detonations) ─────
 
 use super::ledger::{element_moles, species_atoms};
 
-/// Suma po komórkach siatki: (masa gazu [kg], mole gazu bez cząstek,
-/// mole atomów C, H, O, N).
+/// Sum over grid cells: (gas mass [kg], gas moles excluding particles, moles of
+/// C, H, O, N atoms).
 fn grid_gas_totals(g: &Grid) -> (f64, f64, [f64; 4]) {
     let l = g.matter_ledger();
     (l.gas_kg, l.gas_mol, l.elements)
@@ -4344,8 +4334,8 @@ fn grid_species_kg(g: &Grid, s: Species) -> f64 {
     g.gas.iter().map(|gs| gs[s as usize] as f64).sum::<f64>() * combustion::CELL_VOLUME_M3 as f64
 }
 
-/// Przyrost liczby moli gazu na mol spalonego paliwa z prawdziwej
-/// stechiometrii: CₓHᵧOᵤ + (x + y/4 − z/2) O₂ → x CO₂ + y/2 H₂O.
+/// Increase in gas moles per mole of burnt fuel from the real stoichiometry:
+/// CₓHᵧOᵤ + (x + y/4 − z/2) O₂ → x CO₂ + y/2 H₂O.
 fn delta_moles_per_mol_fuel(fuel: Species) -> f64 {
     let [c, h, o, _] = species_atoms(fuel);
     let o2 = c + h / 4.0 - o / 2.0;
@@ -4354,8 +4344,8 @@ fn delta_moles_per_mol_fuel(fuel: Species) -> f64 {
 
 #[test]
 fn gas_combustion_changes_mole_count_by_true_stoichiometry() {
-    // Mieszanka uboga (1,5× powietrza), żeby całe paliwo spłonęło. Benzyna
-    // +3,5, olej napędowy +5,5, etanol +1 mol gazu na mol paliwa.
+    // A lean mixture (1.5× air), so all the fuel burns. Gasoline +3.5, diesel fuel
+    // +5.5, ethanol +1 mol of gas per mol of fuel.
     for (fuel, o2_per_kg) in [(Species::Gasoline, 3.501), (Species::Diesel, 3.475), (Species::Ethanol, 2.084)] {
         let mut g = stoich_mixture(fuel, 1.5 * o2_per_kg, 101_325.0, 1200.0);
         let (n0, m0, el0) = (species::molar_concentration(&g), species::total_density(&g), element_moles(&g));
@@ -4373,9 +4363,8 @@ fn gas_combustion_changes_mole_count_by_true_stoichiometry() {
         for (k, name) in ["C", "H", "O", "N"].iter().enumerate() {
             assert!((el1[k] - el0[k]).abs() <= 5e-3 * el0[k].max(1e-9), "{fuel:?}: atomy {name} {} → {}", el0[k], el1[k]);
         }
-        // Średnia masa molowa spada (z cięższych cząsteczek paliwa i O₂
-        // powstaje więcej lżejszych), a ciśnienie przy tej samej T rośnie
-        // dokładnie jak liczba moli.
+        // The mean molar mass falls (heavier fuel and O₂ molecules make more lighter
+        // ones), and the pressure at the same T grows exactly like the number of moles.
         let (mm0, mm1) = (m0 / n0, species::mean_molar_mass(&g));
         assert!(mm1 < mm0, "{fuel:?}: masa molowa {mm0} → {mm1}");
         let g0 = stoich_mixture(fuel, 1.5 * o2_per_kg, 101_325.0, 1200.0);
@@ -4384,8 +4373,8 @@ fn gas_combustion_changes_mole_count_by_true_stoichiometry() {
     }
 }
 
-/// Zamknięte pudło ze stali (niezniszczalne — ściany z muru pękają od
-/// nadciśnienia wybuchu i naczynie przestaje być szczelne).
+/// A closed steel box (indestructible: masonry walls crack from the blast
+/// overpressure and the vessel stops being sealed).
 fn steel_box(w: usize, h: usize) -> Grid {
     let mut g = Grid::new(w, h);
     for x in 0..w {
@@ -4399,7 +4388,7 @@ fn steel_box(w: usize, h: usize) -> Grid {
     g
 }
 
-/// Wypełnia wnętrze zamkniętego pudła mieszanką `gas` w temperaturze `t`.
+/// Fills the interior of a closed box with mixture `gas` at temperature `t`.
 fn fill_box_interior(g: &mut Grid, gas: GasState, t: f32) {
     for y in 1..g.height - 1 {
         for x in 1..g.width - 1 {
@@ -4410,9 +4399,9 @@ fn fill_box_interior(g: &mut Grid, gas: GasState, t: f32) {
 
 #[test]
 fn combustion_in_a_closed_vessel_conserves_elements_and_adds_moles() {
-    // Zamknięte naczynie z uboższą mieszanką benzyny; iskra w środku, front
-    // płomienia przechodzi przez naczynie. Masa i atomy zachowane, przyrost
-    // moli = 3,5 × mole faktycznie spalonego paliwa.
+    // A closed vessel with a leaner gasoline mixture; a spark in the middle, the
+    // flame front crosses the vessel. Mass and atoms conserved, mole increase =
+    // 3.5 × moles of fuel actually burnt.
     let mut g = steel_box(24, 14);
     fill_box_interior(&mut g, stoich_mixture(Species::Gasoline, 1.2 * 3.501, 101_325.0, 300.0), 300.0);
     let fuel0 = grid_species_kg(&g, Species::Gasoline);
@@ -4436,7 +4425,7 @@ fn combustion_in_a_closed_vessel_conserves_elements_and_adds_moles() {
     for (k, name) in ["C", "H", "O", "N"].iter().enumerate() {
         assert!((el1[k] - el0[k]).abs() <= 2e-3 * el0[k], "atomy {name}: {} → {}", el0[k], el1[k]);
     }
-    // Spaliny: CO₂ i H₂O w proporcji molowej 8 : 9 (C8H18), poza sadzą.
+    // Exhaust: CO₂ and H₂O in a molar ratio of 8 : 9 (C8H18), excluding soot.
     let co2 = grid_species_kg(&g, Species::CO2) / species::props(Species::CO2).molar_mass;
     let h2o = grid_species_kg(&g, Species::H2O) / species::props(Species::H2O).molar_mass;
     let soot = grid_species_kg(&g, Species::Soot) / species::props(Species::Soot).molar_mass;
@@ -4445,10 +4434,10 @@ fn combustion_in_a_closed_vessel_conserves_elements_and_adds_moles() {
 
 #[test]
 fn exhaust_accumulates_in_a_sealed_room_until_oxygen_runs_out() {
-    // Szczelne pomieszczenie, kolejne porcje oparów benzyny (po 40% tego,
-    // co spala cały tlen) zapalane rozgrzaniem gazu. Po każdym cyklu: mole
-    // = początkowe + wprowadzone paliwo + 3,5 × spalone; CO₂ i H₂O rosną,
-    // O₂ maleje, nigdy poniżej zera; gdy tlen się kończy, paliwo zostaje.
+    // A sealed room, successive portions of gasoline vapour (40% each of what burns
+    // all the oxygen) ignited by heating the gas. After each cycle: moles = initial
+    // + introduced fuel + 3.5 × burnt; CO₂ and H₂O grow, O₂ falls, never below
+    // zero; when the oxygen runs out, fuel remains.
     let mut g = steel_box(20, 12);
     let (_, n_start, _) = grid_gas_totals(&g);
     let o2_kg = grid_species_kg(&g, Species::O2);
@@ -4480,7 +4469,7 @@ fn exhaust_accumulates_in_a_sealed_room_until_oxygen_runs_out() {
         let expected_n = n_start + injected_mol + 3.5 * burned_mol;
         println!("cycle {cycle}: burned {:.1}% of the dose, O2 {:.2}% of start, moles {n:.5} (expected {expected_n:.5})", 100.0 * last_burned_frac, 100.0 * o2 / o2_kg);
         assert!((n - expected_n).abs() < 2e-3 * expected_n, "cykl {cycle}: mole {n} vs bilans {expected_n}");
-        // (Tolerancja 1e-5: zaokrąglenia f32 transportu, gdy nic już nie płonie.)
+        // (Tolerance 1e-5: f32 transport rounding once nothing burns any more.)
         assert!(co2 >= co2_prev * (1.0 - 1e-5) && h2o >= h2o_prev * (1.0 - 1e-5) && o2 <= o2_prev * (1.0 + 1e-5) + 1e-12, "cykl {cycle}: spaliny powinny narastać, a tlen maleć");
         let o2_min = interior.iter().map(|&i| g.gas[i][Species::O2 as usize]).fold(f32::MAX, f32::min);
         assert!(o2_min >= 0.0, "cykl {cycle}: ujemny tlen {o2_min}");
@@ -4492,8 +4481,8 @@ fn exhaust_accumulates_in_a_sealed_room_until_oxygen_runs_out() {
 
 #[test]
 fn gunpowder_detonation_releases_gas_of_the_stated_composition() {
-    // Proch: 43% masy przechodzi w gaz (CO₂ 60%, N₂ 40% masowo) — przyrost
-    // masy i moli gazu w zamkniętym pudle dokładnie taki.
+    // Gunpowder: 43% of the mass turns into gas (CO₂ 60%, N₂ 40% by mass); the gas
+    // mass and mole increase in a closed box is exactly that.
     let mut g = closed_box(16, 16);
     g.set_material(8, 8, Material::Gunpowder);
     let i = g.idx(8, 8);
@@ -4510,17 +4499,17 @@ fn gunpowder_detonation_releases_gas_of_the_stated_composition() {
     assert!(((n1 - n0) - expected_mol).abs() < 1e-3 * expected_mol, "mole gazu z detonacji {}, oczekiwane {expected_mol}", n1 - n0);
     let (dco2, dn2) = (grid_species_kg(&g, Species::CO2) - co2_0, grid_species_kg(&g, Species::N2) - n2_0);
     assert!((dco2 / (dco2 + dn2) - 0.6).abs() < 1e-3, "udział CO₂ w gazach detonacji {}", dco2 / (dco2 + dn2));
-    // Lżejsze N₂ i cięższe CO₂: średnia masa molowa gazów detonacji ~36 g/mol.
+    // Lighter N₂ and heavier CO₂: the mean molar mass of the detonation gases ~36 g/mol.
     let m_det = gas_kg / expected_mol;
     assert!((m_det - 0.0357).abs() < 0.001, "masa molowa gazów detonacji {m_det}");
 }
 
 #[test]
 fn wood_fire_in_a_sealed_room_conserves_mass_and_dies_out_for_lack_of_oxygen() {
-    // Palenisko: drewno osadzone w grubej stalowej podłodze (podparte, więc
-    // nie pęka od nadciśnienia pożaru), odsłonięte od góry. Masa gazu rośnie
-    // dokładnie o spalone paliwo stałe (paliwo + O₂ → CO₂ + H₂O), a ogień
-    // gaśnie, zanim zużyje cały tlen (próg ~70% udziału O₂ otoczenia).
+    // A fireplace: wood set into a thick steel floor (supported, so it does not
+    // crack from the fire's overpressure), open from above. The gas mass grows
+    // exactly by the burnt solid fuel (fuel + O₂ → CO₂ + H₂O), and the fire goes
+    // out before using up all the oxygen (threshold ~70% of the ambient O₂ fraction).
     let (w, h) = (24, 16);
     let mut g = steel_box(w, h);
     for y in h - 4..h - 1 {
@@ -4542,8 +4531,8 @@ fn wood_fire_in_a_sealed_room_conserves_mass_and_dies_out_for_lack_of_oxygen() {
         let before: Vec<f32> = wood.iter().map(|&i| g.fuel_fraction[i]).collect();
         g.step(1.0 / 60.0);
         for (&i, &f0) in wood.iter().zip(&before) {
-            // Spalone = ubytek paliwa w komórce, która dalej jest drewnem
-            // albo wypaliła się na popiół (nie: rozbita na gruz).
+            // Burnt = fuel lost in a cell that is still wood or burnt out to ash (not:
+            // broken into rubble).
             if matches!(g.material[i], Material::Wood | Material::Ash) {
                 let d = (f0 - g.fuel_fraction[i]).max(0.0) as f64 * cell_kg;
                 burned += d;
@@ -4563,11 +4552,11 @@ fn wood_fire_in_a_sealed_room_conserves_mass_and_dies_out_for_lack_of_oxygen() {
     assert!(o2 > 0.5 * o2_frac0 && o2 < 0.95 * o2_frac0, "udział O₂ po zgaśnięciu {o2:.4} (otoczenie {o2_frac0:.4})");
 }
 
-/// Diagnostyka (objaw z free play: chmura ognia „zwija się”, puchnie, potem
-/// znika albo wybucha). Otwarty świat z podłogą, stos drewna i kałuża
-/// benzyny, zapalone; drukuje dryf bilansu gazu per etap ticku, najzimniejszą
-/// komórkę gazu i największe ciśnienie. SBX_GPU=1 — solver na karcie,
-/// SBX_TICKS — długość, SBX_SEALED=1 — świat w stalowym pudle.
+/// Diagnostics (a free play symptom: the fire cloud "curls up", swells, then
+/// vanishes or explodes). An open world with a floor, a pile of wood and a pool
+/// of gasoline, ignited; prints the gas ledger drift per tick stage, the coldest
+/// gas cell and the highest pressure. SBX_GPU=1: solver on the card,
+/// SBX_TICKS: length, SBX_SEALED=1: the world in a steel box.
 #[test]
 #[ignore]
 fn free_play_fire_matter_audit() {
@@ -4635,10 +4624,10 @@ fn free_play_fire_matter_audit() {
     println!("{}", g.audit.as_ref().unwrap().report());
 }
 
-/// Diagnostyka: gorąca bańka powietrza (to samo ciśnienie, 5× mniejsza
-/// gęstość) unosi się w spokojnym powietrzu, bez spalania. Drukuje
-/// największą rozbieżność ciśnienia z równania stanu po transporcie i
-/// ciśnienia z solvera — przy zgodnym transporcie obie są równe.
+/// Diagnostics: a hot bubble of air (the same pressure, 5× lower density) rises
+/// in calm air, without combustion. Prints the largest discrepancy between the
+/// pressure from the equation of state after transport and the pressure from
+/// the solver; with consistent transport both are equal.
 #[test]
 #[ignore]
 fn hot_bubble_pressure_consistency() {
@@ -4669,9 +4658,9 @@ fn hot_bubble_pressure_consistency() {
     }
 }
 
-// ── Zachowanie materii: brzeg świata, bryły, zawory, płomień ────────────
+// ── Matter conservation: world boundary, bodies, valves, flame ──────────
 
-/// Względna zmiana każdej z wielkości bilansu (masa, atomy C, H, O, N).
+/// Relative change of each ledger quantity (mass, C, H, O, N atoms).
 fn ledger_drift(a: &super::ledger::MatterLedger, b: &super::ledger::MatterLedger) -> f64 {
     let rel = |x: f64, y: f64| if x.abs() > 1e-12 { (y - x).abs() / x.abs() } else { (y - x).abs() };
     let mut worst = rel(a.gas_kg, b.gas_kg);
@@ -4683,9 +4672,9 @@ fn ledger_drift(a: &super::ledger::MatterLedger, b: &super::ledger::MatterLedger
 
 #[test]
 fn sealed_world_keeps_every_atom_through_a_gas_fire() {
-    // Bez ścian: tylko szczelny brzeg świata. Obłok benzyny z powietrzem
-    // płonie, gorące spaliny unoszą się do górnej krawędzi — masa i atomy
-    // zostają (spalanie zmienia tylko liczbę moli cząsteczek).
+    // No walls: only the sealed world boundary. A cloud of gasoline and air burns,
+    // the hot exhaust rises to the top edge; mass and atoms stay (combustion
+    // changes only the number of moles of molecules).
     let (w, h) = (40, 30);
     let mut g = Grid::new(w, h);
     g.set_world_boundary(WorldBoundary::Sealed);
@@ -4704,8 +4693,8 @@ fn sealed_world_keeps_every_atom_through_a_gas_fire() {
     let burned = grid_species_kg(&g, Species::CO2) > 1e-6;
     assert!(burned, "obłok powinien się zapalić");
     assert!(l1.gas_mol > l0.gas_mol, "spalanie benzyny dodaje moli: {} → {}", l0.gas_mol, l1.gas_mol);
-    // Masa — dokładnie (zaokrąglenia f32); atomy — z dokładnością
-    // współczynników stechiometrii spalania (jak w teście naczynia zamkniętego).
+    // Mass: exactly (f32 rounding); atoms: up to the precision of the combustion
+    // stoichiometry coefficients (as in the closed vessel test).
     let mass_drift = (l1.gas_kg - l0.gas_kg).abs() / l0.gas_kg;
     assert!(mass_drift < 1e-5, "masa w szczelnym świecie: dryf {mass_drift:.2e} ({l0:?} → {l1:?})");
     let drift = ledger_drift(&l0, &l1);
@@ -4714,12 +4703,12 @@ fn sealed_world_keeps_every_atom_through_a_gas_fire() {
 
 #[test]
 fn open_world_flame_keeps_gas_pressure_consistent_with_the_solver() {
-    // Objaw z free play: przy ognisku powstawała para komórek — kilka bar
-    // obok próżni — wędrująca po świecie (gaz „zwijał się i namnażał”, potem
-    // znikał albo wybuchał). Komórka nagrzana spalaniem w stałej objętości
-    // oddawała gaz w stanie sprężonym: ciśnienie z równania stanu po
-    // transporcie odbiegało od rozwiązania solvera (2 bar obok 1 bar), a w
-    // następnym kroku ta różnica napędzała przepływ. Teraz obie są zgodne.
+    // A free play symptom: next to a fire a pair of cells formed (several bar next
+    // to vacuum) wandering around the world (the gas "curled up and multiplied",
+    // then vanished or exploded). A cell heated by constant-volume combustion gave
+    // away its gas in the compressed state: the pressure from the equation of
+    // state after transport differed from the solver's solution (2 bar next to
+    // 1 bar), and in the next step that difference drove the flow. Now both agree.
     let (w, h) = (64, 48);
     let mut g = crate::scenes::empty_world(w, h);
     let floor = h - 2;
@@ -4733,7 +4722,7 @@ fn open_world_flame_keeps_gas_pressure_consistent_with_the_solver() {
     for k in 0..360 {
         g.step(1.0 / 60.0);
         if k < 30 {
-            continue; // zapłon
+            continue; // ignition
         }
         for i in 0..w * h {
             if g.gas_open(i) && g.pressure_solved[i] > 0.0 {
@@ -4746,9 +4735,8 @@ fn open_world_flame_keeps_gas_pressure_consistent_with_the_solver() {
     }
     println!("max |p_eos/p_solved − 1| = {worst:.3}, cell-ticks off by > 20%: {off}, T_min {t_min:.1} K");
     assert!(grid_species_kg(&g, Species::CO2) > 1e-4, "drewno powinno płonąć");
-    // (Przed poprawką: 97% i ~2200 komórko-ticków; ciepło spalania dodane w
-    // stałej objętości w tym samym kroku daje jeszcze ~60% w pojedynczych
-    // komórkach płomienia.)
+    // (Before the fix: 97% and ~2200 cell-ticks; combustion heat added at constant
+    // volume in the same step still gives ~60% in single flame cells.)
     assert!(worst < 0.8, "ciśnienie gazu po transporcie odbiega od solvera o {:.0}%", worst * 100.0);
     assert!(off < 1500, "zbyt wiele komórek z ciśnieniem niezgodnym z solverem: {off}");
     assert!(t_min > 250.0, "gaz wychłodzony poniżej otoczenia (próżnia za kieszenią): {t_min:.0} K");
@@ -4780,13 +4768,13 @@ fn opening_a_valve_never_creates_gas() {
     g.set_world_boundary(WorldBoundary::Sealed);
     g.set_material(6, 6, Material::Valve);
     let i = g.idx(6, 6);
-    // Postawiony zawór trzyma kieszeń powietrza (postawienie = akcja gracza).
+    // A placed valve holds an air pocket (placing = a player action).
     assert!(species::total_density(&g.gas[i]) > 1.0);
     let l0 = g.matter_ledger();
     g.open_valve_cell(i, Material::ValveOpen);
     g.close_valve_cell(i, Material::Valve);
     assert!(ledger_drift(&l0, &g.matter_ledger()) < 1e-7, "otwarcie zaworu z kieszenią zmieniło ilość gazu");
-    // Opróżniona kieszeń: gaz od sąsiadów, do ich gęstości (bez próżni).
+    // An emptied pocket: gas from the neighbours, up to their density (no vacuum).
     g.gas[i] = species::NO_GAS;
     let l1 = g.matter_ledger();
     g.open_valve_cell(i, Material::ValveOpen);
@@ -4804,8 +4792,8 @@ fn world_boundary_survives_a_scene_roundtrip() {
     assert_eq!(copy.world_boundary(), WorldBoundary::Sealed);
 }
 
-/// Mikrobenchmark etapów po podkrokach na scenie ognia (free play pod
-/// obciążeniem): `cargo test --release bench_fire_stages -- --ignored --nocapture`.
+/// Microbenchmark of stages per substep on the fire scene (free play under load):
+/// `cargo test --release bench_fire_stages -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn bench_fire_stages() {

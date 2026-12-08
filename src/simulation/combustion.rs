@@ -62,11 +62,11 @@ pub const FLAME_HEAT_FRACTION_TO_GAS: f32 = 0.7;
 /// the kinetic limit of the reaction, independent of oxidiser availability.
 pub const KINETIC_MAX_BURN_SECONDS: f32 = 5.0;
 
-// ── Spalanie w fazie gazowej (opary paliw) ───────────────────────────────
+// ── Gas-phase combustion (fuel vapours) ─────────────────────────────────
 
 use super::species::Species;
 
-/// Paliwo spalane jako para w gazie.
+/// Fuel burnt as vapour in the gas.
 #[derive(Clone, Copy, Debug)]
 pub struct GasFuel {
     pub vapor: Species,
@@ -76,7 +76,7 @@ pub struct GasFuel {
     pub wd_ea_j_mol: f64,
     pub wd_fuel_exp: f64,
     pub wd_o2_exp: f64,
-    /// Stechiometria masowa na 1 kg paliwa.
+    /// Mass stoichiometry per 1 kg of fuel.
     pub o2_per_kg: f64,
     pub co2_per_kg: f64,
     pub h2o_per_kg: f64,
@@ -90,7 +90,7 @@ pub struct GasFuel {
 /// Auto-ignition delay correlation τ(p, T) for the Livengood–Wu integral.
 #[derive(Clone, Copy, Debug)]
 pub enum IgnitionDelay {
-    /// Douaud & Eyzat (1978), benzyny: τ[s] = 0.01768·(ON/100)^3.402·p[atm]^−1.7·exp(3800/T).
+    /// Douaud & Eyzat (1978), gasolines: τ[s] = 0.01768·(ON/100)^3.402·p[atm]^−1.7·exp(3800/T).
     DouaudEyzat { octane: f64 },
     /// Wolfer (1938), diesel fuel: τ[s] = 4.4e-4·p[bar]^−1.19·exp(4650/T).
     Wolfer,

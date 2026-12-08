@@ -66,7 +66,7 @@ mod tests {
     fn harmonic_mean_is_dominated_by_the_smaller_conductivity() {
         // Good conductor/insulator boundary: the result is closer to the insulator than
         // the arithmetic mean, which is how real thermal resistance in series behaves.
-        let hm = harmonic_mean(0.026, 2.8); // powietrze vs granit
+        let hm = harmonic_mean(0.026, 2.8); // air vs granite
         assert!(hm < (0.026 + 2.8) / 2.0);
         assert!(hm < 0.1);
     }

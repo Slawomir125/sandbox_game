@@ -17,7 +17,7 @@ pub fn direction_offset(dir: u8) -> (isize, isize) {
     }
 }
 
-/// Stan grupy zaworu zwrotnego (do okienka INSPECT).
+/// State of a check valve group (for the INSPECT window).
 pub struct CheckValveState {
     pub open: bool,
     pub dir: u8,

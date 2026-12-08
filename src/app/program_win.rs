@@ -18,7 +18,7 @@ pub(crate) struct ProgramWin {
     /// Last message (text, is error?).
     msg: Option<(String, bool)>,
     help: bool,
-    /// Pierwsza pokazywana linia listy.
+    /// First visible line of the list.
     scroll: usize,
     /// Text with a syntax error: goes back to the edit field to be fixed.
     retry: Option<String>,

@@ -157,7 +157,7 @@ fn parse_xy(s: &str) -> Result<(usize, usize), String> {
     Ok((parse_u(a)?, parse_u(b)?))
 }
 
-/// "[a,b,...]" po nazwie czujnika → liczby.
+/// "[a,b,...]" after a sensor name → numbers.
 fn bracket_args(s: &str, name: &str) -> Result<Vec<usize>, String> {
     let inner = s
         .strip_prefix(name)
@@ -266,7 +266,7 @@ impl<'a> Opts<'a> {
         Ok(default)
     }
 
-    /// Token z przedrostkiem ("R1", "J0").
+    /// Token with a prefix ("R1", "J0").
     fn prefixed(&self, prefix: &str) -> Option<Result<usize, String>> {
         self.toks.iter().find_map(|t| t.strip_prefix(prefix).filter(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit())).map(parse_u))
     }
@@ -318,7 +318,7 @@ fn parse_actuator(s: &str) -> Result<Actuator, String> {
     }
 }
 
-/// "DOSE 5G" / "DOSE 5" → gramy na cykl (0 = brak).
+/// "DOSE 5G" / "DOSE 5" → grams per cycle (0 = none).
 fn dose(o: &Opts) -> Result<f32, String> {
     match o.key("DOSE") {
         Some(v) => parse_f(v.trim_end_matches('G')),

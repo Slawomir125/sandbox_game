@@ -855,7 +855,7 @@ impl Grid {
             bd.angular_vel += ii * lambda * s2;
         };
 
-        // W poprzek osi.
+        // Across the axis.
         let (s1, s2, k) = constraint_1d(perp);
         if k > 0.0 {
             let cdot = rel_vel(bodies, perp, s1, s2);

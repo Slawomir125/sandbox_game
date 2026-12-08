@@ -627,7 +627,7 @@ impl Grid {
                 Self::solve_joints_velocity(&mut joints, &mut bodies, h);
                 Self::solve_manifolds(&mut manifolds, &mut bodies);
             }
-            // Integracja pozycji.
+            // Position integration.
             for b in bodies.iter_mut() {
                 if b.fixed || b.sleeping {
                     continue;
@@ -690,7 +690,7 @@ impl Grid {
                 let d = new - old;
                 Self::apply_contact_impulse(bodies, &c, t.0 * d, t.1 * d);
             }
-            // Normalne.
+            // Normals.
             if m.count == 1 {
                 let c = m.pts[0];
                 let vn = Self::normal_velocity(bodies, &c);
@@ -793,7 +793,7 @@ impl Grid {
     /// volume is pushed to the neighbours, not compressed.
     fn rasterize_bodies_impl(&mut self, displace: bool, react: bool) {
         let cs = heat::CELL_SIZE_M;
-        // Poprzedni odcisk (do policzenia zmiany φ).
+        // Previous imprint (to compute the change of φ).
         let mut prev: Vec<(usize, f32)> = Vec::with_capacity(self.body_cells_touched.len());
         for &i in &self.body_cells_touched {
             prev.push((i, self.body_fraction[i]));

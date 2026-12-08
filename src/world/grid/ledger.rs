@@ -40,7 +40,7 @@ pub(crate) fn element_moles(g: &GasState) -> [f64; 4] {
 /// sum does not depend on occupancy by bodies).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct MatterLedger {
-    /// Masa gazu [kg].
+    /// Gas mass [kg].
     pub gas_kg: f64,
     /// Moles of gas molecules (excluding particles: mists and soot).
     pub gas_mol: f64,
@@ -98,7 +98,7 @@ pub(crate) struct StageAudit {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl StageAudit {
-    /// Tabela do wydruku w testach diagnostycznych.
+    /// Table for printing in diagnostic tests.
     pub fn report(&self) -> String {
         let mut s = String::from("stage        Δkg          |Δkg|        Δmol         ΔC           ΔH           ΔO           ΔN\n");
         for (stage, d, abs) in &self.drift {

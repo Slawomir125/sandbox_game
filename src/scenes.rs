@@ -178,10 +178,10 @@ pub fn build_cylinder(g: &mut Grid, dx: isize, crank_deg: f32, cycle_deg: f32, i
             g.set_material(x, supply_y + 1, steel);
         }
     }
-    // Zbiornik 8×10 z odpowietrzeniem w pokrywie.
+    // Tank 8×10 with a vent in the lid.
     let (tx0, tx1, ty0, ty1) = (supply_x - 7, supply_x, 70usize, 79usize);
     rect(g, tx0 - 1, ty0 - 1, tx1 + 1, ty0 - 1, steel);
-    g.set_material(tx0, ty0 - 1, Material::Empty); // odpowietrzenie
+    g.set_material(tx0, ty0 - 1, Material::Empty); // vent
     rect(g, tx0 - 1, ty0, tx0 - 1, ty1 + 1, steel);
     rect(g, tx1 + 1, ty0, tx1 + 1, ty1 + 1, steel);
     for x in tx0 - 1..tx1 {
@@ -536,7 +536,7 @@ fn shared_fuel_line(g: &mut Grid, drops: &[usize], supply_y: usize) {
     let mid = CX as usize; // 120
     let row = 82usize;
     let (x_lo, x_hi) = (*drops.iter().min().unwrap(), *drops.iter().max().unwrap());
-    // Zbiornik 24×12 (x 108..131, y 62..73) z odpowietrzeniem w pokrywie.
+    // Tank 24×12 (x 108..131, y 62..73) with a vent in the lid.
     let (tx0, tx1, ty0, ty1) = (mid - 12, mid + 11, 62usize, 73usize);
     rect(g, tx0 - 1, ty0 - 1, tx1 + 1, ty0 - 1, steel);
     g.set_material(tx0, ty0 - 1, Material::Empty);
@@ -544,7 +544,7 @@ fn shared_fuel_line(g: &mut Grid, drops: &[usize], supply_y: usize) {
     rect(g, tx1 + 1, ty0, tx1 + 1, ty1 + 1, steel);
     rect(g, tx0 - 1, ty1 + 1, tx1 + 1, ty1 + 1, steel);
     rect(g, tx0, ty0, tx1, ty1, fuel);
-    // Pion ze zbiornika do rozdzielacza.
+    // Riser from the tank to the manifold.
     rect(g, mid - 1, ty1 + 1, mid - 1, row - 1, steel);
     rect(g, mid + 1, ty1 + 1, mid + 1, row - 1, steel);
     rect(g, mid, ty1 + 1, mid, row - 1, fuel);
@@ -555,7 +555,7 @@ fn shared_fuel_line(g: &mut Grid, drops: &[usize], supply_y: usize) {
     rect(g, x_hi + 1, row, x_hi + 1, row, steel);
     g.set_material(mid, row - 1, fuel);
     rect(g, x_lo, row, x_hi, row, fuel);
-    // Piony do wtryskiwaczy.
+    // Drops to the injectors.
     for &x in drops {
         rect(g, x - 1, row + 1, x - 1, supply_y, steel);
         rect(g, x + 1, row + 1, x + 1, supply_y, steel);
@@ -616,7 +616,7 @@ pub fn engine_boxer() -> EngineScene {
     let (noz, dose) = (16.0, 6.0);
     let piston = horizontal_cylinder(&mut g, flywheel, false, (CX, CY - CRANK_R), 270.0, false, noz, dose);
     horizontal_cylinder(&mut g, flywheel, true, (CX, CY + CRANK_R), 630.0, false, noz, dose);
-    // Jeden zbiornik i jedna linia paliwa do obu wtryskiwaczy (x 45 i 195).
+    // One tank and one fuel line for both injectors (x 45 and 195).
     shared_fuel_line(&mut g, &[45, 2 * CX as usize - 45], 190);
     g.set_joint_friction(crank_joint, 2.0 * CRANK_LOAD_NM);
     EngineScene { grid: g, flywheel, piston, crank_joint, starter_rule, camera: (0, 120) }
@@ -857,7 +857,7 @@ pub fn pneumatic_actuator_demo() -> (Grid, (isize, isize)) {
     let (w, h) = (200usize, 150usize);
     let mut g = empty_world(w, h);
     let steel = Material::SteelPipe;
-    // Zbiornik x 10..60, y 30..120.
+    // Tank x 10..60, y 30..120.
     let (tx0, tx1, ty0, ty1) = (10usize, 60usize, 30usize, 120usize);
     rect(&mut g, tx0, ty0, tx1, ty0, steel);
     rect(&mut g, tx0, ty1, tx1, ty1, steel);
@@ -945,7 +945,7 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
     rect(&mut g, 91, 151, 91, 175, steel);
     rect(&mut g, 96, 151, 96, 175, steel);
     rect(&mut g, 92, 151, 95, 175, water);
-    // Dolny zbiornik (otwarty).
+    // Lower tank (open).
     rect(&mut g, 30, 190, 150, 190, steel);
     rect(&mut g, 30, 160, 30, 190, steel);
     rect(&mut g, 150, 160, 150, 190, steel);
@@ -981,7 +981,7 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
     (g, (0, 0))
 }
 
-// ── Silnik Wankla ────────────────────────────────────────────────────────
+// ── Wankel engine ────────────────────────────────────────────────────────
 
 /// Eccentric shaft centre, generating radius (rotor centre → apex) and
 /// eccentricity [cells]. K = R/e = 6, as in Mazda engines (≈ 6–7).

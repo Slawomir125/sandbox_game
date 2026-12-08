@@ -9,9 +9,9 @@ const PHI_MIN: f32 = 0.05;
 struct P {
     w: u32,
     h: u32,
-    ys: u32,       // wiersze przetwarzane [ys, ye)
+    ys: u32,       // processed rows [ys, ye)
     ye: u32,
-    ratio: f32,    // Δt_pod / Δx
+    ratio: f32,    // Δt_sub / Δx
     present: u32,  // bit mask of present quantities
     nu: u32,       // number of u faces = (w+1)·h
     nv: u32,       // number of v faces = w·(h+1)
@@ -88,7 +88,7 @@ fn side(x: i32, y: i32) -> i32 {
         if (y >= 0 && y < h) { return -(y + 2); }
         return CLOSED;
     }
-    if (y < 0) { return -1; }        // wiersz −1 → −(−1+2) = −1
+    if (y < 0) { return -1; }        // row −1 → −(−1+2) = −1
     if (y >= h) { return -(h + 2); }
     let i = y * w + x;
     if (cell[i].z > 0.5) { return i; }
@@ -102,7 +102,7 @@ fn value(code: i32, k: u32) -> f32 {
         let e = select(aux[c].z, aux[c].w, k == NS);
         return src[k * nc() + c] * e / max(cell[c].x, PHI_MIN);
     }
-    let row = u32(-code - 2 + 1); // indeks w tablicy amb: wiersz + 1
+    let row = u32(-code - 2 + 1); // index into the amb array: row + 1
     return amb[row * NQ + k];
 }
 

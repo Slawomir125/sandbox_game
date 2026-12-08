@@ -271,7 +271,7 @@ impl Multigrid {
         }
     }
 
-    /// z = M⁻¹·r (jeden V-cykl od zera).
+    /// z = M⁻¹·r (one V-cycle from zero).
     pub fn apply(&mut self, r: &[f64], z: &mut [f64]) {
         self.apply_with(r, z, CYCLE_GAMMA, COARSE_CORRECTION_SCALE);
     }
@@ -322,7 +322,7 @@ impl Multigrid {
             }
             l.residual();
         }
-        // Restrykcja (suma dzieci).
+        // Restriction (sum of the children).
         {
             let (fine, coarse) = self.levels.split_at_mut(li + 1);
             let f = &fine[li];

@@ -266,7 +266,7 @@ impl Grid {
         self.step_ice_melting();
     }
 
-    /// Wrzenie i parowanie/skraplanie na granicy ciecz–gaz.
+    /// Boiling and evaporation/condensation at the liquid–gas boundary.
     pub(super) fn step_liquid_surfaces(&mut self, _dt: f32) {
         let v_cell = combustion::CELL_VOLUME_M3 as f64;
         for i in 0..self.material.len() {
@@ -451,7 +451,7 @@ impl Grid {
                     let m_mol = species::props(vp.vapor).molar_mass;
                     let rho_sat = species::saturation_pressure(v, tk) * m_mol / (species::R_UNIVERSAL * tk.max(1.0));
                     let d = if rho_v > rho_sat {
-                        MIST_RELAXATION * (rho_v - rho_sat) // skraplanie (+)
+                        MIST_RELAXATION * (rho_v - rho_sat) // condensation (+)
                     } else {
                         -(MIST_RELAXATION * (rho_sat - rho_v)).min(rho_m) // mist evaporation (−)
                     };

@@ -1,110 +1,108 @@
-//! Gaz (krok 6, M1): ściśliwy, wieloskładnikowy, na siatce MAC.
+//! Gas (step 6, M1): compressible, multi-species, on a MAC grid.
 //!
-//! Stan komórki gazowej: gęstości cząstkowe gatunków (`gas[i]`, kg/m³,
-//! patrz `simulation::species`) + temperatura (`temperature[i]`, wspólna z
-//! ciałami stałymi). Prędkości leżą na ściankach komórek: `face_u` na
-//! ściankach pionowych (przepływ w osi x), `face_v` na poziomych (oś y, +y = w
-//! dół). Ciśnienie wynika z prawa gazu doskonałego — nie jest osobnym,
-//! "magicznym" polem.
+//! Gas cell state: partial densities of the species (`gas[i]`, kg/m³, see
+//! `simulation::species`) + temperature (`temperature[i]`, shared with solids).
+//! Velocities live on cell faces: `face_u` on vertical faces (flow along x),
+//! `face_v` on horizontal ones (y axis, +y = down). Pressure follows from the
+//! ideal gas law; it is not a separate, "magic" field.
 //!
-//! Jeden krok `step_pressure(dt)` (metoda semi-implicit w duchu Kwatra et al.
-//! 2009 — bez ograniczenia kroku akustycznego):
-//! 1. adwekcja prędkości semi-Lagrange'em, grawitacja ρ·g, lepkość
-//!    (molekularna + Smagorinsky),
-//! 2. implicit solve ciśnienia: (p−p*)/(γp*·dt) + ∇·u* − dt·∇·(∇p/ρ) = 0,
-//!    PCG z prekondycjonerem MIC(0), w f64,
-//! 3. korekcja prędkości na ściankach: u = u* − dt/ρ·∇p,
-//! 4. konserwatywny transport (strumienie MUSCL) gęstości gatunków i energii
-//!    wewnętrznej tymi prędkościami, w podkrokach CFL — masa zachowana
-//!    dokładnie,
-//! 5. praca ciśnienia −p·∇·u w energii, temperatura z energii i składu,
-//! 6. dyfuzja gatunków (molekularna + turbulentna).
+//! One `step_pressure(dt)` step (a semi-implicit method in the spirit of Kwatra
+//! et al. 2009, with no acoustic step limit):
+//! 1. semi-Lagrangian velocity advection, gravity ρ·g, viscosity (molecular +
+//!    Smagorinsky),
+//! 2. implicit pressure solve: (p−p*)/(γp*·dt) + ∇·u* − dt·∇·(∇p/ρ) = 0,
+//!    PCG with an MIC(0) preconditioner, in f64,
+//! 3. velocity correction on the faces: u = u* − dt/ρ·∇p,
+//! 4. conservative transport (MUSCL fluxes) of species densities and internal
+//!    energy with these velocities, in CFL substeps; mass is conserved exactly,
+//! 5. pressure work −p·∇·u in the energy, temperature from energy and
+//!    composition,
+//! 6. species diffusion (molecular + turbulent).
 //!
-//! Warunki brzegowe: ścianka zamknięta (ciało stałe/ciecz/bryła) → prędkość
-//! normalna = 0; krawędź świata → atmosfera o hydrostatycznym ciśnieniu
-//! otoczenia (`p_amb_row`).
+//! Boundary conditions: a closed face (solid/liquid/body) → normal velocity = 0;
+//! the world edge → atmosphere at hydrostatic ambient pressure (`p_amb_row`).
 //!
-//! Wszystko liczone tylko w wierszach aktywnych chunków (`active_row_range`)
-//! i tylko dla komórek z `process_mask` — uśpiony gaz jest warunkiem
-//! brzegowym Dirichleta o swoim bieżącym ciśnieniu.
+//! Everything is computed only in the rows of active chunks
+//! (`active_row_range`) and only for cells in `process_mask`; sleeping gas is a
+//! Dirichlet boundary condition at its current pressure.
 
 use super::*;
 use crate::simulation::isentropic::{self, Expansion};
 use crate::simulation::species::{self, GasState, NS};
 
-/// Liczba wielkości transportowanych: gatunki + energia wewnętrzna.
+/// Number of transported quantities: species + internal energy.
 const NQ: usize = NS + 1;
 
-/// Przewodzenie ciepła na karcie razem z transportem (SBX_GPU_HEAT=0 wyłącza).
+/// Heat conduction on the card together with transport (SBX_GPU_HEAT=0 turns it off).
 pub(crate) fn gpu_heat_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("SBX_GPU_HEAT").map(|v| v != "0").unwrap_or(true))
 }
 type Q = [f32; NQ];
 
-/// Stała Smagorinsky'ego (typowa wartość dla przepływów swobodnych).
+/// Smagorinsky constant (a typical value for free flows).
 const SMAGORINSKY_CS: f32 = 0.17;
-/// Lepkość kinematyczna powietrza [m²/s].
+/// Kinematic viscosity of air [m²/s].
 const AIR_KINEMATIC_VISCOSITY: f32 = 1.5e-5;
-/// Dyfuzyjność molekularna gatunków w powietrzu [m²/s] (rząd O₂/N₂/CO₂).
+/// Molecular diffusivity of species in air [m²/s] (order of O₂/N₂/CO₂).
 const MOLECULAR_DIFFUSIVITY: f32 = 2.0e-5;
-/// Turbulentna liczba Schmidta.
+/// Turbulent Schmidt number.
 const TURBULENT_SCHMIDT: f32 = 0.7;
-/// Docelowa liczba Couranta dla transportu (2D, nierozdzielony MUSCL).
+/// Target Courant number for transport (2D, unsplit MUSCL).
 const TRANSPORT_CFL: f32 = 0.45;
-/// Maks. podkroków transportu na krok gazu.
+/// Max transport substeps per gas step.
 const MAX_TRANSPORT_SUBSTEPS: usize = 1024;
-/// Poniżej tego ułamka otwartej objętości komórka (zajęta prawie w całości
-/// przez bryłę) jest dla gazu zamknięta.
+/// Below this open volume fraction a cell (almost fully occupied by a body) is
+/// closed to gas.
 pub(super) const PHI_MIN: f32 = 0.05;
-/// Tolerancja solvera ciśnienia — maks. residuum dywergencji [1/s].
-/// Dopuszczalny błąd ciśnienia po rozwiązaniu [Pa]. Resztę równania
-/// (jednostki dywergencji, 1/s) przelicza się na błąd ciśnienia przez
-/// δp ≈ r·γ·p·Δt — próg ≪ PRESSURE_EPS aktywności i skal fizycznych.
+/// Pressure solver tolerance: max divergence residual [1/s].
+/// Allowed pressure error after the solve [Pa]. The equation residual
+/// (divergence units, 1/s) converts to a pressure error via δp ≈ r·γ·p·Δt; the
+/// threshold is ≪ the activity PRESSURE_EPS and physical scales.
 const PRESSURE_ERROR_PA: f64 = 0.05;
-/// Względny próg reszty (wobec największego członu prawej strony).
+/// Relative residual threshold (against the largest right-hand side term).
 const RELATIVE_RESIDUAL: f64 = 1e-9;
-/// Względna tolerancja reszty komórki wobec jej własnej prawej strony.
+/// Relative residual tolerance of a cell against its own right-hand side.
 const CELL_RELATIVE_RESIDUAL: f64 = 1e-6;
-/// Obszar (komórki prostokąta niewiadomych), od którego opłaca się GPU.
+/// Area (cells of the unknowns rectangle) from which the GPU pays off.
 const GPU_MIN_CELLS: usize = 4096;
-/// Maks. rund poprawiania (każda = jedno rozwiązanie na GPU).
+/// Max refinement rounds (each = one solve on the GPU).
 const GPU_MAX_OUTER: usize = 6;
-/// Typowa redukcja reszty na iterację MG-PCG na GPU.
+/// Typical residual reduction per MG-PCG iteration on the GPU.
 const GPU_RATE: f64 = 0.47;
-/// Zakładane tempo zbieżności MG-PCG w f32 na karcie (pomiar ~0,31/iterację;
-/// 0,36 — najmniej iteracji + rund w scenie Otto).
+/// Assumed convergence rate of f32 MG-PCG on the card (measured ~0.31/iteration;
+/// 0.36: fewest iterations + rounds in the Otto scene).
 const GPU_RESIDENT_RATE: f64 = 0.36;
-/// Zakładane tempo ciągłego PCG w f64 z dwuliniowym MG (~0,22 w `mg_lab`).
+/// Assumed rate of continuous f64 PCG with bilinear MG (~0.22 in `mg_lab`).
 const GPU_CG_RATE: f64 = 0.25;
-/// Najmniej iteracji w partii kontynuacji ciągłego PCG.
+/// Fewest iterations in a continuation batch of continuous PCG.
 const GPU_CG_MIN_ITERS_LATER: f64 = 2.0;
-/// Najmniej iteracji w rundzie poprawiania po pierwszej.
+/// Fewest iterations in a refinement round after the first.
 const GPU_MIN_ITERS_LATER: f64 = 6.0;
-/// Najmniejsza względna redukcja reszty osiągalna w jednej rundzie f32.
+/// Smallest relative residual reduction achievable in one f32 round.
 const F32_ROUND_FLOOR: f64 = 3e-7;
 const PRESSURE_MAX_ITERATIONS: usize = 600;
 
-/// Bufory robocze solvera ciśnienia (f64) — trzymane w `Grid`, żeby nie
-/// alokować co tick.
+/// Pressure solver working buffers (f64), kept in `Grid` so as not to allocate
+/// every tick.
 #[derive(Default)]
 pub(crate) struct PressureScratch {
-    /// Transport na GPU wykonał już dyfuzję gatunków w tym kroku.
+    /// The GPU transport has already done species diffusion this step.
     diffused_on_gpu: bool,
-    /// Geometria komórek dla GPU (φ_old, φ, otwarta, przetwarzana) —
-    /// budowana raz na podkrok (prędkości i transport).
+    /// Cell geometry for the GPU (φ_old, φ, open, processed), built once per
+    /// substep (velocities and transport).
     gpu_cell: Vec<[f32; 4]>,
-    /// Etap prędkości i człon konwekcyjny zostały na karcie — face_u/face_v
-    /// i ν_t na CPU są nieaktualne do odczytu transportu (albo
-    /// `read_velocity`, gdy solve wraca na CPU).
+    /// The velocity stage and the convective term stayed on the card; face_u/face_v
+    /// and ν_t on the CPU are stale until the transport readback (or
+    /// `read_velocity` when the solve returns to the CPU).
     faces_on_gpu: bool,
-    /// Poprawka q na karcie pochodzi z poprzedniego rozwiązania (rozgrzewka
-    /// na GPU dozwolona); jej zakres i Δt.
+    /// The correction q on the card comes from the previous solve (GPU warm start
+    /// allowed); its range and Δt.
     gpu_q_fresh: bool,
     gpu_q_range: (usize, usize),
     gpu_q_dt: f64,
-    /// Ciśnienie rozwiązane i prędkości poprawione na karcie w tym kroku:
-    /// największa prędkość ścianki (CFL transportu).
+    /// Pressure solved and velocities corrected on the card this step: the largest
+    /// face velocity (transport CFL).
     gpu_corrected: Option<f32>,
     pub(super) p_star: Vec<f64>,
     pub(super) rho_tot: Vec<f32>,
@@ -112,8 +110,8 @@ pub(crate) struct PressureScratch {
     adiag: Vec<f64>,
     ax: Vec<f64>,
     ay: Vec<f64>,
-    /// Wejście do budowy hierarchii wielosiatkowej (lokalne dla wierszy
-    /// [y0, y1), indeks = globalny − y0·width).
+    /// Input for building the multigrid hierarchy (local to rows [y0, y1),
+    /// index = global − y0·width).
     mg_extra: Vec<f64>,
     mg_unk: Vec<bool>,
     mg_r: Vec<f64>,
@@ -122,7 +120,7 @@ pub(crate) struct PressureScratch {
     mg_ky: Vec<f64>,
     mg: crate::simulation::multigrid::Multigrid,
     pub(super) q: Vec<f64>,
-    /// Waga reszty komórki: 1 / tolerancja komórki (zbieżność ⇔ max |rᵢ|·wᵢ ≤ 1).
+    /// Cell residual weight: 1 / cell tolerance (convergence ⇔ max |rᵢ|·wᵢ ≤ 1).
     wt: Vec<f64>,
     r: Vec<f64>,
     z: Vec<f64>,
@@ -131,31 +129,31 @@ pub(crate) struct PressureScratch {
     pub(super) nu_t: Vec<f32>,
     state: Vec<Q>,
     state_new: Vec<Q>,
-    /// Stan fizyczny (na objętość otwartą) = stan / φ — do strumieni.
+    /// Physical state (per open volume) = state / φ, for the fluxes.
     phys: Vec<Q>,
-    /// Stan gazu komórki po izentropowym rozprężeniu od p* do ciśnienia
-    /// z rozwiązania (gaz wypływa w tym stanie; transport na CPU).
+    /// Cell gas state after isentropic expansion from p* to the solution pressure
+    /// (the gas flows out in this state; CPU transport).
     expansion: Vec<Expansion>,
-    /// Ogranicznik wypływu per komórka i składnik (≤ 1): strumienie
-    /// wypływające z komórki skalowane tak, żeby nie oddała więcej, niż ma.
+    /// Outflow limiter per cell and component (≤ 1): fluxes leaving a cell are
+    /// scaled so it does not give away more than it has.
     lim: Vec<Q>,
-    /// Ułamek otwartej objętości φ (1 − zajęcie przez bryły), geometria
-    /// po ruchu brył.
+    /// Open volume fraction φ (1 − occupancy by bodies), geometry after the bodies
+    /// moved.
     pub(super) phi: Vec<f32>,
-    /// φ zajmowane przez gaz przed ruchem brył w tym ticku.
+    /// φ occupied by the gas before the bodies moved this tick.
     pub(super) phi_old: Vec<f32>,
     flux_u: Vec<Q>,
     flux_v: Vec<Q>,
     pub(super) last_iterations: usize,
-    /// Rozgrzewka PCG: zakres wierszy [r0, r1) i krok, z którym policzono
-    /// obecne `q` (korekta ciśnienia ~ ∝ Δt).
+    /// PCG warm start: the row range [r0, r1) and the step with which the current
+    /// `q` was computed (the pressure correction ~ ∝ Δt).
     pub(super) q_range: (usize, usize),
     pub(super) q_dt: f64,
-    /// Prędkości ścianek z końca poprzedniego kroku (przed adwekcją) —
-    /// punkt linearyzacji członu konwekcyjnego.
+    /// Face velocities from the end of the previous step (before advection): the
+    /// linearisation point of the convective term.
     u_prev: Vec<f32>,
     v_prev: Vec<f32>,
-    /// Mianownik członu konwekcyjnego ścianki (≥ 1): u = (u*' − Δt/ρ·∂p)/f.
+    /// Denominator of the face's convective term (≥ 1): u = (u*' − Δt/ρ·∂p)/f.
     pub(super) f_u: Vec<f32>,
     pub(super) f_v: Vec<f32>,
 }
@@ -211,17 +209,17 @@ impl PressureScratch {
     }
 }
 
-/// Komórki przepuszczające gaz (`open_gas_scratch`) i warunek brzegowy
-/// świata — klasyfikacja ścianek w jednym miejscu (`u_face_open`).
+/// Cells that let gas through (`open_gas_scratch`) and the world boundary
+/// condition: face classification in one place (`u_face_open`).
 #[derive(Clone, Copy)]
 pub(super) struct GasMask<'a> {
     cells: &'a [bool],
-    /// Brzeg świata jest ścianą (inaczej — atmosferą).
+    /// The world boundary is a wall (otherwise the atmosphere).
     pub sealed: bool,
 }
 
 impl<'a> GasMask<'a> {
-    /// `cells` — `open_gas_scratch` (pożycza tylko to pole, nie całą siatkę).
+    /// `cells`: `open_gas_scratch` (borrows only this field, not the whole grid).
     #[inline]
     pub(super) fn new(cells: &'a [bool], boundary: WorldBoundary) -> Self {
         Self { cells, sealed: boundary == WorldBoundary::Sealed }
@@ -236,23 +234,23 @@ impl std::ops::Index<usize> for GasMask<'_> {
     }
 }
 
-/// Sąsiad ścianki z perspektywy transportu.
+/// A face neighbour from the transport's perspective.
 #[derive(Clone, Copy)]
 enum Side {
     Cell(usize),
-    /// Poza siatką — atmosfera w danym wierszu.
+    /// Outside the grid: the atmosphere in the given row.
     Outside(isize),
     Closed,
 }
 
-/// Punkt linearyzacji członu konwekcyjnego: prędkość z poprzedniego kroku,
-/// ale co do modułu nie mniejsza niż prędkość Bernoulliego ze skoku ciśnienia.
+/// Linearisation point of the convective term: the velocity from the previous
+/// step, but in magnitude no less than the Bernoulli velocity from the pressure jump.
 #[inline]
 fn lin_point(prev: f32, bern: f32) -> f32 {
     if prev.abs() >= bern.abs() { prev } else { bern }
 }
 
-/// Człon konwekcyjny włączony (SBX_NO_CONV wyłącza — diagnostyka).
+/// Convective term enabled (SBX_NO_CONV turns it off, for diagnostics).
 fn conv_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("SBX_NO_CONV").is_none())
@@ -269,12 +267,12 @@ fn minmod(a: f32, b: f32) -> f32 {
     }
 }
 
-/// Profilowanie etapów kroku gazu [ns]: thermo, advect, visc, solve, transport, diffuse.
+/// Profiling of the gas step stages [ns]: thermo, advect, visc, solve, transport, diffuse.
 pub(crate) static STAGE_NS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
-/// Statystyka ścieżki GPU: (rozwiązania, rundy, iteracje).
-/// Układ ciśnienia (prostokąt niewiadomych) przechwycony do eksperymentów
-/// z prekondycjonerem: A x = extra·x + Σ k (x − x_sąsiada), prawa strona r,
-/// wagi tolerancji wt (zbieżność: max |r|·wt ≤ 1).
+/// GPU path statistics: (solves, rounds, iterations).
+/// Pressure system (rectangle of unknowns) captured for preconditioner
+/// experiments: A x = extra·x + Σ k (x − x_neighbour), right-hand side r,
+/// tolerance weights wt (convergence: max |r|·wt ≤ 1).
 #[allow(dead_code)]
 pub(crate) struct CapturedSystem {
     pub w: usize,
@@ -289,7 +287,7 @@ pub(crate) struct CapturedSystem {
 pub(crate) static MG_CAPTURE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) static MG_CAPTURE: std::sync::Mutex<Vec<CapturedSystem>> = std::sync::Mutex::new(Vec::new());
 
-/// Transport: liczba wywołań i suma podkroków CFL (profilowanie).
+/// Transport: number of calls and sum of CFL substeps (profiling).
 pub(crate) static SOLVE_STATS_T: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 pub(crate) static SOLVE_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 fn stage_add(k: usize, t: &mut std::time::Instant) {
@@ -309,30 +307,29 @@ impl Grid {
         y * self.width + x
     }
 
-    /// Gęstość fizyczna gazu w komórce [kg/m³] (masa / zajmowana objętość).
+    /// Physical gas density in a cell [kg/m³] (mass / occupied volume).
     #[inline]
     pub(super) fn cell_gas_density(&self, i: usize) -> f64 {
         species::total_density(&self.gas[i]) / self.phi_prev[i].max(PHI_MIN) as f64
     }
 
-    /// Ułamek objętości komórki niezajęty przez bryły.
+    /// Fraction of the cell volume not occupied by bodies.
     #[inline]
     pub(super) fn cell_phi(&self, i: usize) -> f32 {
         (1.0 - self.body_fraction[i]).clamp(0.0, 1.0)
     }
 
-    /// Czy komórka przepuszcza gaz (gaz i nie zajęta prawie w całości przez
-    /// bryłę). Gaz w komórce częściowo zajętej ma objętość φ·V.
+    /// Whether a cell lets gas through (gas and not almost fully occupied by a
+    /// body). Gas in a partly occupied cell has volume φ·V.
     #[inline]
     pub(super) fn gas_open(&self, i: usize) -> bool {
         properties(self.material[i]).is_gas && self.cell_phi(i) >= PHI_MIN
     }
 
-    /// Hydrostatyczny profil ciśnienia otoczenia, wiersze -1..=height
-    /// (indeks y+1). Referencja: `ambient_pressure_pa` w najniższym wierszu
-    /// świata. Gęstość ścianki = średnia dwóch komórek — dokładnie tak, jak
-    /// liczy ją solver, więc spoczywające powietrze jest dyskretnie w
-    /// równowadze (zero sztucznego przepływu).
+    /// Hydrostatic ambient pressure profile, rows -1..=height (index y+1).
+    /// Reference: `ambient_pressure_pa` in the bottom row of the world. Face
+    /// density = the mean of the two cells, exactly as the solver computes it, so
+    /// air at rest is discretely in equilibrium (zero artificial flow).
     pub(super) fn rebuild_ambient_profile(&mut self) {
         let h = self.height;
         let t = AMBIENT_TEMPERATURE as f64;
@@ -364,26 +361,26 @@ impl Grid {
         self.p_amb_row = p;
     }
 
-    /// Ciśnienie otoczenia (hydrostatyczne) w wierszu y ∈ [-1, height].
+    /// Ambient (hydrostatic) pressure in row y ∈ [-1, height].
     #[inline]
     pub(super) fn ambient_pressure_row(&self, y: isize) -> f64 {
         self.p_amb_row[(y + 1) as usize]
     }
 
-    /// Skład powietrza otoczenia w wierszu y.
+    /// Ambient air composition in row y.
     pub(super) fn ambient_gas_row(&self, y: isize) -> GasState {
         species::air_state(self.ambient_pressure_row(y), AMBIENT_TEMPERATURE as f64)
     }
 
-    /// Ciśnienie bezwzględne komórki gazowej z równania stanu.
+    /// Absolute pressure of a gas cell from the equation of state.
     #[inline]
     pub(super) fn cell_gas_pressure(&self, i: usize) -> f64 {
-        // `gas` to masa na PEŁNĄ objętość komórki; gaz zajmuje φ·V.
+        // `gas` is mass per FULL cell volume; the gas occupies φ·V.
         species::pressure(&self.gas[i], self.temperature[i] as f64) / self.phi_prev[i].max(PHI_MIN) as f64
     }
 
-    /// Ciśnienie "nagłowia" nad/obok cieczy — średnia z sąsiednich komórek
-    /// gazowych; zamknięta ciecz bez gazu obok → ciśnienie otoczenia.
+    /// "Head" pressure above/next to liquid: the mean of the neighbouring gas cells;
+    /// enclosed liquid with no gas nearby → ambient pressure.
     pub(super) fn local_headspace_pressure_pa(&self, i: usize) -> f32 {
         let x = (i % self.width) as isize;
         let y = (i / self.width) as isize;
@@ -406,8 +403,8 @@ impl Grid {
         }
     }
 
-    /// Zakres wierszy [y0, y1) obejmujący wszystkie przetwarzane w tym ticku
-    /// chunki, albo `None`, gdy nic nie jest aktywne.
+    /// Row range [y0, y1) covering all chunks processed this tick, or `None` when
+    /// nothing is active.
     pub(super) fn active_row_range(&self) -> Option<(usize, usize)> {
         let cx_n = self.chunks_x;
         let mut y0_chunk = None;
@@ -425,10 +422,10 @@ impl Grid {
         Some((y0_chunk * CHUNK_SIZE, (y1_chunk * CHUNK_SIZE).min(self.height)))
     }
 
-    // ── Klasyfikacja ścianek ─────────────────────────────────────────────
+    // ── Face classification ──────────────────────────────────────────────
 
-    /// Ścianka u przepuszcza gaz: gaz po obu stronach, a na brzegu świata —
-    /// po stronie wewnętrznej, gdy świat jest otwarty na atmosferę.
+    /// A u face lets gas through: gas on both sides, and at the world boundary on
+    /// the inner side, when the world is open to the atmosphere.
     #[inline]
     fn u_face_open(open: GasMask, w: usize, x: usize, y: usize) -> bool {
         let l = x > 0 && open[y * w + x - 1];
@@ -465,7 +462,7 @@ impl Grid {
         (y > 0 && pm[(y - 1) * w + x]) || (y < h && pm[y * w + x])
     }
 
-    /// Prędkość w środku komórki (średnia ścianek) — do diagnostyki/sensorów.
+    /// Velocity at the cell centre (mean of the faces), for diagnostics/sensors.
     pub(super) fn cell_velocity(&self, x: usize, y: usize) -> (f32, f32) {
         if !self.gas_open(self.idx(x, y)) {
             return (0.0, 0.0);
@@ -475,9 +472,9 @@ impl Grid {
         (u, v)
     }
 
-    /// Ustawia prędkość na wszystkich 4 ściankach komórki (pompy, siłowniki).
-    /// Tylko ścianki otwarte (gaz po obu stronach albo brzeg świata) —
-    /// ścianka przy przeszkodzie zawsze ma zerową prędkość normalną.
+    /// Sets the velocity on all 4 faces of a cell (pumps, actuators). Only open
+    /// faces (gas on both sides or the world boundary); a face next to an obstacle
+    /// always has zero normal velocity.
     pub(super) fn set_cell_face_velocity(&mut self, x: usize, y: usize, vx: f32, vy: f32) {
         let (w, h) = (self.width, self.height);
         let open = |g: &Self, xx: isize, yy: isize| -> bool {
@@ -497,9 +494,9 @@ impl Grid {
         self.face_v[d] = if me && open(self, xi, yi + 1) { vy } else { 0.0 };
     }
 
-    /// Przenosi ułamek gazu z komórki `from` do `to` (wszystkie gatunki),
-    /// mieszając energię — temperatura celu = średnia ważona pojemnością
-    /// cieplną. Masa i energia zachowane.
+    /// Moves a fraction of the gas from cell `from` to `to` (all species), mixing
+    /// the energy: target temperature = heat-capacity-weighted mean. Mass and energy
+    /// conserved.
     pub(super) fn move_gas(&mut self, from: usize, to: usize, fraction: f32) {
         let f = fraction.clamp(0.0, 1.0);
         let moved: GasState = self.gas[from].map(|v| v * f);
@@ -515,12 +512,12 @@ impl Grid {
         }
     }
 
-    /// Dodaje energię [J] do komórki gazowej (podnosi T przy stałej masie).
+    /// Adds energy [J] to a gas cell (raises T at constant mass).
     pub(super) fn add_gas_energy(&mut self, i: usize, joules: f64) {
         let v = combustion::CELL_VOLUME_M3 as f64;
         let e0 = species::internal_energy(&self.gas[i], self.temperature[i] as f64);
-        // Nie odbieramy więcej niż połowę energii komórki naraz (ochrona
-        // przed zerem bezwzględnym przy skrajnie małej masie).
+        // We do not take more than half of the cell's energy at once (guard against
+        // absolute zero for extremely small mass).
         let e = (e0 + joules / v).max(0.5 * e0);
         let t = species::temperature_from_energy(&self.gas[i], e);
         if t > 0.0 {
@@ -528,7 +525,7 @@ impl Grid {
         }
     }
 
-    // ── Główny krok ──────────────────────────────────────────────────────
+    // ── Main step ────────────────────────────────────────────────────────
 
     pub fn step_pressure(&mut self, dt: f32) {
         let Some((y0, y1)) = self.active_row_range() else {
@@ -536,8 +533,8 @@ impl Grid {
         };
         let w = self.width;
         let h = self.height;
-        // Wiersze z halo: komórki sąsiadujące z przetwarzanymi (warunki
-        // brzegowe, strumienie przez ich ścianki).
+        // Rows with halo: cells neighbouring the processed ones (boundary conditions,
+        // fluxes through their faces).
         let ya = y0.saturating_sub(2);
         let yb = (y1 + 2).min(h);
 
@@ -558,7 +555,7 @@ impl Grid {
         lap(0);
         self.save_prev_face_velocities();
         if let Some(gpu) = self.gpu.as_mut().filter(|_| gpu_velocity) {
-            // Adwekcja, lepkość + grawitacja i ścianki na karcie (ten sam schemat).
+            // Advection, viscosity + gravity and faces on the card (the same scheme).
             let ps = &mut self.pressure_scratch;
             let (og, pm) = (&self.open_gas_scratch, &self.process_mask);
             let mut cell = std::mem::take(&mut ps.gpu_cell);
@@ -571,8 +568,8 @@ impl Grid {
             let sealed = self.world_boundary == WorldBoundary::Sealed;
             gpu.transport.velocity(w, h, (&self.gas, &self.temperature, og), &cell, y0, y1, dt, heat::CELL_SIZE_M, g, sealed, &self.face_u, &self.face_v);
             self.pressure_scratch.gpu_cell = cell;
-            // Człon konwekcyjny liczy karta przy składaniu układu (bez
-            // odczytu ścianek); CPU doczytuje je tylko, gdy solve wraca na CPU.
+            // The card computes the convective term during system assembly (without reading
+            // back the faces); the CPU reads them only when the solve returns to the CPU.
             self.pressure_scratch.faces_on_gpu = true;
             if std::env::var_os("SBX_CHECK_CONV").is_some() {
                 self.check_gpu_convective(dt, y0, y1, ya, yb);
@@ -593,15 +590,15 @@ impl Grid {
         }
         self.transport_conserved(dt, y0, y1, ya, yb);
         self.pressure_scratch.gpu_corrected = None;
-        // Na karcie dyfuzja liczy się razem z transportem (etap `Diffusion`
-        // obejmuje wtedy oba).
+        // On the card diffusion is computed together with transport (the `Diffusion`
+        // stage then covers both).
         self.audit_stage(Stage::Transport);
         lap(4);
         if !std::mem::take(&mut self.pressure_scratch.diffused_on_gpu) {
             self.diffuse_species(dt, y0, y1, ya, yb);
         }
-        // Przewodzenie następnego podkroku zaraz po transporcie (na karcie
-        // liczy je transport, tu — ścieżka CPU), ta sama kolejność na obu.
+        // Conduction of the next substep right after transport (on the card the
+        // transport computes it, here the CPU path), the same order on both.
         if self.heat_ahead_allowed && !self.heat_done_ahead {
             self.step_heat_conduction(dt);
             self.heat_done_ahead = true;
@@ -610,15 +607,15 @@ impl Grid {
         let _ = (w, h);
     }
 
-    /// Maska komórek biorących udział w kroku (gaz, nie bryła, przetwarzany
-    /// chunk) + p*, ρ (z równania stanu) dla wierszy [ya, yb).
+    /// Mask of cells taking part in the step (gas, not a body, processed chunk) +
+    /// p*, ρ (from the equation of state) for rows [ya, yb).
     ///
-    /// Uśpiony gaz NIE jest w masce: granica obszaru przetwarzanego działa
-    /// jak ścianka (zerowy przepływ). Dzięki temu masa jest zachowana,
-    /// uśpione komórki zostają nietknięte, a zaburzenie, które dotrze do
-    /// pierścienia halo, budzi następny chunk w kolejnym ticku. (Warunek
-    /// Dirichleta "uśpiona komórka = stałe ciśnienie" przy jednoczesnym
-    /// strumieniu masy do niej był niespójny i wysadzał solver.)
+    /// Sleeping gas is NOT in the mask: the boundary of the processed area acts as a
+    /// wall (zero flow). Thanks to that, mass is conserved, sleeping cells stay
+    /// untouched, and a disturbance reaching the halo ring wakes the next chunk in
+    /// the following tick. (A Dirichlet condition "sleeping cell = constant
+    /// pressure" together with a mass flux into it was inconsistent and blew up the
+    /// solver.)
     fn compute_open_and_thermo(&mut self, ya: usize, yb: usize) {
         let w = self.width;
         let (r0, r1) = (ya * w, yb * w);
@@ -643,8 +640,8 @@ impl Grid {
         let _ = (r0, r1);
     }
 
-    /// p*, ρ (równanie stanu) dla wierszy [ya, yb) — tylko na ścieżkach CPU
-    /// (na GPU liczy je karta przy składaniu układu).
+    /// p*, ρ (equation of state) for rows [ya, yb), only on CPU paths (on the GPU
+    /// the card computes them during system assembly).
     fn compute_thermo(&mut self, ya: usize, yb: usize) {
         let w = self.width;
         let (r0, r1) = (ya * w, yb * w);
@@ -670,18 +667,18 @@ impl Grid {
             });
     }
 
-    /// Komórka bez bryły w tym kroku (φ = φ_old = 1): tylko w niej liniowe
-    /// rozwiązanie jest dość pewne, żeby z niego wyznaczać stan rozprężony i
-    /// sieczną ściśliwości. W komórkach przeciętych przez ruchome bryły
-    /// (szczeliny przy tłoku) p z rozwiązania potrafi być bliskie zera albo
-    /// kilkukrotnie za duże — tam zostaje styczna i stan sprzed rozprężenia.
+    /// A cell with no body this step (φ = φ_old = 1): only there is the linear
+    /// solution reliable enough to derive the expanded state and the compressibility
+    /// secant from it. In cells cut by moving bodies (gaps by the piston) the
+    /// solution p can be near zero or several times too large; there the tangent and
+    /// the pre-expansion state remain.
     #[inline]
     fn body_free(phi: f32, phi_old: f32) -> bool {
         phi >= 1.0 && phi_old >= 1.0
     }
 
-    /// Stan po rozprężeniu do ciśnienia z rozwiązania dla wierszy [ya, yb)
-    /// (transport na CPU; na GPU liczy go `fill_aux`).
+    /// State after expansion to the solution pressure for rows [ya, yb) (CPU
+    /// transport; on the GPU `fill_aux` computes it).
     fn compute_expansion(&mut self, ya: usize, yb: usize) {
         let w = self.width;
         let (gas, temperature) = (&self.gas, &self.temperature);
@@ -697,7 +694,7 @@ impl Grid {
         });
     }
 
-    /// Gęstość na ściance u (x, y) — średnia przepuszczających sąsiadów.
+    /// Density on the u face (x, y): the mean of the neighbours that let gas through.
     #[inline]
     fn u_face_rho(&self, x: usize, y: usize) -> f32 {
         let w = self.width;
@@ -727,7 +724,7 @@ impl Grid {
         }
     }
 
-    /// Apertura ścianki u (x, y): ułamek powierzchni otwarty dla gazu.
+    /// Aperture of the u face (x, y): the fraction of the area open to gas.
     #[inline]
     fn u_aperture(phi: &[f32], w: usize, x: usize, y: usize) -> f32 {
         let l = if x > 0 { phi[y * w + x - 1] } else { 1.0 };
@@ -742,7 +739,7 @@ impl Grid {
         u.min(d)
     }
 
-    // ── 1. Adwekcja prędkości ────────────────────────────────────────────
+    // ── 1. Velocity advection ────────────────────────────────────────────
 
     fn advect_face_velocities(&mut self, dt: f32, y0: usize, y1: usize) {
         let w = self.width;
@@ -753,7 +750,7 @@ impl Grid {
         let pm = &self.process_mask;
         let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
 
-        // Próbkowanie biliniowe pól ścianek w układzie "środek komórki = (x,y)".
+        // Bilinear sampling of face fields in the "cell centre = (x,y)" frame.
         let sample_u = |px: f32, py: f32| -> f32 {
             let gx = (px + 0.5).clamp(0.0, w as f32);
             let gy = py.clamp(0.0, (h - 1) as f32);
@@ -799,7 +796,7 @@ impl Grid {
                     }
                     let (px, py) = (x as f32 - 0.5, y as f32);
                     let vel_v = sample_v(px, py);
-                    // RK2 (punkt środkowy) dla dokładniejszego śladu wstecz.
+                    // RK2 (midpoint) for a more accurate backtrace.
                     let (mx, my) = (px - 0.5 * k * cur, py - 0.5 * k * vel_v);
                     let (um, vm) = (sample_u(mx, my), sample_v(mx, my));
                     *out = sample_u(px - k * um, py - k * vm);
@@ -828,7 +825,7 @@ impl Grid {
         self.face_v[v0..v1].copy_from_slice(&self.face_v_scratch[v0..v1]);
     }
 
-    // ── 2. Grawitacja i lepkość ──────────────────────────────────────────
+    // ── 2. Gravity and viscosity ─────────────────────────────────────────
 
     fn apply_gravity_and_viscosity(&mut self, dt: f32, y0: usize, y1: usize) {
         let w = self.width;
@@ -836,8 +833,8 @@ impl Grid {
         let dx = heat::CELL_SIZE_M;
         let g = self.gravity_m_s2;
 
-        // Lepkość turbulentna Smagorinsky'ego per komórka (z prędkości w
-        // środkach komórek, różnice centralne).
+        // Smagorinsky turbulent viscosity per cell (from the cell-centre velocities,
+        // central differences).
         {
             let fu = &self.face_u;
             let fv = &self.face_v;
@@ -878,7 +875,7 @@ impl Grid {
         let fu = &self.face_u;
         let fv = &self.face_v;
 
-        // u: tylko lepkość.
+        // u: viscosity only.
         let (u0, u1) = (y0 * (w + 1), y1 * (w + 1));
         self.face_u_scratch[u0..u1]
             .par_chunks_mut(w + 1)
@@ -896,7 +893,7 @@ impl Grid {
                     let nu = (AIR_KINEMATIC_VISCOSITY + 0.5 * (nl + nr)).min(nu_max);
                     let left = if x > 0 { fu[y * (w + 1) + x - 1] } else { cur };
                     let right = if x < w { fu[y * (w + 1) + x + 1] } else { cur };
-                    // Sąsiad przez ścianę = 0 (brak poślizgu), poza światem = cur.
+                    // Neighbour across a wall = 0 (no slip), outside the world = cur.
                     let up = if y == 0 {
                         cur
                     } else if Self::u_face_open(open, w, x, y - 1) {
@@ -914,7 +911,7 @@ impl Grid {
                     *out = cur + dt * nu * (left + right + up + down - 4.0 * cur) / (dx * dx);
                 }
             });
-        // v: lepkość + grawitacja.
+        // v: viscosity + gravity.
         let (v0, v1) = (y0 * w, (y1 + 1).min(h + 1) * w);
         self.face_v_scratch[v0..v1]
             .par_chunks_mut(w)
@@ -953,8 +950,7 @@ impl Grid {
         self.face_v[v0..v1].copy_from_slice(&self.face_v_scratch[v0..v1]);
     }
 
-    /// Ścianki zamknięte (ciało stałe/ciecz/bryła po którejś stronie) mają
-    /// zerową prędkość normalną.
+    /// Closed faces (solid/liquid/body on either side) have zero normal velocity.
     fn enforce_wall_faces(&mut self, y0: usize, y1: usize) {
         let w = self.width;
         let h = self.height;
@@ -986,27 +982,28 @@ impl Grid {
             });
     }
 
-    // ── 2b. Niejawny człon konwekcyjny (przyspieszanie w przewężeniach) ──
+    // ── 2b. Implicit convective term (acceleration in constrictions) ──
     //
-    // Semi-Lagrange przy CFL ≫ 1 (strumień setek m/s, krok 1/60 s) cofa się
-    // ze ścianki gardła daleko w spokojny zbiornik: u* ≈ 0, a ścianka dostaje
-    // impuls Δt·Δp/(ρΔx) za cały krok, choć cząstka spędza w gardle ułamek
-    // kroku. Wydatek przez szczelinę rósł przez to kilkanaście razy ponad
-    // teorię i zależał od Δt. Dokładamy człon ∂(u²/2)/∂x pod prąd wzdłuż
-    // normalnej ścianki, zlinearyzowany wokół u₀ (prędkość z końca
-    // poprzedniego kroku, nie mniej niż prędkość Bernoulliego) — Picard:
+    // Semi-Lagrangian advection at CFL ≫ 1 (a stream of hundreds of m/s, a 1/60 s
+    // step) traces back from the throat face far into the calm reservoir: u* ≈ 0,
+    // and the face gets the impulse Δt·Δp/(ρΔx) for the whole step, although a
+    // particle spends only a fraction of the step in the throat. The flow through a
+    // gap therefore grew a dozen or so times above theory and depended on Δt. We
+    // add the term ∂(u²/2)/∂x upwind along the face normal, linearised around u₀
+    // (the velocity from the end of the previous step, no less than the Bernoulli
+    // velocity), Picard:
     //   u·(1 + β) = u* + β·u_up − Δt/ρ·∂p,  β = max(0, Δt|u₀|/(2Δx) − 1)
-    // (ten sam β po obu stronach — kombinacja wypukła jak niejawny upwind;
-    // osobny β_up dla u_up wzmacniał i wysadzał przy małym Δt; „− 1”: przy
-    // CFL < 2 semi-Lagrange sam niesie przyspieszenie, nie liczymy podwójnie).
-    // Gaz w spoczynku (hydrostatyka) — bez zmian; jednorodny przepływ
-    // (u = u₀ = u_up) — bez zmian; w przewężeniu ze spokojnego zbiornika
-    // daje Bernoulliego (u² → 2Δp/ρ). Do tego miękki limit przepływu
-    // krytycznego (β podniesione tak, żeby strumień masy ≤ K(γ)·ρ₀·c₀).
-    // Mianownik f = 1 + β dzieli przewodność ścianki w macierzy — zostaje
-    // symetryczna i dodatnio określona; bilans masy spójny z transportem.
-    // Test: `diag_orifice_discharge` (wydatek/teoria 0,85–1,3 dla p0/pa
-    // 1,05–10, Δt 1/60–1/480; wcześniej 5–33× przy 1/60).
+    // (the same β on both sides: a convex combination like implicit upwind; a
+    // separate β_up for u_up amplified and blew up at small Δt; "− 1": at CFL < 2
+    // the semi-Lagrangian step carries the acceleration itself, we do not count it
+    // twice). Gas at rest (hydrostatics): unchanged; uniform flow (u = u₀ = u_up):
+    // unchanged; in a constriction from a calm reservoir it gives Bernoulli
+    // (u² → 2Δp/ρ). On top of that, a soft critical flow limit (β raised so that
+    // the mass flux ≤ K(γ)·ρ₀·c₀). The denominator f = 1 + β divides the face
+    // conductance in the matrix, which stays symmetric and positive definite; the
+    // mass balance is consistent with transport.
+    // Test: `diag_orifice_discharge` (flow/theory 0.85–1.3 for p0/pa 1.05–10,
+    // Δt 1/60–1/480; previously 5–33× at 1/60).
 
     fn save_prev_face_velocities(&mut self) {
         let ps = &mut self.pressure_scratch;
@@ -1094,21 +1091,21 @@ impl Grid {
         self.pressure_scratch.f_v = f_v;
     }
 
-    /// Człon konwekcyjny jednej ścianki: (u*', f) takie, że po rozwiązaniu
-    /// u = u*' − Δt/(ρ·f)·∂p. `ustar` — prędkość po adwekcji/lepkości,
-    /// `prev` — z końca poprzedniego kroku, `minus`/`plus` — poprzednie
-    /// prędkości sąsiednich ścianek wzdłuż normalnej (None = zamknięta),
-    /// `a`/`b` — komórki po stronie ujemnej/dodatniej, `rho` — gęstość ścianki.
+    /// Convective term of one face: (u*', f) such that after the solve
+    /// u = u*' − Δt/(ρ·f)·∂p. `ustar`: velocity after advection/viscosity, `prev`:
+    /// from the end of the previous step, `minus`/`plus`: previous velocities of
+    /// the neighbouring faces along the normal (None = closed), `a`/`b`: cells on
+    /// the negative/positive side, `rho`: face density.
     #[allow(clippy::too_many_arguments)]
     fn convective_face(&self, dt: f32, ustar: f32, prev: f32, minus: Option<f32>, plus: Option<f32>, a: Side, b: Side, rho: f32) -> (f32, f32) {
         let dx = heat::CELL_SIZE_M;
         let c = dt / (2.0 * dx);
-        // Przyspieszenie od skoku ciśnienia rozwiązanego w poprzednim kroku
-        // (`pressure_solved`, zapisywane w scenie). Nie p*: równanie stanu po
-        // transporcie ma w gorącym, niejednorodnym gazie szum rzędu kPa,
-        // który udawał przepływ (dolna granica u₀ poniżej) i podtrzymywał
-        // cyrkulację w zamkniętej komorze; a w gardle skok p* bywa
-        // wielokrotnie mniejszy niż ten, który solver faktycznie wytwarza.
+        // Acceleration from the pressure jump solved in the previous step
+        // (`pressure_solved`, saved in the scene). Not p*: the equation of state after
+        // transport has kPa-level noise in hot, non-uniform gas, which faked a flow
+        // (the lower bound on u₀ below) and sustained circulation in a closed chamber;
+        // and in a throat the p* jump can be many times smaller than the one the
+        // solver actually produces.
         let p_of = |side: Side| -> f64 {
             match side {
                 Side::Cell(i) => self.pressure_solved[i] as f64,
@@ -1117,22 +1114,22 @@ impl Grid {
             }
         };
         let d = (dt as f64 * (p_of(a) - p_of(b)) / (rho.max(1e-6) as f64 * dx as f64)) as f32;
-        // Punkt linearyzacji nie mniejszy niż prędkość Bernoulliego (stan
-        // ustalony u·(c·u) = |d|) — inaczej pierwszy krok ze spoczynku
-        // (u₀ = 0) nie miałby żadnego ograniczenia.
+        // Linearisation point no less than the Bernoulli velocity (steady state
+        // u·(c·u) = |d|); otherwise the first step from rest (u₀ = 0) would have no
+        // limit at all.
         let ub = (d.abs() / c).sqrt();
         let u0 = lin_point(prev, ub.copysign(d));
         let u_up = if u0 > 0.0 { minus.unwrap_or(0.0) } else { plus.unwrap_or(0.0) };
-        // Tylko część nierozwiązana przez semi-Lagrange'a (CFL > 2): przy
-        // wolnym przepływie adwekcja już niesie przyspieszenie — podwójne
-        // liczenie tłumiło np. konwekcję nad płomieniem.
+        // Only the part not resolved by the semi-Lagrangian step (CFL > 2): in slow
+        // flow advection already carries the acceleration; counting twice damped e.g.
+        // the convection above a flame.
         let mut beta = (c * u0.abs() - 1.0).max(0.0);
-        // Przepływ krytyczny (miękko, bez odcinania ścianki): strumień masy
-        // ≤ K(γ)·ρ₀·c₀ (spiętrzenie komórki, z której płynie gaz). Gardło w
-        // jednej komórce ma gęstość prawie spiętrzenia, więc limit prędkości
-        // ≈ 0,58·c. Gdy przewidywana prędkość przekracza limit, β rośnie
-        // tak, żeby ścianka ustaliła się na limicie. (Twarde zadanie u = limit
-        // jako warunek Neumanna rozprzęgało komórki i wysadzało przy małym Δt.)
+        // Critical flow (soft, without cutting the face): mass flux ≤ K(γ)·ρ₀·c₀ (the
+        // stagnation state of the cell the gas flows from). A one-cell throat has
+        // almost stagnation density, so the velocity limit ≈ 0.58·c. When the
+        // predicted velocity exceeds the limit, β grows so the face settles at the
+        // limit. (Hard-setting u = limit as a Neumann condition decoupled the cells and
+        // blew up at small Δt.)
         let pred = (ustar + beta * u_up + d) / (1.0 + beta);
         let mut u_up_used = u_up;
         if pred.abs() > 100.0 {
@@ -1161,11 +1158,11 @@ impl Grid {
         ((ustar + beta * u_up_used) / f, f)
     }
 
-    // ── 3. Ciśnienie: składanie układu i PCG/MIC(0) ─────────────────────
+    // ── 3. Pressure: system assembly and PCG/MIC(0) ─────────────────────
 
-    /// Ciśnienie po drugiej stronie ścianki dla komórki, która NIE jest
-    /// niewiadomą: komórka gazowa → jej bieżące p* (Dirichlet), poza światem
-    /// → atmosfera w danym wierszu.
+    /// Pressure on the other side of a face for a cell that is NOT an unknown: a gas
+    /// cell → its current p* (Dirichlet), outside the world → the atmosphere in the
+    /// given row.
     #[inline]
     fn fixed_pressure(&self, side: Side) -> f64 {
         match side {
@@ -1175,9 +1172,8 @@ impl Grid {
         }
     }
 
-    /// Wiersz macierzy i prawa strona dla komórki (x, y):
-    /// (diagonala, sprzężenie z x+1, sprzężenie z y+1, prawa strona).
-    /// Komórka nie będąca niewiadomą → same zera.
+    /// Matrix row and right-hand side for cell (x, y): (diagonal, coupling to x+1,
+    /// coupling to y+1, right-hand side). A cell that is not an unknown → all zeros.
     fn assemble_cell(&self, x: usize, y: usize, dtd: f64, dx: f64) -> (f64, f64, f64, f64) {
         let w = self.width;
         let h = self.height;
@@ -1192,12 +1188,12 @@ impl Grid {
         let mut ay = 0.0;
         let (al, ar) = (Self::u_aperture(phi, w, x, y), Self::u_aperture(phi, w, x + 1, y));
         let (au, ad) = (Self::v_aperture(phi, w, h, x, y), Self::v_aperture(phi, w, h, x, y + 1));
-        // Dywergencja (ważona aperturami) prędkości tymczasowej.
+        // Divergence (aperture-weighted) of the provisional velocity.
         let div = (ar * self.face_u[self.u_idx(x + 1, y)] - al * self.face_u[self.u_idx(x, y)]
             + ad * self.face_v[self.v_idx(x, y + 1)]
             - au * self.face_v[self.v_idx(x, y)]) as f64
             / dx;
-        // Ruch brył zmienił objętość gazu w komórce: źródło dywergencji.
+        // Body motion changed the gas volume in the cell: a divergence source.
         let mut b = -div - (phi[i] - ps.phi_old[i]) as f64 / dtd;
         let apertures = [al, ar, au, ad];
         let open = GasMask::new(&self.open_gas_scratch, self.world_boundary);
@@ -1227,11 +1223,11 @@ impl Grid {
                 3,
             ),
         ];
-        // Wiersz pomnożony przez φ (objętość gazu w komórce) — macierz
-        // zostaje symetryczna: φ·κ·(p−p*)/Δt + Σ aₛ·u*ₛ/Δx + Σ aₛ·kₛ·(p−pₙ) = 0,
-        // κ — ściśliwość izentropowa z siecznej przez p* i ciśnienie komórki
-        // z poprzedniego rozwiązania (`isentropic::compressibility`); przy
-        // bryle — styczna w p* (`body_free`).
+        // Row multiplied by φ (the gas volume in the cell) so the matrix stays
+        // symmetric: φ·κ·(p−p*)/Δt + Σ aₛ·u*ₛ/Δx + Σ aₛ·kₛ·(p−pₙ) = 0, κ: the
+        // isentropic compressibility from the secant through p* and the cell pressure
+        // from the previous solution (`isentropic::compressibility`); next to a body,
+        // the tangent at p* (`body_free`).
         let gamma = species::gamma(&self.gas[i], self.temperature[i] as f64);
         let p_guess = if Self::body_free(phi[i], ps.phi_old[i]) { self.pressure_solved[i] as f64 } else { p_c };
         let mut diag = phi[i] as f64 * isentropic::compressibility(p_c, p_guess, gamma) / dtd;
@@ -1266,7 +1262,7 @@ impl Grid {
         let (r0, r1) = (y0 * w, y1 * w);
 
         let mut tt = std::time::Instant::now();
-        // Niewiadome = przepuszczające komórki przetwarzane w tym ticku.
+        // Unknowns = cells that let gas through and are processed this tick.
         for i in r0..r1 {
             self.pressure_scratch.unknown[i] = self.open_gas_scratch[i] && self.process_mask[i];
         }
@@ -1275,8 +1271,8 @@ impl Grid {
             return;
         }
         if std::mem::take(&mut self.pressure_scratch.faces_on_gpu) {
-            // Solve na CPU: ścianki po etapie prędkości z karty, człon
-            // konwekcyjny tutaj.
+            // Solve on the CPU: faces after the velocity stage from the card, the
+            // convective term here.
             let (w, h) = (self.width, self.height);
             if let Some(g) = self.gpu.as_mut() {
                 g.transport.read_velocity(w, h, y0, y1, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
@@ -1286,8 +1282,8 @@ impl Grid {
         }
         self.pressure_scratch.gpu_q_fresh = false;
 
-        // Składanie: diag, sprzężenia +x/+y, prawa strona — równolegle po
-        // wierszach (każda komórka pisze tylko swoje wpisy).
+        // Assembly: diag, +x/+y couplings, right-hand side, in parallel over rows (each
+        // cell writes only its own entries).
         {
             let mut adiag = std::mem::take(&mut self.pressure_scratch.adiag);
             let mut axv = std::mem::take(&mut self.pressure_scratch.ax);
@@ -1323,12 +1319,12 @@ impl Grid {
         }
         // PCG z MIC(0) (Bridson, "Fluid Simulation for Computer Graphics").
         let ps = &mut self.pressure_scratch;
-        // Rozgrzewka: q z poprzedniego rozwiązania (przeskalowane o Δt/Δt_poprz),
-        // r ← b − A·q. Między podkrokami przepływ zmienia się niewiele.
+        // Warm start: q from the previous solve (scaled by Δt/Δt_prev), r ← b − A·q.
+        // The flow changes little between substeps.
         let (qr0, qr1) = ps.q_range;
         let max_b = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
-        // |bᵢ| zapamiętane w wagach (zamienione na wagi niżej, gdy znana
-        // jest tolerancja bazowa).
+        // |bᵢ| stored in the weights (converted to weights below, once the base
+        // tolerance is known).
         for i in r0..r1 {
             ps.wt[i] = ps.r[i].abs();
         }
@@ -1348,8 +1344,8 @@ impl Grid {
             r[r0..r1].par_iter_mut().zip(as_[r0..r1].par_iter()).for_each(|(rv, av)| *rv -= av);
         }
         if warm {
-            // Rozgrzewka, która pogarsza resztę (np. zawór właśnie zmienił stan
-            // albo tłok zawrócił) — odrzucamy ją: r = b, q = 0.
+            // A warm start that worsens the residual (e.g. a valve just changed state or
+            // the piston reversed) is rejected: r = b, q = 0.
             let max_warm = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
             if max_warm > max_b {
                 let PressureScratch { q, as_, r, .. } = &mut *ps;
@@ -1363,31 +1359,30 @@ impl Grid {
         ps.q_dt = dtd;
         let tolerance = PRESSURE_ERROR_PA / (1.4 * crate::simulation::pressure::DEFAULT_AMBIENT_PRESSURE_PA as f64 * dtd);
         let max_r = (r0..r1).map(|i| ps.r[i].abs()).fold(0.0, f64::max);
-        // Zawsze co najmniej 20× redukcji reszty (spokojne sceny zostają
-        // dokładne), ale nie ponad fizyczną potrzebę w scenach gwałtownych.
-        // W scenach z dużymi różnicami ciśnień (wydmuch spalin przy 10 bar)
-        // wystarcza błąd dywergencji 1e-6 największego członu prawej strony —
-        // 0,05 Pa wobec 10 bar wymagałoby redukcji reszty o 10 rzędów.
+        // Always at least 20× residual reduction (calm scenes stay accurate), but not
+        // beyond the physical need in violent scenes. In scenes with large pressure
+        // differences (exhaust blowdown at 10 bar) a divergence error of 1e-6 of the
+        // largest right-hand side term is enough; 0.05 Pa against 10 bar would need a
+        // residual reduction of 10 orders of magnitude.
         let tolerance = tolerance.max(RELATIVE_RESIDUAL * max_b).min(0.05 * max_r).max(1e-9);
         if max_r <= 1e-9 {
             ps.last_iterations = 0;
             return;
         }
-        // Tolerancja per komórka: tam, gdzie prawa strona jest ogromna (komora
-        // spalania, wydmuch przy 10 bar), wystarcza błąd 1e-6 jej wartości;
-        // w spokojnym gazie zostaje pełne 0,05 Pa.
-        // Tylko pełne komórki: w komórkach ciętych przez bryłę duża prawa
-        // strona pochodzi ze zmiany φ i luźniejsza tolerancja dawała tam
-        // skoki ciśnienia (setki barów przy brzegu koła zamachowego).
+        // Per-cell tolerance: where the right-hand side is huge (combustion chamber,
+        // blowdown at 10 bar), an error of 1e-6 of its value is enough; in calm gas the
+        // full 0.05 Pa remains. Only full cells: in cells cut by a body the large
+        // right-hand side comes from the change of φ, and a looser tolerance gave
+        // pressure spikes there (hundreds of bar at the flywheel's edge).
         for i in r0..r1 {
             let rel = if ps.phi[i] >= 0.99 && ps.phi_old[i] >= 0.99 { CELL_RELATIVE_RESIDUAL * ps.wt[i] } else { 0.0 };
             ps.wt[i] = 1.0 / tolerance.max(rel);
         }
         let weighted_max = |ps: &PressureScratch| -> f64 { (r0..r1).map(|i| ps.r[i].abs() * ps.wt[i]).fold(0.0, f64::max) };
-        // Prekondycjoner wielosiatkowy (patrz simulation::multigrid) na
-        // prostokącie obejmującym niewiadome (nie całych wierszach — przy
-        // kilku aktywnych chunkach to rząd wielkości mniej pracy):
-        // człon własny = diagonala − Σ współczynników ścianek do niewiadomych.
+        // Multigrid preconditioner (see simulation::multigrid) on the rectangle
+        // covering the unknowns (not whole rows: with a few active chunks that is an
+        // order of magnitude less work): self term = diagonal − Σ face coefficients to
+        // unknowns.
         let (mut bx0, mut bx1, mut by0, mut by1) = (w, 0usize, y1, y0);
         for y in y0..y1 {
             for x in 0..w {
@@ -1449,7 +1444,7 @@ impl Grid {
                 });
         }
         if MG_CAPTURE_ON.load(std::sync::atomic::Ordering::Relaxed) {
-            // Układ do eksperymentów z prekondycjonerem (testy).
+            // System for preconditioner experiments (tests).
             let mut r = vec![0.0f64; nl];
             let mut wt = vec![0.0f64; nl];
             for y in by0..by1 {
@@ -1469,7 +1464,7 @@ impl Grid {
                 wt,
             });
         }
-        // Na GPU hierarchię buduje karta z samego poziomu 0.
+        // On the GPU the card builds the hierarchy from level 0 alone.
         let gpu_path = nl >= GPU_MIN_CELLS && self.gpu.is_some();
         if !gpu_path {
             let PressureScratch { mg, mg_unk, mg_extra, mg_kx, mg_ky, .. } = &mut *ps;
@@ -1479,15 +1474,15 @@ impl Grid {
             ps.z[i] = 0.0;
         }
         stage_add(7, &mut tt);
-        // Ścieżka GPU: MG-PCG w f32 na karcie, iteracyjne poprawianie w f64
-        // (reszta liczona tu dokładnie) — ten sam wynik co CPU z dokładnością
-        // tolerancji, a dla dużych obszarów wielokrotnie szybciej.
+        // GPU path: f32 MG-PCG on the card, iterative refinement in f64 (the residual
+        // computed exactly here); the same result as the CPU up to the tolerance, and
+        // many times faster for large areas.
         if nl >= GPU_MIN_CELLS {
             if let Some(gf) = self.gpu.as_mut() {
                 let crate::simulation::gpu_fluid::GpuFluid { pcg, refine, .. } = &mut **gf;
                 if let Some(refine) = refine.as_mut() {
-                    // Poprawianie w f64 na karcie: układ lokalnego prostokąta
-                    // wysłany raz, na rundę wraca tylko max-norma reszty.
+                    // f64 refinement on the card: the local rectangle's system is uploaded once,
+                    // only the residual max-norm comes back per round.
                     let mut a0 = vec![0.0f64; nl];
                     let mut axl = vec![0.0f64; nl];
                     let mut ayl = vec![0.0f64; nl];
@@ -1503,7 +1498,7 @@ impl Grid {
                             wl_[k] = ps.wt[i];
                         }
                     }
-                    // Reszta poza prostokątem (bez niewiadomych) się nie zmienia.
+                    // The residual outside the rectangle (no unknowns) does not change.
                     let mut outside = 0.0f64;
                     for i in r0..r1 {
                         let (x, y) = (i % w, i / w);
@@ -1558,14 +1553,14 @@ impl Grid {
                     if max_r <= 1.0 {
                         break;
                     }
-                    // Tempo zbieżności zmierzone w poprzedniej rundzie.
+                    // Convergence rate measured in the previous round.
                     if let Some((r_before, it)) = prev {
                         rate = (max_r / r_before).powf(1.0 / it as f64).clamp(0.3, 0.9);
                     }
                     for y in by0..by1 {
                         ps.mg_r[(y - by0) * wl..(y - by0 + 1) * wl].copy_from_slice(&ps.r[y * w + bx0..y * w + bx1]);
                     }
-                    // Iteracje dobrane do potrzebnej redukcji reszty (≈0,47/iterację).
+                    // Iterations chosen for the needed residual reduction (≈0.47/iteration).
                     let ratio = (0.5 / max_r).clamp(1e-12, 1.0);
                     let min_it = if round == 0 { 2.0 } else { 6.0 };
                     let inner = (ratio.ln() / rate.ln()).ceil().clamp(min_it, 24.0) as usize;
@@ -1668,9 +1663,9 @@ impl Grid {
         stage_add(8, &mut tt);
     }
 
-    /// Całe rozwiązanie ciśnienia na karcie (równanie stanu, składanie,
-    /// rozgrzewka, tolerancje, PCG z poprawianiem f64), gdy jest karta z f64,
-    /// a obszar niewiadomych duży. Zwraca false, gdy zostaje ścieżka CPU.
+    /// The whole pressure solve on the card (equation of state, assembly, warm
+    /// start, tolerances, PCG with f64 refinement), when there is a card with f64
+    /// and the area of unknowns is large. Returns false when the CPU path stays.
     fn solve_pressure_gpu(&mut self, dt: f32, y0: usize, y1: usize) -> bool {
         let (w, h) = (self.width, self.height);
         if std::env::var_os("SBX_GPU_SOLVE_OFF").is_some() {
@@ -1681,7 +1676,7 @@ impl Grid {
             return false;
         }
         let mut tt = std::time::Instant::now();
-        // Prostokąt niewiadomych.
+        // Rectangle of unknowns.
         let ps = &self.pressure_scratch;
         let (mut bx0, mut bx1, mut by0, mut by1) = (w, 0usize, y1, y0);
         for y in y0..y1 {
@@ -1712,11 +1707,11 @@ impl Grid {
         stage_add(7, &mut tt);
         pr.assemble(transport, pcg, w, h, y0, y1, ya, yb, dt, heat::CELL_SIZE_M, &pamb, self.world_boundary == WorldBoundary::Sealed, &self.pressure_solved, conv_enabled());
         stage_add(6, &mut tt);
-        // Tempo zbieżności MG-PCG na karcie ≈ 0,3/iterację; runda f32 nie
-        // zejdzie poniżej ~3e-7 względnie (precyzja) — dalsze iteracje w tej
-        // rundzie nic nie dają, resztę robi następna runda poprawiania f64.
+        // MG-PCG convergence rate on the card ≈ 0.3/iteration; an f32 round does not
+        // go below ~3e-7 relative (precision), so further iterations in that round do
+        // nothing; the next f64 refinement round does the rest.
         static TUNE: std::sync::OnceLock<(f64, f64)> = std::sync::OnceLock::new();
-        // Ciągły PCG w f64 (domyślnie): bez podłogi f32, kolejne partie krótkie.
+        // Continuous PCG in f64 (default): no f32 floor, later batches short.
         let cg = std::env::var_os("SBX_GPU_ROUNDS").is_none();
         let (rate0, f32_floor) = *TUNE.get_or_init(|| {
             let e = |n: &str, d: f64| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
@@ -1750,8 +1745,8 @@ impl Grid {
             Some(inner)
         });
         let ps = &mut self.pressure_scratch;
-        // q zostaje na karcie (korekcja i transport też tam); poprawka na CPU
-        // jest nieaktualna — rozgrzewka CPU wyłączona.
+        // q stays on the card (the correction and transport too); the CPU correction is
+        // stale, so the CPU warm start is off.
         ps.q_dt = 0.0;
         ps.gpu_q_range = (y0 * w, y1 * w);
         ps.gpu_q_dt = dtd;
@@ -1764,8 +1759,8 @@ impl Grid {
         true
     }
 
-    /// Kontrola: człon konwekcyjny na karcie wobec CPU na tym samym stanie
-    /// (SBX_CHECK_CONV; stan siatki bez zmian).
+    /// Check: the convective term on the card against the CPU on the same state
+    /// (SBX_CHECK_CONV; grid state unchanged).
     fn check_gpu_convective(&mut self, dt: f32, y0: usize, y1: usize, ya: usize, yb: usize) {
         let (w, h) = (self.width, self.height);
         let (fu0, fv0) = (self.face_u.clone(), self.face_v.clone());
@@ -1774,7 +1769,7 @@ impl Grid {
             let g = self.gpu.as_mut().unwrap();
             g.transport.read_velocity(w, h, y0, y1, &mut self.face_u, &mut self.face_v, &mut self.pressure_scratch.nu_t);
         }
-        // Prędkości po etapie prędkości (u*) — wejście dla obu wersji.
+        // Velocities after the velocity stage (u*): the input for both versions.
         let (us, vs) = (self.face_u.clone(), self.face_v.clone());
         self.apply_convective_acceleration(dt, y0, y1);
         let (cu, cv) = (self.face_u.clone(), self.face_v.clone());
@@ -1788,8 +1783,8 @@ impl Grid {
         let gff = pr.download_ffac(transport, nf);
         let (mut gu, mut gv, mut gn) = (vec![0.0f32; (w + 1) * h], vec![0.0f32; w * (h + 1)], vec![0.0f32; w * h]);
         transport.read_velocity(w, h, y0, y1, &mut gu, &mut gv, &mut gn);
-        // Karta ma teraz u*' — etap prędkości trzeba by powtórzyć; tu tylko
-        // porównanie (wynik kroku w trybie kontroli nie jest używany dalej).
+        // The card now holds u*'; the velocity stage would have to be repeated; here
+        // it is only a comparison (the step result in check mode is not used further).
         let mut worst = (0.0f32, 0usize, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         let mut worst_f = (0.0f32, 0usize, 0.0f32, 0.0f32);
         let (mut su, mut sd) = (0.0f64, 0.0f64);
@@ -1810,8 +1805,8 @@ impl Grid {
         let _ = (fu0, fv0, nut0);
     }
 
-    /// Kontrola: równanie stanu i składanie układu na GPU wobec CPU (te same
-    /// dane wejściowe), największe różnice na stderr.
+    /// Check: equation of state and system assembly on the GPU against the CPU (the
+    /// same inputs), largest differences on stderr.
     fn check_gpu_assembly(&mut self, dt: f32, y0: usize, y1: usize) {
         let (w, h) = (self.width, self.height);
         let ya = y0.saturating_sub(2);
@@ -1878,7 +1873,7 @@ impl Grid {
         });
     }
 
-    /// Ciśnienie po rozwiązaniu (niewiadome: p*+q, reszta: warunek brzegowy).
+    /// Pressure after the solve (unknowns: p*+q, the rest: the boundary condition).
     #[inline]
     fn solved_pressure(&self, side: Side) -> f64 {
         match side {
@@ -1889,15 +1884,15 @@ impl Grid {
         }
     }
 
-    // ── 4. Korekcja prędkości ────────────────────────────────────────────
+    // ── 4. Velocity correction ───────────────────────────────────────────
 
     fn correct_face_velocities(&mut self, dt: f32, y0: usize, y1: usize) {
         let w = self.width;
         let h = self.height;
         let dx = heat::CELL_SIZE_M as f64;
         let dtd = dt as f64;
-        // Poprawki liczone równolegle po wierszach (tylko odczyt), potem
-        // zapis — każda ścianka zależy wyłącznie od ciśnień swoich komórek.
+        // Corrections computed in parallel over rows (read-only), then written; each
+        // face depends only on the pressures of its own cells.
         let this = &*self;
         let du: Vec<(usize, f32)> = (y0..y1)
             .into_par_iter()
@@ -1939,7 +1934,7 @@ impl Grid {
         }
     }
 
-    // ── 5. Konserwatywny transport ───────────────────────────────────────
+    // ── 5. Conservative transport ────────────────────────────────────────
 
     #[inline]
     fn side_value(state: &[Q], amb: &[Q], side: Side) -> Option<Q> {
@@ -1950,8 +1945,8 @@ impl Grid {
         }
     }
 
-    /// Strumień MUSCL przez ściankę: `a` przed, `b` za ścianką (w kierunku
-    /// dodatniej prędkości), `aa`/`bb` dalsi sąsiedzi do nachylenia.
+    /// MUSCL flux through a face: `a` before, `b` after the face (in the direction
+    /// of positive velocity), `aa`/`bb` further neighbours for the slope.
     #[inline]
     #[allow(clippy::too_many_arguments)]
     fn muscl_flux(state: &[Q], amb: &[Q], aa: Side, a: Side, b: Side, bb: Side, vel: f32, cfl: f32, present: &[bool; NQ]) -> Q {
@@ -1985,8 +1980,8 @@ impl Grid {
         let dx = heat::CELL_SIZE_M;
 
         let gpu_path = (yb - ya) * w >= GPU_MIN_CELLS && self.gpu.is_some();
-        // Stan zachowawczy Q = [ρₖ…, E] dla wierszy z halo (CPU; na GPU E
-        // liczy karta z gęstości i T).
+        // Conserved state Q = [ρₖ…, E] for rows with halo (CPU; on the GPU the card
+        // computes E from densities and T).
         if !gpu_path {
             let gas = &self.gas;
             let temperature = &self.temperature;
@@ -2004,7 +1999,7 @@ impl Grid {
                     }
                 });
         }
-        // Atmosfera poza światem, per wiersz -1..=h.
+        // Atmosphere outside the world, per row -1..=h.
         let amb: Vec<Q> = (-1..=h as isize)
             .map(|row| {
                 let g = self.ambient_gas_row(row);
@@ -2015,7 +2010,7 @@ impl Grid {
             })
             .collect();
 
-        // Podkroki wg CFL.
+        // Substeps by CFL.
         let (pm, og, fu_all, fv_all) = (&self.process_mask, GasMask::new(&self.open_gas_scratch, self.world_boundary), &self.face_u, &self.face_v);
         let cpu_max = || {
         let max_u = (y0..y1)
@@ -2038,13 +2033,13 @@ impl Grid {
             .reduce(|| 0.0, f32::max);
         max_u.max(max_v)
         };
-        // Na GPU największą prędkość po korekcie podaje karta.
+        // On the GPU the card provides the largest velocity after the correction.
         let max_vel = self.pressure_scratch.gpu_corrected.unwrap_or_else(cpu_max);
-        // Transport z jednakowymi podkrokami dla wszystkich ścianek (CFL ≤
-        // TRANSPORT_CFL). Próby wielotempowe (wolne ścianki raz na krok,
-        // szybkie w podkrokach) zachowywały masę, ale strumień wolnej ścianki
-        // liczony z gęstości z początku kroku, przy zmieniającej się zawartości
-        // dawcy, gromadził gaz — lokalnie kilkakrotne ciśnienie.
+        // Transport with equal substeps for all faces (CFL ≤ TRANSPORT_CFL).
+        // Multi-rate attempts (slow faces once per step, fast ones in substeps)
+        // conserved mass, but the slow face's flux, computed from the density at the
+        // start of the step while the donor's content changed, accumulated gas:
+        // locally several times the pressure.
         let cfl_total = max_vel * dt / dx;
         let n_sub = ((cfl_total / TRANSPORT_CFL).ceil() as usize).clamp(1, MAX_TRANSPORT_SUBSTEPS);
         let dts = dt / n_sub as f32;
@@ -2054,8 +2049,8 @@ impl Grid {
 
         let ys = ya;
         let ye = yb;
-        // Gatunki obecne gdziekolwiek w obszarze (łącznie z atmosferą za
-        // brzegiem) — pozostałe pomijamy w strumieniach (zawsze zero).
+        // Species present anywhere in the area (including the atmosphere beyond the
+        // boundary); the others are skipped in the fluxes (always zero).
         let (gas_all, open_all) = (&self.gas, &self.open_gas_scratch);
         let mut present = (ys..ye)
             .into_par_iter()
@@ -2087,11 +2082,11 @@ impl Grid {
             }
         }
 
-        // Ścieżka GPU: podkroki, praca ciśnienia, powrót do (ρₖ, T) i dyfuzja
-        // gatunków na karcie (ten sam schemat), wynik wprost do siatki.
+        // GPU path: substeps, pressure work, back to (ρₖ, T) and species diffusion on
+        // the card (the same scheme), the result straight into the grid.
         if gpu_path {
-            // Przewodzenie następnego podkroku na karcie, zaraz po transporcie
-            // (z wymianą z bryłami jak w `step_heat_conduction`).
+            // Conduction of the next substep on the card, right after transport (with
+            // exchange with bodies as in `step_heat_conduction`).
             let gpu_heat = gpu_heat_enabled() && self.heat_ahead_allowed;
             let heat_check = gpu_heat && std::env::var_os("SBX_CHECK_HEAT").is_some();
             if gpu_heat {
@@ -2106,7 +2101,7 @@ impl Grid {
             let ps = &self.pressure_scratch;
             let (gas, temperature, og, pm) = (&self.gas, &self.temperature, &self.open_gas_scratch, &self.process_mask);
             if cell.len() != w * h {
-                // Bez etapu prędkości na karcie w tym podkroku — zbuduj.
+                // No velocity stage on the card in this substep: build it.
                 cell.resize(w * h, [0.0; 4]);
                 cell.par_iter_mut().enumerate().for_each(|(i, c)| *c = [ps.phi_old[i], ps.phi[i], og[i] as u8 as f32, pm[i] as u8 as f32]);
             }
@@ -2149,12 +2144,12 @@ impl Grid {
                 heat_check,
             };
             let mut t = std::time::Instant::now();
-            // Ścianki poprawione na karcie wracają razem z wynikiem transportu
-            // (wprost do face_u/face_v — `inp` ich wtedy nie pożycza).
+            // Faces corrected on the card come back with the transport result (straight
+            // into face_u/face_v; `inp` does not borrow them then).
             let mut fu_new = std::mem::take(&mut self.face_u);
             let mut fv_new = std::mem::take(&mut self.face_v);
-            // ν_t z etapu prędkości wraca razem z wynikiem (gdy nie był
-            // doczytany wcześniej).
+            // ν_t from the velocity stage comes back with the result (when it was not read
+            // earlier).
             let mut nu_t = std::mem::take(&mut self.pressure_scratch.nu_t);
             let want_nut = std::mem::take(&mut self.pressure_scratch.faces_on_gpu);
             {
@@ -2166,8 +2161,8 @@ impl Grid {
                     tr.submit(&inp, false, want_nut);
                 }
             }
-            // Zapis jak na CPU (komórki otwarte ⇒ przetwarzane, w wierszach)
-            // wprost ze zmapowanego bufora odczytu.
+            // Writing as on the CPU (open cells ⇒ processed, in the rows) straight from the
+            // mapped readback buffer.
             let ps = &self.pressure_scratch;
             let og = &self.open_gas_scratch;
             let rows = ys * w..ye * w;
@@ -2209,7 +2204,7 @@ impl Grid {
             self.face_v = fv_new;
             if gpu_heat {
                 if heat_check {
-                    // Kontrola: CPU liczy przewodzenie na tym samym stanie.
+                    // Check: the CPU computes conduction on the same state.
                     self.step_heat_conduction(dt);
                     let mut worst = (0.0f32, 0usize);
                     for i in ys * w..ye * w {
@@ -2241,12 +2236,12 @@ impl Grid {
         for sub in 0..n_sub {
             let _ = sub;
             let (rs, re, xa, xb) = (ys, ye, 0, w);
-            // Stan fizyczny (na objętość otwartą) do strumieni MUSCL.
+            // Physical state (per open volume) for the MUSCL fluxes.
             {
                 let ps = &mut self.pressure_scratch;
-                // Gęstość fizyczna w objętości zajmowanej na początku kroku
-                // (φ sprzed ruchu brył), w stanie rozprężonym do ciśnienia z
-                // rozwiązania — w tym stanie gaz przechodzi przez ściankę.
+                // Physical density in the volume occupied at the start of the step (φ before
+                // the bodies moved), in the state expanded to the solution pressure; the gas
+                // passes through the face in this state.
                 let (state_ref, phi_ref, expansion) = (&ps.state, &ps.phi_old, &ps.expansion);
                 ps.phys[rs * w..re * w].par_iter_mut().enumerate().for_each(|(k, out)| {
                     let i = rs * w + k;
@@ -2286,7 +2281,7 @@ impl Grid {
                     if open[i] { Side::Cell(i) } else { Side::Closed }
                 }
             };
-            // Strumienie przez każdą ściankę liczone RAZ (wiersze ys..ye).
+            // Fluxes through each face computed ONCE (rows ys..ye).
             flux_u[rs * (w + 1)..re * (w + 1)]
                 .par_chunks_mut(w + 1)
                 .enumerate()
@@ -2342,10 +2337,9 @@ impl Grid {
                     }
                 });
             let (fuv, fvv) = (&flux_u, &flux_v);
-            // Ogranicznik dodatniości (zachowuje masę): wypływ z dawcy nie
-            // większy niż jego zawartość — przy silnej ekspansji komórka
-            // oddaje gaz wszystkimi ściankami naraz, a limit CFL pojedynczej
-            // ścianki tego nie gwarantuje.
+            // Positivity limiter (conserves mass): outflow from a donor no larger than its
+            // content; under strong expansion a cell gives away gas through all faces at
+            // once, and the CFL limit of a single face does not guarantee that.
             {
                 let mut lim = std::mem::take(&mut self.pressure_scratch.lim);
                 lim[rs * w..re * w].par_chunks_mut(w).enumerate().for_each(|(ly, row)| {
@@ -2389,8 +2383,8 @@ impl Grid {
                         let fr = &fuv[y * (w + 1) + x + 1];
                         let fup = &fvv[y * w + x];
                         let fdn = &fvv[(y + 1) * w + x];
-                        // Skala strumienia = ogranicznik jego dawcy (strona
-                        // pod prąd); poza światem — atmosfera, bez limitu.
+                        // Flux scale = the limiter of its donor (the upwind side); outside the world:
+                        // the atmosphere, no limit.
                         let lim_at = |xx: isize, yy: isize, k: usize| -> f32 {
                             if xx < 0 || yy < 0 || xx >= w as isize || yy >= h as isize {
                                 1.0
@@ -2409,7 +2403,7 @@ impl Grid {
                             let sd = fdn[k] * if fdn[k] > 0.0 { lim[i][k] } else { lim_at(xi, yi + 1, k) };
                             out[k] -= ratio * (sr - sl + sd - su);
                             if out[k] < 0.0 {
-                                // Tylko zaokrąglenia (ogranicznik gwarantuje ≥ 0).
+                                // Rounding only (the limiter guarantees ≥ 0).
                                 out[k] = 0.0;
                             }
                         }
@@ -2424,14 +2418,14 @@ impl Grid {
         self.pressure_scratch.flux_u = flux_u;
         self.pressure_scratch.flux_v = flux_v;
 
-        // Praca ciśnienia −p·∇·u·dt, powrót do (ρₖ, T), zapis ciśnienia.
+        // Pressure work −p·∇·u·dt, back to (ρₖ, T), storing the pressure.
         let ps = &self.pressure_scratch;
         let fu = &self.face_u;
         let fv = &self.face_v;
         let open = &self.open_gas_scratch;
         let pm = &self.process_mask;
-        // Zapisujemy tylko komórki przetwarzane — uśpiony gaz zostaje
-        // bit-identyczny (bez dryfu z zaokrągleń energii).
+        // We write only processed cells; sleeping gas stays bit-identical (no drift
+        // from energy rounding).
         let touched = |x: usize, y: usize| -> bool { pm[y * w + x] };
         let mut new_t = vec![0.0f32; (ye - ys) * w];
         let mut new_gas = vec![species::NO_GAS; (ye - ys) * w];
@@ -2466,11 +2460,11 @@ impl Grid {
                     prow[x] = (species::pressure(&g, t) / phi[i].max(PHI_MIN) as f64) as f32;
                 }
             });
-        // Zapis (równolegle po wierszach). Szczyt ciśnienia (kumulowany do
-        // odczytu przez `step_destruction`) = ciśnienie z rozwiązania implicit
-        // — nie p* (źródła dodane "przy stałej objętości" dałyby sztuczny
-        // skok) ani ciśnienie z równania stanu po transporcie (przejściowe
-        // przestrzelenie linearyzacji). Detonacje zapisują swój szczyt same.
+        // Writing (in parallel over rows). Pressure peak (accumulated for reading by
+        // `step_destruction`) = the pressure from the implicit solve, not p* (sources
+        // added "at constant volume" would give an artificial jump) nor the pressure
+        // from the equation of state after transport (a transient overshoot of the
+        // linearisation). Detonations record their own peak.
         let ps = &self.pressure_scratch;
         let og = &self.open_gas_scratch;
         let pm = &self.process_mask;
@@ -2494,7 +2488,7 @@ impl Grid {
                     g_row[x] = new_gas[k];
                     t_row[x] = new_t[k];
                     p_row[x] = new_p[k];
-                    // Gaz zajmuje teraz geometrię po ruchu brył.
+                    // The gas now occupies the geometry after the bodies moved.
                     phi_row[x] = ps.phi[i];
                     let p_solved = if ps.unknown[i] { ps.p_star[i] + ps.q[i] } else { ps.p_star[i] };
                     peak_row[x] = peak_row[x].max(p_solved as f32);
@@ -2503,7 +2497,7 @@ impl Grid {
             });
     }
 
-    // ── 6. Dyfuzja gatunków ──────────────────────────────────────────────
+    // ── 6. Species diffusion ─────────────────────────────────────────────
 
     fn diffuse_species(&mut self, dt: f32, y0: usize, y1: usize, ya: usize, yb: usize) {
         let w = self.width;
@@ -2517,9 +2511,9 @@ impl Grid {
         let phi = &self.pressure_scratch.phi;
         let rho_of = |i: usize| (species::total_density(&gas[i]) / phi[i].max(PHI_MIN) as f64) as f32;
         let diff = |i: usize| (MOLECULAR_DIFFUSIVITY + nu[i] / TURBULENT_SCHMIDT).min(d_max);
-        // Strumień masy gatunków przez ściankę między a i b (dodatni a→b),
-        // na podstawie gradientu udziału masowego (zachowuje stratyfikację
-        // hydrostatyczną — przy stałym składzie strumień = 0).
+        // Species mass flux through the face between a and b (positive a→b), based on
+        // the mass fraction gradient (preserves hydrostatic stratification: with a
+        // constant composition the flux = 0).
         let face_flux = |a: usize, b: usize| -> [f32; NS] {
             let mut f = [0.0f32; NS];
             if !open[a] || !open[b] || !(pm[a] || pm[b]) {
@@ -2530,11 +2524,11 @@ impl Grid {
                 return f;
             }
             let d = 0.5 * (diff(a) + diff(b)) * phi[a].min(phi[b]);
-            // Gęstość ścianki = mniejsza ze stron: wypływ gatunku przez
-            // ściankę ≤ D·Δt/Δx² · φ·ρ·Y dawcy ≤ 0,2 jego zawartości (D ≤ d_max),
-            // więc przez 4 ścianki komórka nie oddaje więcej, niż ma. Średnia
-            // przy skoku gęstości (front płomienia) dawała ujemne gęstości, a
-            // obcięcie do zera — masę z niczego.
+            // Face density = the smaller side: a species' outflow through the face
+            // ≤ D·Δt/Δx² · φ·ρ·Y of the donor ≤ 0.2 of its content (D ≤ d_max), so through
+            // 4 faces a cell does not give away more than it has. The mean at a density
+            // jump (flame front) gave negative densities, and clipping to zero created mass
+            // out of nothing.
             let rho_f = ra.min(rb);
             for k in 0..NS {
                 let ya_ = gas[a][k] / ra;
@@ -2579,22 +2573,22 @@ impl Grid {
             for x in 0..w {
                 let i = y * w + x;
                 if self.open_gas_scratch[i] {
-                    // Mieszanie w stałej T (entalpia dyfuzji pominięta).
+                    // Mixing at constant T (diffusion enthalpy neglected).
                     self.gas[i] = out[(y - ya) * w + x];
                 }
             }
         }
     }
 
-    /// Liczba iteracji PCG w ostatnim kroku — diagnostyka/testy.
+    /// Number of PCG iterations in the last step, for diagnostics/tests.
     #[allow(dead_code)]
     pub fn last_pressure_iterations(&self) -> usize {
         self.pressure_scratch.last_iterations
     }
 
-    /// Wybuch: deponuje `energy_j` dżuli w gazie w promieniu (równomiernie
-    /// po komórkach gazowych) — realny skok temperatury i ciśnienia, fala
-    /// rozchodzi się przez solver.
+    /// Explosion: deposits `energy_j` joules in the gas within a radius (evenly over
+    /// the gas cells); a real temperature and pressure jump, the wave spreads
+    /// through the solver.
     pub fn inject_blast(&mut self, cx: isize, cy: isize, radius: isize, energy_j: f32) {
         self.wake_rect(cx - radius - 1, cy - radius - 1, cx + radius + 1, cy + radius + 1);
         let mut cells = Vec::new();
@@ -2619,16 +2613,16 @@ impl Grid {
         let per_cell = energy_j as f64 / cells.len() as f64;
         for i in cells {
             self.add_gas_energy(i, per_cell);
-            // Detonacja jest szybsza niż wyrównanie akustyczne — nadciśnienie
-            // tuż po wyzwoleniu energii to realny szczyt obciążenia ścianek.
+            // Detonation is faster than acoustic equalisation: the overpressure right after
+            // the energy release is the real peak load on the walls.
             let p = self.cell_gas_pressure(i) as f32;
             self.pressure[i] = p;
             self.pressure_peak[i] = self.pressure_peak[i].max(p);
         }
     }
 
-    /// Narzędzie ciśnienia (pędzel): źródło dodaje powietrze (5% masy
-    /// otoczenia na tick na komórkę), ujście usuwa 5% gazu komórki.
+    /// Pressure tool (brush): a source adds air (5% of the ambient mass per tick per
+    /// cell), a sink removes 5% of the cell's gas.
     pub fn inject_pressure_delta(&mut self, cx: isize, cy: isize, radius: isize, source: bool) {
         const FRACTION_PER_TICK: f32 = 0.05;
         self.wake_rect(cx - radius - 1, cy - radius - 1, cx + radius + 1, cy + radius + 1);
@@ -2665,8 +2659,8 @@ impl Grid {
     }
 }
 
-/// Iloczyn skalarny deterministyczny niezależnie od liczby wątków: sumy
-/// częściowe po wierszach liczone równolegle, składane w stałej kolejności.
+/// Dot product deterministic regardless of the thread count: per-row partial sums
+/// computed in parallel, combined in a fixed order.
 fn det_dot(a: &[f64], b: &[f64], row: usize) -> f64 {
     let partial: Vec<f64> = a
         .par_chunks(row)

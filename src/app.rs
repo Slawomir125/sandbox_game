@@ -87,7 +87,7 @@ const DEMOS: &[(&str, &str, &str)] = &[
     ("gears", "Gears and mechanisms", "Gears"),
 ];
 
-/// Kroki zoomu interfejsu (Ctrl+= / Ctrl+-).
+/// UI zoom steps (Ctrl+= / Ctrl+-).
 const UI_ZOOM_STEPS: [f32; 8] = [0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 /// How long a status message stays visible [s].
 const STATUS_SECS: f32 = 5.0;
@@ -231,7 +231,7 @@ struct AutoState {
     stage: AutoStage,
 }
 
-/// Strony menu (Esc).
+/// Menu pages (Esc).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Menu {
     Main,
@@ -276,7 +276,7 @@ pub(crate) struct App {
     sim_accumulator: f64,
     tick_ms: f32,
     rt_factor: f32,
-    /// Okno pomiaru realtime: czas symulacji i rzeczywisty od ostatniego odczytu [s].
+    /// Realtime measurement window: simulation and real time since the last reading [s].
     rt_window: (f64, f64),
     /// Cursor over the world [cells, cell centre = integer].
     pub(crate) cursor_world: Option<(f32, f32)>,
@@ -295,9 +295,9 @@ pub(crate) struct App {
     popups: Vec<Popup>,
     /// Window being dragged: (index, cursor offset within the window).
     pub(crate) popup_drag: Option<(usize, f32, f32)>,
-    /// Okno programu tekstowego automatyki.
+    /// Text automation program window.
     pub(crate) program: program_win::ProgramWin,
-    /// Rozmiar okna [px logiczne] (ostatnia klatka).
+    /// Window size [logical px] (last frame).
     pub(crate) win: (f32, f32),
     /// When the status message appeared (the toast fades after STATUS_SECS).
     status_time: Instant,
@@ -456,7 +456,7 @@ impl App {
         }
     }
 
-    // ── Scena ────────────────────────────────────────────────────────────
+    // ── Scene ────────────────────────────────────────────────────────────
 
     fn set_world(&mut self, mut grid: Grid, cam: (isize, isize)) {
         grid.set_gpu_solver(self.grid.take_gpu_solver());
@@ -527,7 +527,7 @@ impl App {
         self.view = view;
     }
 
-    /// Wczytuje demo o kluczu z tabeli DEMOS.
+    /// Loads the demo with the given key from the DEMOS table.
     fn load_demo(&mut self, which: &str) {
         match which {
             "otto" => return self.load_engine(false),
@@ -598,7 +598,7 @@ impl App {
         });
     }
 
-    // ── Fizyka ───────────────────────────────────────────────────────────
+    // ── Physics ──────────────────────────────────────────────────────────
 
     /// Physics ticks for a frame lasting `frame_dt` [s].
     pub(crate) fn step_frame(&mut self, frame_dt: f64) {
@@ -644,7 +644,7 @@ impl App {
             self.rt_window = (0.0, 0.0);
         }
         if std::env::var_os("SBX_LOG_RT").is_some() {
-            // Diagnostyka: co ~2 s realtime, tick i klatka.
+            // Diagnostics: every ~2 s of realtime, tick and frame.
             static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             let f = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if f % 30 == 0 {
@@ -672,7 +672,7 @@ impl App {
 
     // ── Input ────────────────────────────────────────────────────────────
 
-    /// Klawisz. `text` — wpisany znak (pola tekstowe).
+    /// Key. `text`: the typed character (text fields).
     pub(crate) fn key(&mut self, code: winit::keyboard::KeyCode, text: Option<&str>) {
         use winit::keyboard::KeyCode as K;
         if self.ui.key(code, text) {
@@ -791,7 +791,7 @@ impl App {
                     return;
                 };
                 if m == Material::Empty {
-                    // Gumka: usuwa z bufora.
+                    // Eraser: removes from the buffer.
                     let r = r as i32;
                     self.body_buffer.retain(|&(x, y), _| (x - gx as i32).pow(2) + (y - gy as i32).pow(2) > r * r);
                     return;
@@ -2337,7 +2337,7 @@ impl App {
             push_line(v, sx - s, sy - s, sx - s, sy + s, 2.0, [1.0, 1.0, 1.0, 0.9], ww, wh);
             push_line(v, sx + s, sy - s, sx + s, sy + s, 2.0, [1.0, 1.0, 1.0, 0.9], ww, wh);
         }
-        // Znacznik sondy.
+        // Probe marker.
         if let Probe::Cell(x, y) = self.probe {
             let (sx, sy) = self.world_to_screen((x as f32, y as f32), ww, wh);
             let s = cell_px.max(4.0);
@@ -2526,7 +2526,7 @@ mod tests {
             app.paused = false;
             let t0 = app.grid.sim_time_s;
             let mut real = 0.0f64;
-            // Klatki od 1 ms (szybki monitor, lekka scena) do 120 ms.
+            // Frames from 1 ms (fast monitor, light scene) to 120 ms.
             let pattern = [0.001, 0.004, 0.0069, 0.0167, 0.002, 0.033, 0.0005, 0.12, 0.008, 0.0167];
             for k in 0..600 {
                 let dt = pattern[k % pattern.len()];
@@ -2611,7 +2611,7 @@ mod tests {
         app.auto.motor_rpm = 60.0;
         app.auto.motor_torque = 5000.0;
         app.auto.gate = false;
-        click(&mut app, 38.0, 40.0); // czujnik: tarcza
+        click(&mut app, 38.0, 40.0); // sensor: the disc
         click(&mut app, 40.0, 40.0); // actuator: the axle joint
         assert_eq!(app.grid.automation_rules().len(), 1, "{}", app.status);
 
@@ -2669,7 +2669,7 @@ mod tests {
                 y += 9.0;
             }
         }
-        // Przewodnik: NEXT przechodzi dalej.
+        // Guide: NEXT moves on.
         assert!(GUIDE.len() >= 6);
     }
 
@@ -2690,7 +2690,7 @@ mod tests {
         }
         assert_eq!(app.tab, Tab::Mat);
         assert!(app.ui.edit.is_some(), "clicking a slider value starts editing");
-        // Wpisz 12 i Enter.
+        // Type 12 and Enter.
         app.ui.edit.as_mut().unwrap().1.clear();
         app.key(K::Digit1, Some("1"));
         app.key(K::Digit2, Some("2"));
@@ -2699,7 +2699,7 @@ mod tests {
         app.run_panel(&mut s, UiInput::None, 1280.0, 720.0);
         assert_eq!(app.brush.radius, 12, "typed value applied");
 
-        // Nazwa sceny w menu SAVE.
+        // Scene name in the SAVE menu.
         app.menu = Some(Menu::Save);
         let mut y = 40.0;
         while y < 700.0 && app.ui.edit.is_none() {

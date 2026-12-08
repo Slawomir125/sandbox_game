@@ -21,7 +21,7 @@ struct SceneExt {
     world_boundary: WorldBoundary,
 }
 
-/// `SceneExt` w v6.
+/// `SceneExt` in v6.
 #[derive(serde::Deserialize)]
 struct SceneExtV6 {
     body_no_collide: Vec<bool>,
@@ -66,7 +66,7 @@ struct SceneData<R> {
     /// the next tick uses it).
     nu_t: Vec<f32>,
     camera: (i64, i64),
-    /// v3: czas symulacji.
+    /// v3: simulation time.
     sim_time_s: f64,
 }
 

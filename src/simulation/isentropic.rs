@@ -71,7 +71,7 @@ mod tests {
         let g = 1.4;
         let tangent = 1.0 / (g * 2e5);
         assert!((compressibility(2e5, 2e5 * (1.0 + 1e-4), g) - tangent).abs() < 1e-6 * tangent);
-        // Brak wiarygodnego punktu odniesienia (0, NaN, skrajny) — styczna.
+        // No trustworthy reference point (0, NaN, extreme): the tangent.
         for pg in [0.0, f64::NAN, 1.0, 1e9] {
             assert_eq!(compressibility(2e5, pg, g), tangent);
         }

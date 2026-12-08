@@ -130,7 +130,7 @@ pub struct Cfg {
 }
 
 impl Cfg {
-    /// Odpowiednik obecnego prekondycjonera na GPU.
+    /// Equivalent of the current GPU preconditioner.
     pub fn current() -> Self {
         Cfg { prolong: Prolong::Const, face_scale: 1.0, d_scale: 1.0, scale: 1.6, sweeps: 3, tail_cells: 512, tail_sweeps: 4, coarsest_cells: 256, coarsest_sweeps: 8 }
     }

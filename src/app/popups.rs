@@ -301,7 +301,7 @@ impl App {
             let p = &self.popups[k];
             (p.x, p.y, p.h, p.target)
         };
-        // Linia do elementu.
+        // Line to the element.
         if let Some(pt) = self.popup_target_point(target) {
             let (sx, sy) = self.world_to_screen(pt, ww, wh);
             let (ax, ay) = (if sx < x { x } else { x + POPUP_W }, y + TITLE_H / 2.0);

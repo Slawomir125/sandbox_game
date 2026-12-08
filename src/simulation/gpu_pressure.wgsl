@@ -4,7 +4,7 @@
 struct P {
     w: u32,
     h: u32,
-    y0: u32,   // wiersze niewiadomych [y0, y1)
+    y0: u32,   // rows of unknowns [y0, y1)
     y1: u32,
     ya: u32,   // rows with halo [ya, yb) (equation of state)
     yb: u32,
@@ -21,26 +21,26 @@ struct P {
 };
 
 @group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read> cell: array<vec4<f32>>;   // (φ_stare, φ, otwarta, przetwarzana)
+@group(0) @binding(1) var<storage, read> cell: array<vec4<f32>>;   // (φ_old, φ, open, processed)
 @group(0) @binding(2) var<storage, read_write> fu: array<f32>;
 @group(0) @binding(3) var<storage, read_write> fv: array<f32>;
 @group(0) @binding(4) var<storage, read> gres: array<f32>;         // AoS [i·13+k]: 12 species, T
 // Species in fours: (M [kg/mol], cp_a, cp_b, particle 0/1); [48] = R.
 @group(0) @binding(5) var<storage, read> spec: array<f64>;
-@group(0) @binding(6) var<storage, read> pamb: array<f64>;         // atmosfera wierszy −1..=h
+@group(0) @binding(6) var<storage, read> pamb: array<f64>;         // atmosphere of rows −1..=h
 @group(0) @binding(7) var<storage, read_write> pstar: array<f64>;
 @group(0) @binding(8) var<storage, read_write> rho: array<f32>;
 // System: [diag | ax | ay | b], n cells each.
 @group(0) @binding(9) var<storage, read_write> asm_: array<f64>;
 @group(0) @binding(10) var<storage, read_write> q: array<f64>;      // correction (persists between steps)
-@group(0) @binding(11) var<storage, read_write> r: array<f64>;      // reszta
-@group(0) @binding(12) var<storage, read_write> wt: array<f64>;     // wagi tolerancji
+@group(0) @binding(11) var<storage, read_write> r: array<f64>;      // residual
+@group(0) @binding(12) var<storage, read_write> wt: array<f64>;     // tolerance weights
 @group(0) @binding(13) var<storage, read_write> part: array<f64>;   // partial reduction sums
 // [0] max|b|, [1] max|r| po rozgrzewce, [2] max|r|, [3] tolerancja bazowa,
 // [4] max |r|·wt, [5] skala rozgrzewki Δt/Δt_poprz.
 @group(0) @binding(14) var<storage, read_write> scal: array<f64>;
-@group(0) @binding(15) var<storage, read_write> e: array<f32>;      // prawa strona/wynik PCG (lokalnie)
-@group(0) @binding(16) var<storage, read_write> pcoef: array<vec4<f32>>; // poziom 0 PCG (kx, ky, diag, unk)
+@group(0) @binding(15) var<storage, read_write> e: array<f32>;      // PCG right-hand side/result (local)
+@group(0) @binding(16) var<storage, read_write> pcoef: array<vec4<f32>>; // PCG level 0 (kx, ky, diag, unk)
 // Transport input per cell (p after the solve, ν_t) and ν_t from the velocity stage.
 @group(0) @binding(17) var<storage, read_write> aux: array<vec4<f32>>;
 @group(0) @binding(18) var<storage, read_write> nut: array<f32>;
@@ -49,7 +49,7 @@ struct P {
 @group(0) @binding(19) var<storage, read_write> ffac: array<f32>;
 // PCG in f64 (continuous, no refinement rounds): [s | a], n each (global index).
 @group(0) @binding(20) var<storage, read_write> cgv: array<f64>;
-// x poziomu 0 prekondycjonera (wynik V-cyklu w f32, indeks lokalny).
+// Preconditioner level 0 x (V-cycle result in f32, local index).
 @group(0) @binding(21) var<storage, read_write> zx: array<f32>;
 // Faces before advection [u | v] and the pressure solved in the previous step
 // (convective term).
@@ -106,7 +106,7 @@ fn thermo(@builtin(global_invocation_id) gid: vec3<u32>) {
     rho[i] = f32(tot / f);
 }
 
-// γ mieszaniny (energy_coefficients, gamma).
+// γ of the mixture (energy_coefficients, gamma).
 fn gamma_of(i: u32) -> f64 {
     var a = f64(0.0);
     var b2 = f64(0.0);
@@ -589,7 +589,7 @@ fn reduce_final_sum_at(lid: u32, off: u32) -> f64 {
     return red[0];
 }
 
-// s = z (pierwszy kierunek).
+// s = z (first direction).
 @compute @workgroup_size(256)
 fn cg_init_s(@builtin(global_invocation_id) gid: vec3<u32>) {
     let k = gid.x;

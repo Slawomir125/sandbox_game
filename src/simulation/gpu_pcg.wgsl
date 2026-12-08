@@ -22,7 +22,7 @@ struct Coef {
     kx: f32,    // face to (x+1, y)
     ky: f32,    // face to (x, y+1)
     diag: f32,
-    unk: f32,   // 1 = niewiadoma
+    unk: f32,   // 1 = unknown
 };
 
 struct V {
@@ -37,7 +37,7 @@ struct V {
 @group(0) @binding(1) var<storage, read_write> coef: array<Coef>;
 @group(0) @binding(2) var<storage, read_write> xs: array<f32>;
 @group(0) @binding(3) var<storage, read_write> bs: array<f32>;
-@group(0) @binding(4) var<storage, read_write> v: array<f32>; // SoA: [q | r | s | z | a] po n
+@group(0) @binding(4) var<storage, read_write> v: array<f32>; // SoA: [q | r | s | z | a], n each
 @group(0) @binding(5) var<storage, read_write> partials: array<f32>;
 @group(0) @binding(6) var<storage, read_write> sc: array<f32>;
 
@@ -81,7 +81,7 @@ fn mg_smooth(@builtin(global_invocation_id) gid: vec3<u32>) {
 // below), which suits bilinear P better than the full sum (aggregation with
 // constant P).
 struct PW {
-    i: vec4<u32>,   // indeksy w poziomie grubym
+    i: vec4<u32>,   // indices in the coarse level
     w: vec4<f32>,
 };
 
@@ -386,7 +386,7 @@ fn post_precond(@builtin(global_invocation_id) gid: vec3<u32>) {
     v[3u * p.n + i] = select(0.0, xs[i], coef[i].unk != 0.0);
 }
 
-// Pierwsza iteracja: z = M r, s = z, q = 0.
+// First iteration: z = M r, s = z, q = 0.
 @compute @workgroup_size(256)
 fn post_precond_first(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;

@@ -53,8 +53,8 @@ impl Grid {
     pub(super) fn step_cell_liquid(&mut self, x: usize, y: usize) {
         let base_i = self.idx(x, y);
         if !self.process_mask[base_i] { return; }
-        if self.falling_body_mask[base_i] { return; } // patrz simulation::falling_body
-        if self.rotating_body_mask[base_i] { return; } // patrz simulation::rotating_body
+        if self.falling_body_mask[base_i] { return; } // see simulation::falling_body
+        if self.rotating_body_mask[base_i] { return; } // see simulation::rotating_body
         let m = self.material_at(x, y);
         let is_liquid = crate::materials::is_liquid(m);
         if !is_liquid { return; }
@@ -62,7 +62,7 @@ impl Grid {
         let props = properties(m);
         let (xi, yi) = (x as isize, y as isize);
 
-        // Spada pionowo
+        // Falls vertically
         if self.target_open(m, xi, yi + 1) {
             self.swap_all(xi, yi, xi, yi + 1);
             return;
@@ -71,7 +71,7 @@ impl Grid {
         let prefer_left = (x as u64 + y as u64 + self.tick) % 2 == 0;
         let (dx1, dx2) = if prefer_left { (-1isize, 1isize) } else { (1isize, -1isize) };
 
-        // Skok po skosie
+        // Diagonal step
         for dx in [dx1, dx2] {
             if self.target_open(m, xi + dx, yi + 1) {
                 self.swap_all(xi, yi, xi + dx, yi + 1);
@@ -108,8 +108,8 @@ impl Grid {
     pub(super) fn step_cell_solid(&mut self, x: usize, y: usize) {
         let i = self.idx(x, y);
         if !self.process_mask[i] { return; }
-        if self.falling_body_mask[i] { return; } // patrz simulation::falling_body
-        if self.rotating_body_mask[i] { return; } // patrz simulation::rotating_body
+        if self.falling_body_mask[i] { return; } // see simulation::falling_body
+        if self.rotating_body_mask[i] { return; } // see simulation::rotating_body
         let m = self.material_at(x, y);
         // Granular only: sand, ash, rubble, gunpowder
         let is_solid_granule = matches!(m, Material::Sand | Material::Ash | Material::Rubble | Material::Gunpowder);

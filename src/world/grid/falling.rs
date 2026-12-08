@@ -290,5 +290,5 @@ impl Grid {
         self.falling_bodies = still_falling;
     }
 
-    // ── Faza 2 (TODO): RotatingBody — swobodna rotacja ──────────────────
+    // ── Phase 2 (TODO): RotatingBody, free rotation ────────────────────
 }
