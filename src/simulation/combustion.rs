@@ -160,8 +160,8 @@ mod tests {
         let (p, t) = (40.0e5, 850.0);
         let tau_g = GAS_FUELS[0].ignition_delay.tau(p, t);
         let tau_d = GAS_FUELS[1].ignition_delay.tau(p, t);
-        assert!(tau_d < 0.005, "olej napędowy: τ = {tau_d} s");
-        assert!(tau_g > 1.5 * tau_d, "benzyna powinna mieć wyraźnie dłuższe opóźnienie: {tau_g} vs {tau_d}");
+        assert!(tau_d < 0.005, "diesel fuel: τ = {tau_d} s");
+        assert!(tau_g > 1.5 * tau_d, "gasoline should have a clearly longer delay: {tau_g} vs {tau_d}");
     }
 
     #[test]

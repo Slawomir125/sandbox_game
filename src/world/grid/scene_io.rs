@@ -240,7 +240,7 @@ impl Grid {
     /// Restores a scene from bytes; returns the grid and the camera position.
     pub fn load_scene_bytes(bytes: &[u8]) -> Result<(Grid, (isize, isize)), String> {
         if bytes.len() < 12 || &bytes[..8] != MAGIC {
-            return Err("to nie jest plik sceny (brak nagłówka SBXSCENE)".into());
+            return Err("not a scene file (missing SBXSCENE header)".into());
         }
         let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
         let mut ext = SceneExt::default();
@@ -269,11 +269,11 @@ impl Grid {
                 let old: SceneDataV2 = bincode::deserialize(&bytes[12..]).map_err(|e| format!("uszkodzona scena: {e}"))?;
                 old.upgrade()
             }
-            _ => return Err(format!("nieobsługiwana wersja sceny: {version} (oczekiwano {VERSION})")),
+            _ => return Err(format!("unsupported scene version: {version} (expected {VERSION})")),
         };
         let n = d.width * d.height;
         if d.material.len() != n || d.gas.len() != n || d.face_u.len() != (d.width + 1) * d.height {
-            return Err("niespójne rozmiary danych sceny".into());
+            return Err("inconsistent scene data sizes".into());
         }
         let mut g = Grid::new(d.width, d.height);
         g.material = d.material;

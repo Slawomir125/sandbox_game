@@ -364,7 +364,7 @@ mod tests {
     #[test]
     fn water_boils_at_100c_and_gasoline_is_more_volatile_than_diesel() {
         let tb = boiling_temperature(Volatile::Water, 101_325.0);
-        assert!((tb - 373.15).abs() < 0.5, "T wrzenia wody = {tb}");
+        assert!((tb - 373.15).abs() < 0.5, "water boiling T = {tb}");
         let p_g = saturation_pressure(Volatile::Gasoline, 293.15);
         let p_d = saturation_pressure(Volatile::Diesel, 293.15);
         assert!(p_g > 3_000.0 && p_g < 8_000.0, "p_sat izooktanu w 20°C = {p_g}");

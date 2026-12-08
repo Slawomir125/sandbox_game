@@ -25,7 +25,7 @@ impl GpuState {
 
         let surface = instance
             .create_surface(window.clone())
-            .expect("nie udało się utworzyć surface");
+            .expect("failed to create the surface");
 
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
@@ -34,7 +34,7 @@ impl GpuState {
                 force_fallback_adapter: false,
             })
             .await
-            .expect("brak kompatybilnego adaptera GPU");
+            .expect("no compatible GPU adapter");
 
         let (device, queue) = adapter
             .request_device(
@@ -58,7 +58,7 @@ impl GpuState {
                 None,
             )
             .await
-            .expect("nie udało się utworzyć device/queue");
+            .expect("failed to create the device/queue");
 
         let surface_caps = surface.get_capabilities(&adapter);
         let surface_format = surface_caps

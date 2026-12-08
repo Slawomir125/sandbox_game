@@ -10,10 +10,10 @@ fn heat_flows_from_hot_to_cold_neighbor() {
 
     g.step_heat_and_combustion(1.0 / 60.0);
 
-    assert!(g.temperature_at(2, 2) < 1000.0, "gorąca komórka powinna stygnąć");
+    assert!(g.temperature_at(2, 2) < 1000.0, "the hot cell should cool down");
     assert!(
         g.temperature_at(3, 2) > AMBIENT_TEMPERATURE,
-        "zimna komórka powinna się ogrzać"
+        "the cold cell should warm up"
     );
 }
 
@@ -43,8 +43,8 @@ fn sand_sinks_through_water_by_density() {
         g.step_gravity();
     }
 
-    assert_eq!(g.material_at(0, 1), Material::Sand, "piasek powinien zatonąć w wodzie");
-    assert_eq!(g.material_at(0, 0), Material::Water, "woda powinna wypłynąć na wierzch");
+    assert_eq!(g.material_at(0, 1), Material::Sand, "sand should sink in water");
+    assert_eq!(g.material_at(0, 0), Material::Water, "water should rise to the top");
 }
 
 #[test]
@@ -74,7 +74,7 @@ fn walled_in_wood_never_ignites_for_lack_of_air_contact() {
         g.step_heat_and_combustion(1.0 / 60.0);
     }
 
-    assert_eq!(g.material_at(1, 1), Material::Wood, "bez kontaktu z powietrzem drewno nie może się spalić");
+    assert_eq!(g.material_at(1, 1), Material::Wood, "without contact with air wood cannot burn");
     assert_eq!(g.fuel_fraction_at(1, 1), 1.0);
 }
 
@@ -96,7 +96,7 @@ fn wood_with_open_air_access_burns_fuel_and_eventually_becomes_ash() {
     assert_eq!(
         g.material_at(2, 2),
         Material::Ash,
-        "drewno z dostępem do powietrza powinno się dopalić do popiołu (po {ticks} tickach)"
+        "wood with access to air should burn down to ash (after {ticks} ticks)"
     );
 }
 
@@ -182,10 +182,10 @@ fn mixed_scene_stays_numerically_stable_no_nan_or_infinity() {
     for y in 0..40 {
         for x in 0..64 {
             let t = g.temperature_at(x, y);
-            assert!(t.is_finite(), "temperatura NaN/inf w ({x},{y}): {t}");
-            assert!(t > 0.0 && t < 100_000.0, "temperatura poza fizycznym zakresem w ({x},{y}): {t}");
+            assert!(t.is_finite(), "temperature NaN/inf at ({x},{y}): {t}");
+            assert!(t > 0.0 && t < 100_000.0, "temperature outside the physical range at ({x},{y}): {t}");
             let p = g.pressure_at(x, y);
-            assert!(p.is_finite(), "ciśnienie NaN/inf w ({x},{y}): {p}");
+            assert!(p.is_finite(), "pressure NaN/inf at ({x},{y}): {p}");
             let o2 = g.oxygen_at(x, y);
             assert!(o2.is_finite() && o2 >= 0.0, "tlen NaN/inf/ujemny w ({x},{y}): {o2}");
             let smoke = g.smoke_at(x, y);
@@ -225,7 +225,7 @@ fn liquid_equalize_does_not_drain_across_a_wide_open_world() {
     let still_on_shelf = (50..55).any(|x| g.material_at(x, 10) == Material::Water || g.material_at(x, 11) == Material::Water);
     assert!(
         still_on_shelf,
-        "sadzawka spoczywająca na półce nie powinna zostać wessana do odległego dna mapy"
+        "a pond resting on a shelf should not be sucked down to the distant bottom of the map"
     );
 }
 
@@ -290,12 +290,12 @@ fn u_tube_with_open_top_levels_out_on_a_real_sized_open_world() {
 
     let left: usize = (201..210).map(|x| (178..269).filter(|&y| g.material_at(x, y) == Material::Water).count()).sum();
     let right: usize = (211..220).map(|x| (178..269).filter(|&y| g.material_at(x, y) == Material::Water).count()).sum();
-    assert!(left > 0, "woda nie weszła do lewej komory mimo otwartej góry");
+    assert!(left > 0, "water did not enter the left chamber despite the open top");
     // The levels should be close; we allow a margin for an ongoing transfer.
     let diff = left.abs_diff(right);
     assert!(
         diff * 5 < left + right,
-        "poziomy powinny się wyrównać (lewa {left}, prawa {right} komórek wody)"
+        "the levels should equalise (left {left}, right {right} water cells)"
     );
 }
 
@@ -327,7 +327,7 @@ fn u_tube_water_rises_in_the_empty_chamber_to_match_the_full_one() {
     let left_has_water = (4..10).any(|x| (3..12).any(|y| g.material_at(x, y) == Material::Water));
     assert!(
         left_has_water,
-        "woda powinna wznieść się w pustej lewej komorze, tak jak w naczyniach połączonych"
+        "water should rise in the empty left chamber, as in communicating vessels"
     );
 }
 
@@ -362,7 +362,7 @@ fn wood_ignites_and_burns_through_full_gated_pipeline() {
     assert_ne!(
         g.material_at(2, 5),
         Material::Wood,
-        "drewno powinno się dopalić (Ash) lub spłonąć (Empty) także przy pełnym pipeline (po {ticks} tickach)"
+        "wood should burn down (Ash) or burn away (Empty) also with the full pipeline (after {ticks} ticks)"
     );
 }
 
@@ -389,7 +389,7 @@ fn shockwave_destroys_wood_across_a_chunk_boundary() {
     assert_ne!(
         g.material_at(40, 5),
         Material::Wood,
-        "fala uderzeniowa powinna zniszczyć drewno nawet w sąsiednim chunku"
+        "the shock wave should destroy wood even in the neighbouring chunk"
     );
 }
 
@@ -419,11 +419,11 @@ fn liquid_chunk_stays_active_while_water_is_still_spreading() {
 
     assert!(
         g.material_at(8, 10) == Material::Water || g.material_at(6, 10) == Material::Water,
-        "woda powinna rozlać się poza swoją początkową 5-komórkową kolumnę"
+        "water should spread beyond its initial 5-cell column"
     );
     assert!(
         still_spreading_and_active,
-        "chunk z aktywnie rozlewającą się wodą nie powinien zostać usypiany w trakcie ruchu"
+        "a chunk with actively spreading water should not be put to sleep while moving"
     );
 }
 
@@ -439,8 +439,8 @@ fn burning_wood_depletes_neighboring_oxygen_and_produces_smoke() {
         g.step_heat_and_combustion(1.0 / 60.0);
     }
 
-    assert!(g.oxygen_at(3, 2) < o2_before, "tlen obok płonącego drewna powinien się zmniejszać");
-    assert!(g.smoke_at(3, 2) > 0.0, "obok płonącego drewna powinien pojawić się dym");
+    assert!(g.oxygen_at(3, 2) < o2_before, "oxygen next to burning wood should decrease");
+    assert!(g.smoke_at(3, 2) > 0.0, "smoke should appear next to burning wood");
 }
 
 #[test]
@@ -455,7 +455,7 @@ fn low_oxygen_neighborhood_prevents_fuel_consumption() {
 
     g.step_heat_and_combustion(1.0 / 60.0);
 
-    assert_eq!(g.fuel_fraction_at(1, 1), 1.0, "bez tlenu w sąsiedztwie paliwo nie powinno się zużywać");
+    assert_eq!(g.fuel_fraction_at(1, 1), 1.0, "without oxygen nearby the fuel should not be consumed");
     assert_eq!(g.material_at(1, 1), Material::Wood);
 }
 
@@ -467,7 +467,7 @@ fn hot_air_accelerates_upward_via_buoyancy() {
     g.step_pressure(1.0 / 60.0);
 
     let (_, vy) = g.velocity_at(2, 2);
-    assert!(vy < 0.0, "gorące powietrze powinno przyspieszać w górę (y- w naszej konwencji), wyszło {vy}");
+    assert!(vy < 0.0, "hot air should accelerate upwards (y- in our convention), got {vy}");
 }
 
 #[test]
@@ -482,7 +482,7 @@ fn cold_air_accelerates_downward_via_buoyancy() {
     g.step_pressure(1.0 / 60.0);
 
     let (_, vy) = g.velocity_at(2, 2);
-    assert!(vy > 0.0, "zimne/gęste powietrze powinno przyspieszać w dół, wyszło {vy}");
+    assert!(vy > 0.0, "cold/dense air should accelerate downwards, got {vy}");
 }
 
 #[test]
@@ -496,8 +496,8 @@ fn solid_and_water_cells_never_carry_velocity() {
         g.step_pressure(1.0 / 60.0);
     }
 
-    assert_eq!(g.velocity_at(2, 2), (0.0, 0.0), "ściana nie powinna nigdy nieść prędkości");
-    assert_eq!(g.velocity_at(2, 3), (0.0, 0.0), "woda nie powinna nigdy nieść prędkości");
+    assert_eq!(g.velocity_at(2, 2), (0.0, 0.0), "a wall should never carry velocity");
+    assert_eq!(g.velocity_at(2, 3), (0.0, 0.0), "water should never carry velocity");
 }
 
 #[test]
@@ -519,7 +519,7 @@ fn single_projection_pass_measurably_reduces_divergence() {
     // tolerance) removes practically all of the divergence.
     assert!(
         div_after.abs() < div_before.abs() * 0.05,
-        "jeden krok solvera powinien usunąć dywergencję: przed={div_before}, po={div_after}"
+        "one solver step should remove the divergence: before={div_before}, after={div_after}"
     );
 }
 
@@ -571,13 +571,13 @@ fn step_pressure_does_nothing_on_a_completely_idle_world() {
             // difference between rows is ~0.6 Pa).
             assert!(
                 g.pressure_at(x, y).abs() < 0.05,
-                "bezczynny świat nie powinien generować realnego ciśnienia (x={x}, y={y}, p={})",
+                "an idle world should not generate real pressure (x={x}, y={y}, p={})",
                 g.pressure_at(x, y)
             );
             let (vx, vy) = g.velocity_at(x, y);
             assert!(
                 vx.abs() < 1e-3 && vy.abs() < 1e-3,
-                "bezczynny świat nie powinien generować realnej prędkości (x={x}, y={y}, v=({vx}, {vy}))"
+                "an idle world should not generate real velocity (x={x}, y={y}, v=({vx}, {vy}))"
             );
         }
     }
@@ -623,7 +623,7 @@ fn dormant_region_pressure_stays_bit_exact_while_a_distant_region_stays_active()
     }
     assert!(
         ticks < 10_000,
-        "chunk z falą ciśnienia powinien w końcu osiąść i usnąć"
+        "a chunk with a pressure wave should eventually settle and fall asleep"
     );
     let frozen_value = g.pressure[watch_idx];
 
@@ -651,7 +651,7 @@ fn dormant_region_pressure_stays_bit_exact_while_a_distant_region_stays_active()
     assert_ne!(
         g.fuel_fraction_at(300, 16),
         1.0,
-        "kontrola: odległy chunk faktycznie coś robił przez ten czas (drewno się pali)"
+        "check: the distant chunk was actually doing something meanwhile (wood burning)"
     );
 }
 
@@ -682,7 +682,7 @@ fn convection_speeds_up_oxygen_resupply_compared_to_pure_diffusion() {
     let fuel_without = without_pressure.fuel_fraction_at(4, 4);
     assert!(
         fuel_with < fuel_without,
-        "z konwekcją drewno powinno spalić WIĘCEJ paliwa w tym samym czasie (z={fuel_with}, bez={fuel_without})"
+        "with convection wood should burn MORE fuel in the same time (with={fuel_with}, without={fuel_without})"
     );
 }
 
@@ -734,7 +734,7 @@ fn rubble_is_movable_and_falls_after_destruction() {
         g.step_pressure(1.0 / 60.0);
         g.step_destruction();
     }
-    assert_eq!(g.material_at(15, 5), Material::Rubble, "test zakłada, że w tym scenariuszu ściana pęka");
+    assert_eq!(g.material_at(15, 5), Material::Rubble, "the test assumes the wall cracks in this scenario");
 
     for _ in 0..120 {
         g.step_gravity();
@@ -742,7 +742,7 @@ fn rubble_is_movable_and_falls_after_destruction() {
     assert_ne!(
         g.material_at(15, 5),
         Material::Rubble,
-        "gruz jest ruchomy — po dwóch sekundach grawitacji nie powinien wisieć w tym samym miejscu"
+        "rubble is mobile: after two seconds of gravity it should not hang in the same place"
     );
 }
 
@@ -752,7 +752,7 @@ fn shockwave_never_injects_velocity_into_solid_cells() {
     g.set_material(4, 4, Material::Wall);
     g.inject_blast(4, 4, 5, 30_000.0);
     g.step_pressure(1.0 / 60.0);
-    assert_eq!(g.velocity_at(4, 4), (0.0, 0.0), "epicentrum w ścianie nie powinno nadać jej prędkości");
+    assert_eq!(g.velocity_at(4, 4), (0.0, 0.0), "an epicentre in a wall should not give it velocity");
 }
 
 /// Total mass of a substance in the world [kg]: liquid (liquid cells) + vapour
@@ -781,9 +781,9 @@ fn water_temperature_plateaus_at_boiling_point_instead_of_rising_further() {
     // boiling point (evaporation into cool air may lower it slightly, but never
     // raise it).
     let t = g.temperature_at(1, 1);
-    assert!(t <= 373.2 && t > 370.0, "temperatura powinna stanąć na punkcie wrzenia, wyszło {t}");
-    assert_eq!(g.material_at(1, 1), Material::Water, "pojedyncze przegrzanie nie powinno od razu odparować całej komórki");
-    assert!(g.species_at(1, 0, Species::H2O) > 0.0, "wrzenie powinno oddać parę do gazu nad cieczą");
+    assert!(t <= 373.2 && t > 370.0, "the temperature should stop at the boiling point, got {t}");
+    assert_eq!(g.material_at(1, 1), Material::Water, "a single overheat should not evaporate the whole cell at once");
+    assert!(g.species_at(1, 0, Species::H2O) > 0.0, "boiling should release vapour into the gas above the liquid");
 }
 
 #[test]
@@ -843,15 +843,15 @@ fn continuous_heating_boils_a_water_cell_away_conserving_water_mass() {
     // flows in, condenses into mist); we check the plateau on average and that the
     // temperature never escapes above the boiling point.
     let mean_dev = dev_sum / dev_n.max(1) as f64;
-    assert!(mean_dev < 3.0, "średnie odchylenie od punktu wrzenia {mean_dev:.2} K");
+    assert!(mean_dev < 3.0, "mean deviation from the boiling point {mean_dev:.2} K");
     // Closed vessel: the vapour raises the pressure (a pressure cooker), so the
     // upper bound is the boiling point at the highest observed pressure.
     let t_b_max = species::boiling_temperature(species::Volatile::Water, p_max) as f32;
-    assert!(t_max < t_b_max + 1.0, "temperatura uciekła z plateau: max {t_max}, T_wrz(p_max) = {t_b_max}");
-    assert!(boiled_once, "woda powinna dojść do wrzenia");
-    assert!(gone_at.is_some(), "woda powinna w końcu całkowicie odparować");
+    assert!(t_max < t_b_max + 1.0, "the temperature escaped the plateau: max {t_max}, T_boil(p_max) = {t_b_max}");
+    assert!(boiled_once, "water should reach boiling");
+    assert!(gone_at.is_some(), "water should eventually evaporate completely");
     let after = total_water_mass(&g);
-    assert!((after - before).abs() < 1e-3 * before, "masa wody (ciecz+para+mgła) przed {before}, po {after}");
+    assert!((after - before).abs() < 1e-3 * before, "water mass (liquid+vapour+mist) before {before}, after {after}");
 }
 
 #[test]
@@ -866,7 +866,7 @@ fn steam_rises_even_at_ambient_temperature_due_to_lower_molar_mass() {
     g.step_pressure(1.0 / 60.0);
 
     let (_, vy) = g.velocity_at(2, 2);
-    assert!(vy < 0.0, "para powinna się unosić nawet w temperaturze otoczenia, wyszło {vy}");
+    assert!(vy < 0.0, "vapour should rise even at ambient temperature, got {vy}");
 }
 
 #[test]
@@ -883,9 +883,9 @@ fn cooled_steam_condenses_into_mist_down_to_saturation() {
     let vapor = g.gas[i][Species::H2O as usize] as f64;
     let mist = g.gas[i][Species::WaterMist as usize] as f64;
     let rho_sat = species::saturation_pressure(species::Volatile::Water, 350.0) * 0.018015 / (species::R_UNIVERSAL * 350.0);
-    assert!((vapor - rho_sat).abs() < 0.05 * rho_sat, "para powinna zejść do nasycenia: {vapor} vs {rho_sat}");
-    assert!((vapor + mist - vapor0 as f64).abs() < 1e-4, "masa H₂O zachowana (para+mgła)");
-    assert!(mist > 0.0, "nadmiar pary powinien skroplić się w mgłę");
+    assert!((vapor - rho_sat).abs() < 0.05 * rho_sat, "vapour should drop to saturation: {vapor} vs {rho_sat}");
+    assert!((vapor + mist - vapor0 as f64).abs() < 1e-4, "H₂O mass conserved (vapour+mist)");
+    assert!(mist > 0.0, "excess vapour should condense into mist");
 }
 
 #[test]
@@ -898,7 +898,7 @@ fn water_can_flow_into_a_vapor_filled_cell() {
 
     g.step_gravity();
 
-    assert_eq!(g.material_at(0, 1), Material::Water, "woda powinna swobodnie wejść w komórkę z parą, tak jak w powietrze");
+    assert_eq!(g.material_at(0, 1), Material::Water, "water should freely enter a cell with vapour, as it does air");
 }
 
 #[test]
@@ -917,7 +917,7 @@ fn boiling_mash_produces_ethanol_enriched_vapor() {
     let frac = ethanol / (water + ethanol);
     assert!(
         frac > 0.3,
-        "para z zacieru 70/30 powinna być wzbogacona w etanol powyżej jego udziału w cieczy, wyszło {frac}"
+        "vapour from a 70/30 mash should be enriched in ethanol above its share in the liquid, got {frac}"
     );
 }
 
@@ -935,7 +935,7 @@ fn vacuum_lets_water_boil_well_below_373k() {
     // At 30 kPa water boils at ~342 K; 350 K is already above the boiling point.
     assert!(
         g.temperature_at(1, 1) < 345.0,
-        "pod próżnią woda powinna wrzeć poniżej normalnego punktu wrzenia, T = {}",
+        "under vacuum water should boil below the normal boiling point, T = {}",
         g.temperature_at(1, 1)
     );
 }
@@ -1005,7 +1005,7 @@ fn liquid_level_sensor_reports_continuous_fill_fraction() {
         g.set_material(1, y, Material::Water);
     }
     let level = g.read_sensor(&Sensor::LiquidLevel { x: 1, y_top: 0, y_bottom: 9 });
-    assert!((level - 0.5).abs() < 1e-6, "5 z 10 komórek wypełnionych powinno dać 0.5, wyszło {level}");
+    assert!((level - 0.5).abs() < 1e-6, "5 of 10 cells filled should give 0.5, got {level}");
 }
 
 #[test]
@@ -1026,7 +1026,7 @@ fn heater_raises_temperature_using_real_thermal_mass() {
     let actual_delta = g.temperature_at(1, 1) - AMBIENT_TEMPERATURE;
     assert!(
         (actual_delta - expected_delta).abs() < 1e-3,
-        "oczekiwano ΔT={expected_delta}, wyszło {actual_delta}"
+        "expected ΔT={expected_delta}, got {actual_delta}"
     );
 }
 
@@ -1040,8 +1040,8 @@ fn pump_sets_velocity_of_gas_cells_but_not_solids() {
     // (2,1): a gas cell within the pump's range, not touching the wall: all its
     // faces are open. (2,2) borders the wall, so its bottom face by definition has
     // zero normal velocity.
-    assert_eq!(g.velocity_at(2, 1), (10.0, -5.0), "gaz w zasięgu pompy powinien dostać wymuszoną prędkość");
-    assert_eq!(g.velocity_at(2, 3), (0.0, 0.0), "ściana nigdy nie niesie prędkości, nawet w zasięgu pompy");
+    assert_eq!(g.velocity_at(2, 1), (10.0, -5.0), "gas within the pump's range should get a forced velocity");
+    assert_eq!(g.velocity_at(2, 3), (0.0, 0.0), "a wall never carries velocity, even within the pump's range");
 }
 
 #[test]
@@ -1068,11 +1068,11 @@ fn thermostat_keeps_water_temperature_stable_near_target() {
     // away without bound (a real feedback loop, not just "heater always on").
     assert!(
         max_temp < 340.0,
-        "termostat powinien ograniczyć maksymalną temperaturę blisko progu 320K, wyszło {max_temp}"
+        "the thermostat should limit the maximum temperature near the 320K threshold, got {max_temp}"
     );
     assert!(
         g.temperature_at(2, 2) > 300.0,
-        "po wielu tickach z aktywnym termostatem temperatura powinna być wyraźnie powyżej startowej otoczenia"
+        "after many ticks with an active thermostat the temperature should be clearly above the initial ambient"
     );
 }
 
@@ -1103,7 +1103,7 @@ fn copper_conducts_heat_faster_than_stone_wall() {
     let wall_neighbor = wall_bar.temperature_at(1, 0);
     assert!(
         copper_neighbor > wall_neighbor + 10.0,
-        "sąsiad miedzianej komórki powinien nagrzać się wyraźnie bardziej niż sąsiad kamiennej: miedź={copper_neighbor}, kamień={wall_neighbor}"
+        "the copper cell's neighbour should heat up clearly more than the stone cell's: copper={copper_neighbor}, stone={wall_neighbor}"
     );
 }
 
@@ -1146,8 +1146,8 @@ fn falling_body_lands_on_flat_terrain_and_petrifies() {
     assert_eq!(g.falling_body_count(), 1);
 
     let ticks = run_falling_body_until_rest(&mut g, 2000);
-    assert!(ticks < 2000, "bryła powinna w końcu osiąść na podłodze");
-    assert_eq!(g.falling_body_count(), 0, "po spoczynku bryła znika z listy aktywnych (skamienienie)");
+    assert!(ticks < 2000, "the body should eventually settle on the floor");
+    assert_eq!(g.falling_body_count(), 0, "after coming to rest the body leaves the active list (petrification)");
 
     // Floor at y=39 (Wall) -> the body should settle at y=38.
     assert_eq!(g.material_at(10, 38), Material::Wood);
@@ -1179,7 +1179,7 @@ fn falling_body_displaces_water_on_entry_and_settles() {
     assert!(g.spawn_falling_body(15.0, 5.0, cells));
 
     let ticks = run_falling_body_until_rest(&mut g, 3000);
-    assert!(ticks < 3000, "gruz powinien w końcu osiąść w/na basenie");
+    assert!(ticks < 3000, "the rubble should eventually settle in/on the basin");
 
     // A few extra ticks so the splash can settle.
     for _ in 0..60 {
@@ -1196,7 +1196,7 @@ fn falling_body_displaces_water_on_entry_and_settles() {
     );
 
     let sand_in_pool_area = (10..20).any(|x| (0..39).any(|y| g.material_at(x, y) == Material::Sand));
-    assert!(sand_in_pool_area, "gruz powinien wylądować w rejonie basenu, nie zniknąć/przelecieć przez wodę");
+    assert!(sand_in_pool_area, "the rubble should land near the basin, not vanish/fall through the water");
 }
 
 #[test]
@@ -1214,7 +1214,7 @@ fn spawn_falling_body_respects_cell_and_body_count_limits() {
         .collect();
     assert!(
         !g.spawn_falling_body(5.0, 5.0, too_many_cells),
-        "bryła większa niż MAX_FALLING_BODY_CELLS powinna zostać odrzucona"
+        "a body larger than MAX_FALLING_BODY_CELLS should be rejected"
     );
     assert_eq!(g.falling_body_count(), 0);
 
@@ -1226,7 +1226,7 @@ fn spawn_falling_body_respects_cell_and_body_count_limits() {
                 dx: 0, dy: 0, material: Material::Rubble, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0,
             }],
         );
-        assert!(ok, "bryła nr {i} w granicach limitu powinna się udać");
+        assert!(ok, "body no. {i} within the limit should succeed");
     }
     assert_eq!(g.falling_body_count(), MAX_FALLING_BODIES);
 
@@ -1237,7 +1237,7 @@ fn spawn_falling_body_respects_cell_and_body_count_limits() {
             dx: 0, dy: 0, material: Material::Rubble, temperature: AMBIENT_TEMPERATURE, fuel_fraction: 0.0,
         }],
     );
-    assert!(!rejected, "przekroczenie MAX_FALLING_BODIES powinno zostać odrzucone");
+    assert!(!rejected, "exceeding MAX_FALLING_BODIES should be rejected");
     assert_eq!(g.falling_body_count(), MAX_FALLING_BODIES);
 }
 
@@ -1266,7 +1266,7 @@ fn falling_body_material_is_usable_immediately_after_landing() {
     }
     assert!(
         g.fuel_fraction_at(20, 38) < 1.0,
-        "wylądowana kłoda powinna zapalać się i spalać paliwo tak samo jak zwykłe namalowane drewno"
+        "a landed log should ignite and burn fuel just like ordinary painted wood"
     );
 }
 
@@ -1290,7 +1290,7 @@ fn rotating_body_mass_and_com_correct_for_two_different_materials() {
     let body = &g.rotating_bodies[0];
     assert!(
         (body.mass_kg - expected_mass).abs() < expected_mass * 1e-4,
-        "masa: oczekiwano {expected_mass}, jest {}", body.mass_kg
+        "mass: expected {expected_mass}, got {}", body.mass_kg
     );
 
     // Iron is much denser than Wood, so the centre of mass should fall closer to
@@ -1299,9 +1299,9 @@ fn rotating_body_mass_and_com_correct_for_two_different_materials() {
     let actual_com_dx = body.pos_x - 10.0; // anchor_x = 10.0
     assert!(
         (actual_com_dx - expected_com_dx).abs() < 1e-3,
-        "środek masy: oczekiwano dx={expected_com_dx}, jest dx={actual_com_dx}"
+        "centre of mass: expected dx={expected_com_dx}, got dx={actual_com_dx}"
     );
-    assert!(expected_com_dx < 0.5, "środek masy powinien być przesunięty w stronę cięższego Iron");
+    assert!(expected_com_dx < 0.5, "the centre of mass should be shifted towards the heavier Iron");
 
     // Moment of inertia: each cell as a square of side s: m·(r² + s²/6) about the
     // body's centre of mass.
@@ -1312,7 +1312,7 @@ fn rotating_body_mass_and_com_correct_for_two_different_materials() {
     let expected_i = m_iron * (r_iron * r_iron + sq) + m_wood * (r_wood * r_wood + sq);
     assert!(
         (body.moment_of_inertia - expected_i).abs() < expected_i.max(1e-9) * 1e-2,
-        "moment bezwładności: oczekiwano {expected_i}, jest {}", body.moment_of_inertia
+        "moment of inertia: expected {expected_i}, got {}", body.moment_of_inertia
     );
 }
 
@@ -1353,13 +1353,13 @@ fn rotating_body_drops_collides_at_an_angle_and_settles_without_numerical_blowup
         );
         assert!(
             b.pos_y < 59.0,
-            "bryła przeleciała przez podłogę (tunelowanie) w ticku {ticks}: pos_y={}", b.pos_y
+            "the body fell through the floor (tunnelling) at tick {ticks}: pos_y={}", b.pos_y
         );
     }
-    assert!(ticks < max_ticks, "bryła powinna w końcu usnąć (nie osiągnęła spoczynku w {max_ticks} ticków)");
+    assert!(ticks < max_ticks, "the body should eventually fall asleep (did not come to rest in {max_ticks} ticks)");
     assert_eq!(
         g.rotating_body_count(), 1,
-        "RotatingBody, w przeciwieństwie do FallingBody, NIE skamienieje - zostaje aktywną encją nawet śpiąc"
+        "RotatingBody, unlike FallingBody, does NOT petrify: it stays an active entity even while sleeping"
     );
 
     // After falling asleep it should not drift any further.
@@ -1370,7 +1370,7 @@ fn rotating_body_drops_collides_at_an_angle_and_settles_without_numerical_blowup
         g.end_tick();
     }
     let pos_later = (g.rotating_bodies[0].pos_x, g.rotating_bodies[0].pos_y);
-    assert_eq!(pos_after_sleep, pos_later, "śpiąca bryła nie powinna się dalej ruszać");
+    assert_eq!(pos_after_sleep, pos_later, "a sleeping body should not keep moving");
 }
 
 // ── Constraints ──────────────────────────────────────────────────────
@@ -1393,12 +1393,12 @@ fn crank_rod_piston_mechanism_produces_correct_reciprocating_period() {
 
     let crank = g.spawn_rotating_body(anchor.0 + r_cells, anchor.1, vec![iron_cell(0, 0)]).expect("korba");
     g.add_revolute_joint(None, crank, anchor, Some(Motor { speed_rad_s: omega, max_torque: 1.0e4 }), 0.0)
-        .expect("wał");
+        .expect("shaft");
     let piston_x = anchor.0 + r_cells + l_cells;
-    let piston = g.spawn_rotating_body(piston_x, anchor.1, vec![iron_cell(0, 0)]).expect("tłok");
+    let piston = g.spawn_rotating_body(piston_x, anchor.1, vec![iron_cell(0, 0)]).expect("piston");
     g.add_prismatic_joint(None, piston, (piston_x, anchor.1), (1.0, 0.0), None, 0.0).expect("prowadnica");
     g.add_distance_joint(Some(crank), (anchor.0 + r_cells, anchor.1), piston, (piston_x, anchor.1))
-        .expect("korbowód");
+        .expect("connecting rod");
 
     let dt = 1.0 / 60.0;
     let period_ticks = ((std::f32::consts::TAU / omega) / dt).round() as usize;
@@ -1407,7 +1407,7 @@ fn crank_rod_piston_mechanism_produces_correct_reciprocating_period() {
     for t in 0..period_ticks * 3 {
         g.step_rotating_bodies(dt);
         let (c, p) = (&g.rotating_bodies[crank], &g.rotating_bodies[piston]);
-        assert!(p.pos_x.is_finite() && p.pos_y.is_finite(), "NaN/Inf w pozycji tłoka, tick {t}");
+        assert!(p.pos_x.is_finite() && p.pos_y.is_finite(), "NaN/Inf in the piston position, tick {t}");
         let rod = ((p.pos_x - c.pos_x).powi(2) + (p.pos_y - c.pos_y).powi(2)).sqrt();
         if t > 30 {
             max_rod_err = max_rod_err.max((rod - l_cells).abs());
@@ -1420,7 +1420,7 @@ fn crank_rod_piston_mechanism_produces_correct_reciprocating_period() {
     assert!((max_x - (anchor.0 + r_cells + l_cells)).abs() < 0.15, "x_max = {max_x}");
     assert!((min_x - (anchor.0 - r_cells + l_cells)).abs() < 0.15, "x_min = {min_x}");
     assert!((max_x - min_x - 2.0 * r_cells).abs() < 0.2, "skok = 2r");
-    assert!(max_rod_err < 0.05 * l_cells, "długość korbowodu dryfuje o {max_rod_err} komórek");
+    assert!(max_rod_err < 0.05 * l_cells, "the connecting rod length drifts by {max_rod_err} cells");
     let x0 = xs[period_ticks];
     let x1 = xs[2 * period_ticks];
     assert!((x0 - x1).abs() < 0.2, "okres niezgodny: {x0} vs {x1}");
@@ -1435,7 +1435,7 @@ fn free_pendulum_swings_with_the_physical_pendulum_period() {
     let l_cells = 20.0f32;
     let theta0 = 0.15f32; // rad: small amplitude
     let (bx, by) = (pivot.0 + l_cells * theta0.sin(), pivot.1 + l_cells * theta0.cos());
-    let bob = g.spawn_rotating_body(bx, by, vec![iron_cell(0, 0)]).expect("ciężarek");
+    let bob = g.spawn_rotating_body(bx, by, vec![iron_cell(0, 0)]).expect("bob");
     g.add_revolute_joint(None, bob, pivot, None, 0.0).expect("zawieszenie");
 
     // T = 2π·√(I/(m·g·L)), I = m·(L² + s²/6) about the axis of rotation.
@@ -1455,11 +1455,11 @@ fn free_pendulum_swings_with_the_physical_pendulum_period() {
         }
         prev = x;
     }
-    assert!(crossings.len() >= 3, "wahadło powinno się wahać (przejścia: {})", crossings.len());
+    assert!(crossings.len() >= 3, "the pendulum should swing (crossings: {})", crossings.len());
     let measured = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f32;
     assert!(
         (measured - expected).abs() < 0.02 * expected,
-        "okres wahadła {measured} s, oczekiwany {expected} s"
+        "pendulum period {measured} s, expected {expected} s"
     );
 }
 
@@ -1485,7 +1485,7 @@ fn rotating_body_plugs_a_gap_and_blocks_pressure_leak() {
         g.end_tick();
     }
     let right_pressure = g.pressure_at(50, 10).abs();
-    assert!(right_pressure < 1.0, "ciśnienie przeciekło przez zatkaną szparę: {right_pressure} Pa po prawej");
+    assert!(right_pressure < 1.0, "pressure leaked through the plugged gap: {right_pressure} Pa on the right");
 }
 
 #[test]
@@ -1509,7 +1509,7 @@ fn two_rotating_bodies_collide_with_each_other_instead_of_overlapping() {
         g.end_tick();
         ticks += 1;
     }
-    assert!(ticks < 3000, "bryła A powinna osiąść na podłodze");
+    assert!(ticks < 3000, "body A should settle on the floor");
     let a_y_settled = g.rotating_bodies[a].pos_y;
 
     // Body B: falls EXACTLY above A; without body-body collision it would pass
@@ -1533,11 +1533,11 @@ fn two_rotating_bodies_collide_with_each_other_instead_of_overlapping() {
             let bd = &g.rotating_bodies[idx];
             assert!(
                 bd.pos_x.is_finite() && bd.pos_y.is_finite() && bd.angle.is_finite(),
-                "NaN/Inf w ticku {ticks}, ciało {idx}"
+                "NaN/Inf at tick {ticks}, body {idx}"
             );
         }
     }
-    assert!(ticks < 3000, "bryła B powinna osiąść (na A albo obok)");
+    assert!(ticks < 3000, "body B should settle (on A or next to it)");
 
     let b_y_settled = g.rotating_bodies[b].pos_y;
     assert!(
@@ -1596,8 +1596,8 @@ fn profile_pipeline_steps_on_gameplay_scene() {
     }
     let total: Duration = acc.iter().sum();
     let (active, all) = g.active_chunk_stats();
-    println!("\n[profile] {measured} ticków, aktywne chunki na końcu: {active}/{all}");
-    println!("[profile] średnio {:.2} ms/tick", total.as_secs_f64() * 1000.0 / measured as f64);
+    println!("\n[profile] {measured} ticks, active chunks at the end: {active}/{all}");
+    println!("[profile] mean {:.2} ms/tick", total.as_secs_f64() * 1000.0 / measured as f64);
     let mut order: Vec<usize> = (0..13).collect();
     order.sort_by(|&a, &b| acc[b].cmp(&acc[a]));
     for k in order {
@@ -1653,11 +1653,11 @@ fn gas_mass_of_every_species_is_conserved_in_a_closed_box() {
     let after = total_species_mass(&g);
     for k in 0..species::NS {
         if before[k] == 0.0 {
-            assert_eq!(after[k], 0.0, "gatunek {k} pojawił się znikąd");
+            assert_eq!(after[k], 0.0, "species {k} appeared out of nowhere");
             continue;
         }
         let rel = (after[k] - before[k]).abs() / before[k];
-        assert!(rel < 1e-5, "masa gatunku {k} zmieniła się o {:.2e} (przed {}, po {})", rel, before[k], after[k]);
+        assert!(rel < 1e-5, "mass of species {k} changed by {:.2e} (before {}, after {})", rel, before[k], after[k]);
     }
 }
 
@@ -1689,11 +1689,11 @@ fn pressure_equalizes_between_two_halves_of_a_sealed_vessel() {
     let (pmin, pmax) = pressures.iter().fold((f64::MAX, 0.0f64), |(a, b), &p| (a.min(p), b.max(p)));
     // Spread ~ the hydrostatic difference + leftover motion (gas without turbulent
     // viscosity at rest is damped slowly).
-    assert!(pmax - pmin < 0.02 * expected_p, "ciśnienie nie wyrównało się: [{pmin:.0}, {pmax:.0}]");
+    assert!(pmax - pmin < 0.02 * expected_p, "the pressure did not equalise: [{pmin:.0}, {pmax:.0}]");
     let mean = pressures.iter().sum::<f64>() / pressures.len() as f64;
     assert!(
         (mean - expected_p).abs() < 0.03 * expected_p,
-        "średnie ciśnienie {mean:.0} Pa, oczekiwane z bilansu energii {expected_p:.0} Pa"
+        "mean pressure {mean:.0} Pa, expected from the energy balance {expected_p:.0} Pa"
     );
 }
 
@@ -1735,12 +1735,12 @@ fn stoichiometric_gasoline_burns_at_constant_volume_to_realistic_temperature() {
     let t_ad = species::temperature_from_energy(&g, e_end - e_spark);
     // Adiabatic at constant volume from a 300 K start, without dissociation:
     // ~3000–3100 K (in reality, with dissociation, ~2800 K).
-    assert!(t_ad > 2600.0 && t_ad < 3400.0, "adiabatyczna temperatura spalania {t_ad} K");
-    assert!(g[Species::Gasoline as usize] < 0.01 * fuel0, "paliwo powinno się wypalić");
+    assert!(t_ad > 2600.0 && t_ad < 3400.0, "adiabatic combustion temperature {t_ad} K");
+    assert!(g[Species::Gasoline as usize] < 0.01 * fuel0, "the fuel should burn out");
     let mass1 = species::total_density(&g);
-    assert!((mass1 - mass0).abs() < 1e-5 * mass0, "masa zachowana: {mass0} → {mass1}");
+    assert!((mass1 - mass0).abs() < 1e-5 * mass0, "mass conserved: {mass0} → {mass1}");
     let p_end = species::pressure(&g, t_ad);
-    assert!(p_end > 8.0 * 101_325.0, "ciśnienie po spaleniu przy stałej objętości: {p_end} Pa");
+    assert!(p_end > 8.0 * 101_325.0, "pressure after constant-volume combustion: {p_end} Pa");
 }
 
 #[test]
@@ -1758,10 +1758,10 @@ fn diesel_autoignites_from_compression_alone_and_sooner_than_gasoline() {
         }
         None
     };
-    let d = ticks_to_ignite(Species::Diesel, 3.475).expect("olej napędowy powinien się sam zapalić");
+    let d = ticks_to_ignite(Species::Diesel, 3.475).expect("diesel fuel should self-ignite");
     let g = ticks_to_ignite(Species::Gasoline, 3.501);
     if let Some(g) = g {
-        assert!(g > d, "benzyna ({g}) powinna zapalić się później niż diesel ({d})");
+        assert!(g > d, "gasoline ({g}) should ignite later than diesel ({d})");
     }
     // A cold mixture (500 K, 5 bar) does not ignite by itself within 2 s.
     let mut cold = stoich_mixture(Species::Gasoline, 3.501, 5.0e5, 480.0);
@@ -1769,7 +1769,7 @@ fn diesel_autoignites_from_compression_alone_and_sooner_than_gasoline() {
     for _ in 0..120 {
         thermal::react_gas_cell(&mut cold, &mut t, &mut ign, 1.0 / 60.0);
     }
-    assert!(t < 500.0, "zimna mieszanka nie powinna się zapalić, T = {t}");
+    assert!(t < 500.0, "a cold mixture should not ignite, T = {t}");
 }
 
 #[test]
@@ -1783,7 +1783,7 @@ fn air_above_water_approaches_saturation_vapor_pressure() {
     let t = g.temperature_at(2, 1) as f64;
     let rho_sat = species::saturation_pressure(species::Volatile::Water, g.temperature_at(2, 2) as f64)
         * 0.018015 / (species::R_UNIVERSAL * t);
-    assert!((rho - rho_sat).abs() < 0.1 * rho_sat, "para nad wodą {rho} vs nasycenie {rho_sat}");
+    assert!((rho - rho_sat).abs() < 0.1 * rho_sat, "vapour above water {rho} vs saturation {rho_sat}");
 }
 
 #[test]
@@ -1820,7 +1820,7 @@ fn cylinder_with_piston(w: i32, y0: usize, y1: usize, x0: usize) -> (Grid, usize
             cells.push(iron_cell(dx, dy));
         }
     }
-    let piston = g.spawn_rotating_body(x0 as f32, y0 as f32 - 3.0, cells).expect("tłok");
+    let piston = g.spawn_rotating_body(x0 as f32, y0 as f32 - 3.0, cells).expect("piston");
     (g, piston)
 }
 
@@ -1870,9 +1870,9 @@ fn slow_piston_compression_is_adiabatic() {
     let ratio = v1 / v2;
     let t_expected = t1 * ratio.powf(gamma - 1.0);
     let p_expected = p1 * ratio.powf(gamma);
-    assert!((ratio - 2.0).abs() < 0.15, "stosunek objętości {ratio}");
-    assert!((t2 - t_expected).abs() < 0.03 * t_expected, "T po sprężeniu {t2:.1} K, adiabata {t_expected:.1} K");
-    assert!((p2 - p_expected).abs() < 0.03 * p_expected, "p po sprężeniu {p2:.0} Pa, adiabata {p_expected:.0} Pa");
+    assert!((ratio - 2.0).abs() < 0.15, "volume ratio {ratio}");
+    assert!((t2 - t_expected).abs() < 0.03 * t_expected, "T after compression {t2:.1} K, adiabat {t_expected:.1} K");
+    assert!((p2 - p_expected).abs() < 0.03 * p_expected, "p after compression {p2:.0} Pa, adiabat {p_expected:.0} Pa");
 }
 
 #[test]
@@ -1899,7 +1899,7 @@ fn gas_pressure_accelerates_a_free_piston() {
     let a_expected = -(p_below - p_above) * area / mass; // upwards (−y)
     g.step_rotating_bodies(1.0 / 60.0);
     let a = g.rotating_bodies[piston].vel_y as f64 * 60.0;
-    assert!(a < 0.0, "tłok powinien ruszyć w górę");
+    assert!(a < 0.0, "the piston should move up");
     assert!((a - a_expected).abs() < 0.1 * a_expected.abs(), "przyspieszenie {a:.2} m/s², oczekiwane {a_expected:.2}");
 }
 
@@ -1928,11 +1928,11 @@ fn wooden_block_floats_in_water() {
     }
     let rb = &g.rotating_bodies[b];
     let y_end = rb.pos_y;
-    assert!(y_end < y_start - 3.0, "klocek powinien wypłynąć w górę: {y_start} → {y_end}");
+    assert!(y_end < y_start - 3.0, "the block should float up: {y_start} → {y_end}");
     // Wood (ρ≈0.6 g/cm³) floats: its centre at the surface (y = 25), it does not
     // shoot up into the air.
-    assert!(y_min > 20.0, "klocek nie powinien wyskoczyć z wody: min y = {y_min}");
-    assert!((rb.vel_x.powi(2) + rb.vel_y.powi(2)).sqrt() < 0.5, "klocek powinien się uspokoić: v=({}, {})", rb.vel_x, rb.vel_y);
+    assert!(y_min > 20.0, "the block should not jump out of the water: min y = {y_min}");
+    assert!((rb.vel_x.powi(2) + rb.vel_y.powi(2)).sqrt() < 0.5, "the block should settle: v=({}, {})", rb.vel_x, rb.vel_y);
 }
 
 // ── M5: engine parts ────────────────────────────────────────────────
@@ -1952,14 +1952,14 @@ fn valve_actuator_opens_and_closes_a_whole_valve_group() {
         enabled: true,
     });
     g.step_automation(1.0 / 60.0);
-    assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "poniżej progu zawór zamknięty");
+    assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "below the threshold the valve is closed");
     g.set_temperature(1, 1, 500.0);
     g.step_automation(1.0 / 60.0);
-    assert!((3..6).all(|x| g.material_at(x, 5) == Material::ValveOpen), "powyżej progu cała grupa otwarta");
-    assert!(g.species_at(4, 5, Species::O2) > 0.0, "otwarty zawór wypełnia się gazem od sąsiadów");
+    assert!((3..6).all(|x| g.material_at(x, 5) == Material::ValveOpen), "above the threshold the whole group is open");
+    assert!(g.species_at(4, 5, Species::O2) > 0.0, "an open valve fills with gas from the neighbours");
     g.set_temperature(1, 1, 300.0);
     g.step_automation(1.0 / 60.0);
-    assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "znów zamknięty");
+    assert!((3..6).all(|x| g.material_at(x, 5) == Material::Valve), "closed again");
 }
 
 #[test]
@@ -1991,8 +1991,8 @@ fn closed_valve_seals_and_open_valve_lets_pressure_through() {
     };
     let sealed = run(false);
     let opened = run(true);
-    assert!(sealed.abs() < 50.0, "zamknięty zawór przepuścił ciśnienie: {sealed} Pa");
-    assert!(opened > 20_000.0, "otwarty zawór powinien wyrównać ciśnienie: {opened} Pa");
+    assert!(sealed.abs() < 50.0, "a closed valve let pressure through: {sealed} Pa");
+    assert!(opened > 20_000.0, "an open valve should equalise the pressure: {opened} Pa");
 }
 
 #[test]
@@ -2057,13 +2057,13 @@ fn injector_sprays_fuel_droplets_until_backpressure_exceeds_rail_pressure() {
         g.apply_actuator(&act, true, 1.0 / 600.0);
     }
     let mist = g.species_at(5, 5, Species::DieselMist);
-    assert!(mist > 0.0, "wtrysk powinien dać krople paliwa w gazie");
+    assert!(mist > 0.0, "injection should produce fuel droplets in the gas");
     let injected = mist as f64 * combustion::CELL_VOLUME_M3 as f64;
     let used = (fill0 - g.fuel_fraction_at(3, 5)) as f64 * 832.0 * combustion::CELL_VOLUME_M3 as f64;
-    assert!((injected - used).abs() < 1e-6 + 1e-3 * used, "masa paliwa zachowana: {injected} vs {used}");
+    assert!((injected - used).abs() < 1e-6 + 1e-3 * used, "fuel mass conserved: {injected} vs {used}");
     // ṁ = 0.7·A·√(2ρΔp): 5 × 1/600 s at ~199 bar.
     let expected = 0.7 * 4.0e-6 * (2.0 * 832.0 * 199.0e5f64).sqrt() * 5.0 / 600.0;
-    assert!((injected - expected).abs() < 0.05 * expected, "wydatek {injected} kg, z równania kryzy {expected} kg");
+    assert!((injected - expected).abs() < 0.05 * expected, "flow {injected} kg, from the orifice equation {expected} kg");
 
     // Chamber compressed above the injection pressure: nothing flows in.
     let mut g = make();
@@ -2072,7 +2072,7 @@ fn injector_sprays_fuel_droplets_until_backpressure_exceeds_rail_pressure() {
         g.gas[i][k] *= 250.0;
     }
     g.apply_actuator(&act, true, 1.0 / 60.0);
-    assert_eq!(g.species_at(5, 5, Species::DieselMist), 0.0, "przeciwciśnienie > 200 bar blokuje wtrysk");
+    assert_eq!(g.species_at(5, 5, Species::DieselMist), 0.0, "back pressure > 200 bar blocks injection");
 }
 
 #[test]
@@ -2100,9 +2100,9 @@ fn spark_plug_ignites_a_stoichiometric_gasoline_charge() {
         g.step_pressure(1.0 / 60.0);
     }
     let fuel1: f64 = g.gas.iter().map(|gs| gs[Species::Gasoline as usize] as f64).sum();
-    assert!(fuel1 < 0.1 * fuel0, "płomień od iskry powinien spalić mieszankę: zostało {:.1}%", 100.0 * fuel1 / fuel0);
+    assert!(fuel1 < 0.1 * fuel0, "the flame from the spark should burn the mixture: {:.1}% left", 100.0 * fuel1 / fuel0);
     let p = g.absolute_pressure_at(8, 8);
-    assert!(p > 3.0 * 101_325.0, "spalenie w zamkniętej komorze podnosi ciśnienie: {p} Pa");
+    assert!(p > 3.0 * 101_325.0, "combustion in a closed chamber raises the pressure: {p} Pa");
 }
 
 #[test]
@@ -2119,10 +2119,10 @@ fn spark_needs_a_rising_edge_not_a_steady_signal() {
     });
     g.step_automation(1.0 / 60.0);
     let t1 = g.temperature_at(4, 5);
-    assert!(t1 >= 1499.0, "pierwszy tick sygnału = iskra (T = {t1})");
+    assert!(t1 >= 1499.0, "first tick of the signal = spark (T = {t1})");
     g.set_temperature(4, 5, 300.0);
     g.step_automation(1.0 / 60.0);
-    assert!(g.temperature_at(4, 5) < 301.0, "trwający sygnał nie powinien iskrzyć co tick");
+    assert!(g.temperature_at(4, 5) < 301.0, "a sustained signal should not spark every tick");
 }
 
 #[test]
@@ -4355,18 +4355,18 @@ fn gas_combustion_changes_mole_count_by_true_stoichiometry() {
             thermal::react_gas_cell(&mut g, &mut t, &mut ign, 1.0 / 60.0);
         }
         let fuel_mol1 = g[fuel as usize] as f64 / species::props(fuel).molar_mass;
-        assert!(fuel_mol1 < 1e-3 * fuel_mol0, "{fuel:?}: paliwo nie spłonęło ({fuel_mol1} z {fuel_mol0} mol/m³)");
+        assert!(fuel_mol1 < 1e-3 * fuel_mol0, "{fuel:?}: the fuel did not burn ({fuel_mol1} of {fuel_mol0} mol/m³)");
         let (n1, m1, el1) = (species::molar_concentration(&g), species::total_density(&g), element_moles(&g));
         let expected = delta_moles_per_mol_fuel(fuel) * (fuel_mol0 - fuel_mol1);
-        assert!(((n1 - n0) - expected).abs() < 0.01 * expected, "{fuel:?}: przyrost moli {} mol/m³, ze stechiometrii {expected}", n1 - n0);
-        assert!((m1 - m0).abs() < 1e-5 * m0, "{fuel:?}: masa {m0} → {m1}");
+        assert!(((n1 - n0) - expected).abs() < 0.01 * expected, "{fuel:?}: mole increase {} mol/m³, from stoichiometry {expected}", n1 - n0);
+        assert!((m1 - m0).abs() < 1e-5 * m0, "{fuel:?}: mass {m0} → {m1}");
         for (k, name) in ["C", "H", "O", "N"].iter().enumerate() {
             assert!((el1[k] - el0[k]).abs() <= 5e-3 * el0[k].max(1e-9), "{fuel:?}: atomy {name} {} → {}", el0[k], el1[k]);
         }
         // The mean molar mass falls (heavier fuel and O₂ molecules make more lighter
         // ones), and the pressure at the same T grows exactly like the number of moles.
         let (mm0, mm1) = (m0 / n0, species::mean_molar_mass(&g));
-        assert!(mm1 < mm0, "{fuel:?}: masa molowa {mm0} → {mm1}");
+        assert!(mm1 < mm0, "{fuel:?}: molar mass {mm0} → {mm1}");
         let g0 = stoich_mixture(fuel, 1.5 * o2_per_kg, 101_325.0, 1200.0);
         let ratio = species::pressure(&g, 1500.0) / species::pressure(&g0, 1500.0);
         assert!((ratio - n1 / n0).abs() < 1e-6, "{fuel:?}: p₁/p₀ = {ratio}, n₁/n₀ = {}", n1 / n0);
@@ -4416,12 +4416,12 @@ fn combustion_in_a_closed_vessel_conserves_elements_and_adds_moles() {
     }
     let fuel1 = grid_species_kg(&g, Species::Gasoline);
     let (m1, n1, el1) = grid_gas_totals(&g);
-    assert!(fuel1 < 0.5 * fuel0, "płomień powinien przejść przez naczynie: paliwo {fuel0} → {fuel1} kg");
+    assert!(fuel1 < 0.5 * fuel0, "the flame should cross the vessel: fuel {fuel0} → {fuel1} kg");
     let burned_mol = (fuel0 - fuel1) / species::props(Species::Gasoline).molar_mass;
     let expected = 3.5 * burned_mol;
     println!("moles {n0:.5} → {n1:.5} (Δ {:.5}, stoich {expected:.5}), mass {m0:.6} → {m1:.6}", n1 - n0);
-    assert!(((n1 - n0) - expected).abs() < 0.02 * expected, "przyrost moli {} vs stechiometria {expected}", n1 - n0);
-    assert!((m1 - m0).abs() < 1e-4 * m0, "masa gazu w zamkniętym naczyniu: {m0} → {m1}");
+    assert!(((n1 - n0) - expected).abs() < 0.02 * expected, "mole increase {} vs stoichiometry {expected}", n1 - n0);
+    assert!((m1 - m0).abs() < 1e-4 * m0, "gas mass in the closed vessel: {m0} → {m1}");
     for (k, name) in ["C", "H", "O", "N"].iter().enumerate() {
         assert!((el1[k] - el0[k]).abs() <= 2e-3 * el0[k], "atomy {name}: {} → {}", el0[k], el1[k]);
     }
@@ -4429,7 +4429,7 @@ fn combustion_in_a_closed_vessel_conserves_elements_and_adds_moles() {
     let co2 = grid_species_kg(&g, Species::CO2) / species::props(Species::CO2).molar_mass;
     let h2o = grid_species_kg(&g, Species::H2O) / species::props(Species::H2O).molar_mass;
     let soot = grid_species_kg(&g, Species::Soot) / species::props(Species::Soot).molar_mass;
-    assert!(((co2 + soot) / h2o - 8.0 / 9.0).abs() < 0.01, "C : H₂O w spalinach {:.4}, oczekiwane {:.4}", (co2 + soot) / h2o, 8.0 / 9.0);
+    assert!(((co2 + soot) / h2o - 8.0 / 9.0).abs() < 0.01, "C : H₂O in the exhaust {:.4}, expected {:.4}", (co2 + soot) / h2o, 8.0 / 9.0);
 }
 
 #[test]
@@ -4470,13 +4470,13 @@ fn exhaust_accumulates_in_a_sealed_room_until_oxygen_runs_out() {
         println!("cycle {cycle}: burned {:.1}% of the dose, O2 {:.2}% of start, moles {n:.5} (expected {expected_n:.5})", 100.0 * last_burned_frac, 100.0 * o2 / o2_kg);
         assert!((n - expected_n).abs() < 2e-3 * expected_n, "cykl {cycle}: mole {n} vs bilans {expected_n}");
         // (Tolerance 1e-5: f32 transport rounding once nothing burns any more.)
-        assert!(co2 >= co2_prev * (1.0 - 1e-5) && h2o >= h2o_prev * (1.0 - 1e-5) && o2 <= o2_prev * (1.0 + 1e-5) + 1e-12, "cykl {cycle}: spaliny powinny narastać, a tlen maleć");
+        assert!(co2 >= co2_prev * (1.0 - 1e-5) && h2o >= h2o_prev * (1.0 - 1e-5) && o2 <= o2_prev * (1.0 + 1e-5) + 1e-12, "cycle {cycle}: exhaust should grow and oxygen fall");
         let o2_min = interior.iter().map(|&i| g.gas[i][Species::O2 as usize]).fold(f32::MAX, f32::min);
         assert!(o2_min >= 0.0, "cykl {cycle}: ujemny tlen {o2_min}");
         (co2_prev, h2o_prev, o2_prev) = (co2, h2o, o2);
     }
-    assert!(o2_prev < 0.05 * o2_kg, "tlen powinien się wyczerpać: zostało {:.1}%", 100.0 * o2_prev / o2_kg);
-    assert!(last_burned_frac < 0.1, "bez tlenu nowa porcja nie powinna się palić: spłonęło {:.1}%", 100.0 * last_burned_frac);
+    assert!(o2_prev < 0.05 * o2_kg, "oxygen should run out: {:.1}% left", 100.0 * o2_prev / o2_kg);
+    assert!(last_burned_frac < 0.1, "without oxygen a new portion should not burn: {:.1}% burnt", 100.0 * last_burned_frac);
 }
 
 #[test]
@@ -4491,17 +4491,17 @@ fn gunpowder_detonation_releases_gas_of_the_stated_composition() {
     let (co2_0, n2_0) = (grid_species_kg(&g, Species::CO2), grid_species_kg(&g, Species::N2));
     g.set_temperature(8, 8, properties(Material::Gunpowder).ignition_temperature + 50.0);
     g.step_combustion(1.0 / 60.0);
-    assert_eq!(g.material[i], Material::Ash, "proch powinien wybuchnąć");
+    assert_eq!(g.material[i], Material::Ash, "the gunpowder should explode");
     let (m1, n1, _) = grid_gas_totals(&g);
     let gas_kg = 0.43 * powder_kg;
     let expected_mol = gas_kg * (0.6 / species::props(Species::CO2).molar_mass + 0.4 / species::props(Species::N2).molar_mass);
-    assert!(((m1 - m0) - gas_kg).abs() < 1e-3 * gas_kg, "masa gazu z detonacji {} kg, oczekiwane {gas_kg}", m1 - m0);
-    assert!(((n1 - n0) - expected_mol).abs() < 1e-3 * expected_mol, "mole gazu z detonacji {}, oczekiwane {expected_mol}", n1 - n0);
+    assert!(((m1 - m0) - gas_kg).abs() < 1e-3 * gas_kg, "detonation gas mass {} kg, expected {gas_kg}", m1 - m0);
+    assert!(((n1 - n0) - expected_mol).abs() < 1e-3 * expected_mol, "detonation gas moles {}, expected {expected_mol}", n1 - n0);
     let (dco2, dn2) = (grid_species_kg(&g, Species::CO2) - co2_0, grid_species_kg(&g, Species::N2) - n2_0);
-    assert!((dco2 / (dco2 + dn2) - 0.6).abs() < 1e-3, "udział CO₂ w gazach detonacji {}", dco2 / (dco2 + dn2));
+    assert!((dco2 / (dco2 + dn2) - 0.6).abs() < 1e-3, "CO₂ share in the detonation gases {}", dco2 / (dco2 + dn2));
     // Lighter N₂ and heavier CO₂: the mean molar mass of the detonation gases ~36 g/mol.
     let m_det = gas_kg / expected_mol;
-    assert!((m_det - 0.0357).abs() < 0.001, "masa molowa gazów detonacji {m_det}");
+    assert!((m_det - 0.0357).abs() < 0.001, "molar mass of the detonation gases {m_det}");
 }
 
 #[test]
@@ -4544,12 +4544,12 @@ fn wood_fire_in_a_sealed_room_conserves_mass_and_dies_out_for_lack_of_oxygen() {
     }
     let (m1, _, _) = grid_gas_totals(&g);
     println!("wood burned {burned:.6} kg (last 5 s {burned_late:.2e}), gas mass {m0:.6} → {m1:.6} kg");
-    assert!(burned > 1e-4, "drewno powinno się zapalić: {burned} kg");
-    assert!(((m1 - m0) - burned).abs() < 0.02 * burned, "przyrost masy gazu {} kg vs spalone paliwo {burned} kg", m1 - m0);
-    assert!(burned_late < 1e-3 * burned, "ogień powinien zgasnąć z braku tlenu: w ostatnich 5 s spłonęło {burned_late} kg");
+    assert!(burned > 1e-4, "the wood should ignite: {burned} kg");
+    assert!(((m1 - m0) - burned).abs() < 0.02 * burned, "gas mass increase {} kg vs burnt fuel {burned} kg", m1 - m0);
+    assert!(burned_late < 1e-3 * burned, "the fire should go out for lack of oxygen: {burned_late} kg burnt in the last 5 s");
     let o2 = grid_species_kg(&g, Species::O2) / m1;
     let o2_frac0 = species::AIR_MASS_FRACTION_O2;
-    assert!(o2 > 0.5 * o2_frac0 && o2 < 0.95 * o2_frac0, "udział O₂ po zgaśnięciu {o2:.4} (otoczenie {o2_frac0:.4})");
+    assert!(o2 > 0.5 * o2_frac0 && o2 < 0.95 * o2_frac0, "O₂ share after extinction {o2:.4} (ambient {o2_frac0:.4})");
 }
 
 /// Diagnostics (a free play symptom: the fire cloud "curls up", swells, then
@@ -4691,14 +4691,14 @@ fn sealed_world_keeps_every_atom_through_a_gas_fire() {
     }
     let l1 = g.matter_ledger();
     let burned = grid_species_kg(&g, Species::CO2) > 1e-6;
-    assert!(burned, "obłok powinien się zapalić");
-    assert!(l1.gas_mol > l0.gas_mol, "spalanie benzyny dodaje moli: {} → {}", l0.gas_mol, l1.gas_mol);
+    assert!(burned, "the cloud should ignite");
+    assert!(l1.gas_mol > l0.gas_mol, "gasoline combustion adds moles: {} → {}", l0.gas_mol, l1.gas_mol);
     // Mass: exactly (f32 rounding); atoms: up to the precision of the combustion
     // stoichiometry coefficients (as in the closed vessel test).
     let mass_drift = (l1.gas_kg - l0.gas_kg).abs() / l0.gas_kg;
-    assert!(mass_drift < 1e-5, "masa w szczelnym świecie: dryf {mass_drift:.2e} ({l0:?} → {l1:?})");
+    assert!(mass_drift < 1e-5, "mass in the sealed world: drift {mass_drift:.2e} ({l0:?} → {l1:?})");
     let drift = ledger_drift(&l0, &l1);
-    assert!(drift < 2e-3, "atomy w szczelnym świecie: dryf {drift:.2e} ({l0:?} → {l1:?})");
+    assert!(drift < 2e-3, "atoms in the sealed world: drift {drift:.2e} ({l0:?} → {l1:?})");
 }
 
 #[test]
@@ -4734,12 +4734,12 @@ fn open_world_flame_keeps_gas_pressure_consistent_with_the_solver() {
         }
     }
     println!("max |p_eos/p_solved − 1| = {worst:.3}, cell-ticks off by > 20%: {off}, T_min {t_min:.1} K");
-    assert!(grid_species_kg(&g, Species::CO2) > 1e-4, "drewno powinno płonąć");
+    assert!(grid_species_kg(&g, Species::CO2) > 1e-4, "the wood should burn");
     // (Before the fix: 97% and ~2200 cell-ticks; combustion heat added at constant
     // volume in the same step still gives ~60% in single flame cells.)
-    assert!(worst < 0.8, "ciśnienie gazu po transporcie odbiega od solvera o {:.0}%", worst * 100.0);
-    assert!(off < 1500, "zbyt wiele komórek z ciśnieniem niezgodnym z solverem: {off}");
-    assert!(t_min > 250.0, "gaz wychłodzony poniżej otoczenia (próżnia za kieszenią): {t_min:.0} K");
+    assert!(worst < 0.8, "gas pressure after transport differs from the solver by {:.0}%", worst * 100.0);
+    assert!(off < 1500, "too many cells with pressure inconsistent with the solver: {off}");
+    assert!(t_min > 250.0, "gas cooled below ambient (vacuum behind the pocket): {t_min:.0} K");
 }
 
 #[test]
@@ -4757,9 +4757,9 @@ fn falling_body_moves_air_aside_without_creating_any() {
     for _ in 0..240 {
         g.step(1.0 / 60.0);
     }
-    assert_eq!(g.falling_body_count(), 0, "bryła powinna spaść i spocząć");
+    assert_eq!(g.falling_body_count(), 0, "the body should fall and come to rest");
     let drift = ledger_drift(&l0, &g.matter_ledger());
-    assert!(drift < 1e-5, "spadająca bryła zmieniła ilość powietrza: dryf {drift:.2e}");
+    assert!(drift < 1e-5, "the falling body changed the amount of air: drift {drift:.2e}");
 }
 
 #[test]
@@ -4773,15 +4773,15 @@ fn opening_a_valve_never_creates_gas() {
     let l0 = g.matter_ledger();
     g.open_valve_cell(i, Material::ValveOpen);
     g.close_valve_cell(i, Material::Valve);
-    assert!(ledger_drift(&l0, &g.matter_ledger()) < 1e-7, "otwarcie zaworu z kieszenią zmieniło ilość gazu");
+    assert!(ledger_drift(&l0, &g.matter_ledger()) < 1e-7, "opening the valve with a pocket changed the amount of gas");
     // An emptied pocket: gas from the neighbours, up to their density (no vacuum).
     g.gas[i] = species::NO_GAS;
     let l1 = g.matter_ledger();
     g.open_valve_cell(i, Material::ValveOpen);
     let rho = g.cell_gas_density(i);
-    assert!(rho > 0.5 * species::air_density(g.ambient_pressure_row(6), 293.15), "pusty zawór po otwarciu: {rho} kg/m³");
+    assert!(rho > 0.5 * species::air_density(g.ambient_pressure_row(6), 293.15), "empty valve after opening: {rho} kg/m³");
     let drift = ledger_drift(&l1, &g.matter_ledger());
-    assert!(drift < 1e-6, "otwarcie pustego zaworu stworzyło gaz: dryf {drift:.2e}");
+    assert!(drift < 1e-6, "opening an empty valve created gas: drift {drift:.2e}");
 }
 
 #[test]

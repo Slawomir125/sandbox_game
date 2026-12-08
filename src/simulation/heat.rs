@@ -83,6 +83,6 @@ mod tests {
     #[test]
     fn combustion_heating_uses_the_real_energy_delta_below_the_cap() {
         let t = apply_combustion_heating(293.15, 10.0, DEFAULT_FLAME_TARGET_TEMP_K);
-        assert!((t - 303.15).abs() < 1e-3, "poniżej progu powinno dodać dokładnie podane ΔT, wyszło {t}");
+        assert!((t - 303.15).abs() < 1e-3, "below the threshold it should add exactly the given ΔT, got {t}");
     }
 }

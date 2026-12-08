@@ -266,8 +266,8 @@ fn flywheel_on_bearing(g: &mut Grid, cx: f32) -> (usize, usize) {
             }
         }
     }
-    let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("koło zamachowe");
-    let crank_joint = g.add_revolute_joint(None, flywheel, (cx, CY), None, CRANK_LOAD_NM).expect("łożysko wału");
+    let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("flywheel");
+    let crank_joint = g.add_revolute_joint(None, flywheel, (cx, CY), None, CRANK_LOAD_NM).expect("shaft bearing");
     (flywheel, crank_joint)
 }
 
@@ -288,9 +288,9 @@ fn cylinder_bodies(g: &mut Grid, cx: f32, bx0: usize, crank_deg: f32, _tdc_pin_y
     let piston_pin_y = pin.1 - (ROD_L * ROD_L - (pin.0 - cx).powi(2)).sqrt();
     let piston = g
         .spawn_rotating_body(bx0 as f32, piston_pin_y - 1.5, piston_cells)
-        .expect("tłok");
-    g.add_prismatic_joint(None, piston, (cx, piston_pin_y), (0.0, 1.0), None, 300.0).expect("prowadnica tłoka");
-    g.add_distance_joint(Some(flywheel), pin, piston, (cx, piston_pin_y)).expect("korbowód");
+        .expect("piston");
+    g.add_prismatic_joint(None, piston, (cx, piston_pin_y), (0.0, 1.0), None, 300.0).expect("piston guide");
+    g.add_distance_joint(Some(flywheel), pin, piston, (cx, piston_pin_y)).expect("connecting rod");
 
     CylinderParts { flywheel, piston, crank_joint }
 }
@@ -360,7 +360,7 @@ pub fn engine_inline4() -> EngineScene {
     let layout = [(-45isize, 0.0f32, 0.0f32), (-15, 180.0, 540.0), (15, 180.0, 180.0), (45, 0.0, 360.0)];
     let parts: Vec<CylinderParts> = layout.iter().map(|&(dx, crank, cycle)| build_cylinder(&mut g, dx, crank, cycle, Ignition::Spark)).collect();
     for w in parts.windows(2) {
-        g.add_gear_joint(w[0].flywheel, w[1].flywheel, 1.0).expect("łańcuch wału");
+        g.add_gear_joint(w[0].flywheel, w[1].flywheel, 1.0).expect("shaft chain");
     }
     let starter_rule = add_starter(&mut g, parts[0].flywheel, parts[0].crank_joint, 60_000.0);
     EngineScene { grid: g, flywheel: parts[0].flywheel, piston: parts[0].piston, crank_joint: parts[0].crank_joint, starter_rule, camera: (0, 80) }
@@ -382,8 +382,8 @@ pub fn engine_with_clutch() -> EngineScene {
             }
         }
     }
-    let machine = g.spawn_rotating_body(0.0, 0.0, cells).expect("koło robocze");
-    g.add_revolute_joint(None, machine, (mx as f32, my as f32), None, 400.0).expect("oś maszyny");
+    let machine = g.spawn_rotating_body(0.0, 0.0, cells).expect("work wheel");
+    g.add_revolute_joint(None, machine, (mx as f32, my as f32), None, 400.0).expect("machine axle");
     let ratio = g.body_radius_cells(sc.flywheel) / g.body_radius_cells(machine);
     let belt = g.add_gear_joint(sc.flywheel, machine, ratio).expect("pasek");
     g.set_joint_engaged(belt, false);
@@ -445,7 +445,7 @@ fn gear_body(g: &mut Grid, cx: i32, cy: i32, r: i32, material: Material) -> usiz
             }
         }
     }
-    g.spawn_rotating_body(0.0, 0.0, cells).expect("koło zębate")
+    g.spawn_rotating_body(0.0, 0.0, cells).expect("gear")
 }
 
 fn block_body(g: &mut Grid, x0: i32, y0: i32, w: i32, h: i32, material: Material) -> usize {
@@ -455,7 +455,7 @@ fn block_body(g: &mut Grid, x0: i32, y0: i32, w: i32, h: i32, material: Material
             cells.push(RotatingBodyCellSpec { dx: x0 + dx, dy: y0 + dy, material, temperature: 293.15, fuel_fraction: 0.0 });
         }
     }
-    g.spawn_rotating_body(0.0, 0.0, cells).expect("bryła")
+    g.spawn_rotating_body(0.0, 0.0, cells).expect("body")
 }
 
 /// Mechanisms demo (player parts only): motor → small gear → large one
@@ -469,10 +469,10 @@ pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
     // Gear train: driving R=6 and large R=14, meshed.
     let small = gear_body(&mut g, 40, 60, 6, Material::Iron);
     let big = gear_body(&mut g, 40 + 6 + 14 + 2, 60, 14, Material::Copper);
-    let pin_small = g.add_revolute_joint(None, small, (40.0, 60.0), None, 5.0).expect("oś");
-    g.add_revolute_joint(None, big, (62.0, 60.0), None, 20.0).expect("oś");
+    let pin_small = g.add_revolute_joint(None, small, (40.0, 60.0), None, 5.0).expect("axle");
+    g.add_revolute_joint(None, big, (62.0, 60.0), None, 20.0).expect("axle");
     let ratio = -g.body_radius_cells(small) / g.body_radius_cells(big);
-    g.add_gear_joint(small, big, ratio).expect("zębatki");
+    g.add_gear_joint(small, big, ratio).expect("gears");
     // Drive motor: permanently on via a rule (time > 0).
     g.add_automation_rule(rule(
         Sensor::Time,
@@ -483,7 +483,7 @@ pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
     ));
     // Belt: large gear → pulley R=5 far to the right, through a clutch.
     let pulley = gear_body(&mut g, 140, 60, 5, Material::Aluminium);
-    g.add_revolute_joint(None, pulley, (140.0, 60.0), None, 2.0).expect("oś");
+    g.add_revolute_joint(None, pulley, (140.0, 60.0), None, 2.0).expect("axle");
     let belt_ratio = g.body_radius_cells(big) / g.body_radius_cells(pulley);
     let belt = g.add_gear_joint(big, pulley, belt_ratio).expect("pasek");
     g.set_joint_engaged(belt, false);
@@ -491,13 +491,13 @@ pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
     // Lift: pinion R=6 with a motor, a vertical rack on a guide with a weight;
     // limited torque, so it stops and holds when the rack reaches the end stop.
     let jack = gear_body(&mut g, 190, 90, 6, Material::Iron);
-    let jack_pin = g.add_revolute_joint(None, jack, (190.0, 90.0), None, 50.0).expect("oś");
+    let jack_pin = g.add_revolute_joint(None, jack, (190.0, 90.0), None, 50.0).expect("axle");
     let rack = block_body(&mut g, 198, 60, 3, 50, Material::Iron);
     let (rx, ry, _, _) = g.body_kinematics(rack).unwrap();
     g.add_prismatic_joint(None, rack, (rx, ry), (0.0, 1.0), Some((-0.8, 0.4)), 50.0).expect("prowadnica");
     g.add_rack_joint(jack, rack, (0.0, 1.0), (197.0, 90.0)).expect("listwa");
     let load = block_body(&mut g, 194, 56, 11, 4, Material::Iron);
-    g.add_weld_joint(Some(rack), load).expect("ciężar");
+    g.add_weld_joint(Some(rack), load).expect("weight");
     g.add_automation_rule(rule(
         Sensor::Time,
         ThresholdMode::ActivateAbove,
@@ -510,7 +510,7 @@ pub fn mechanisms_demo() -> (Grid, (isize, isize)) {
         g.set_material(x, 20, steel);
     }
     let bob = block_body(&mut g, 100, 44, 6, 6, Material::Iron);
-    g.add_spring_joint(None, (103.0, 21.0), bob, (102.5, 44.0), 3000.0, 30.0).expect("sprężyna");
+    g.add_spring_joint(None, (103.0, 21.0), bob, (102.5, 44.0), 3000.0, 30.0).expect("spring");
     // The floor under everything already exists (empty_world); axle brackets for show.
     for (x, y) in [(40, 60), (62, 60), (140, 60), (190, 90)] {
         for yy in y + 2..h - 1 {
@@ -672,9 +672,9 @@ fn horizontal_cylinder(g: &mut Grid, fly: usize, right: bool, pin: (f32, f32), p
         }
     }
     let left_x = if right { px - 2.5 } else { px - 1.5 };
-    let piston = g.spawn_rotating_body(left_x, y0 as f32, cells).expect("tłok poziomy");
+    let piston = g.spawn_rotating_body(left_x, y0 as f32, cells).expect("horizontal piston");
     g.add_prismatic_joint(None, piston, (px, pin_y), (1.0, 0.0), None, 300.0).expect("prowadnica");
-    g.add_distance_joint(Some(fly), pin, piston, (px, pin_y)).expect("korbowód");
+    g.add_distance_joint(Some(fly), pin, piston, (px, pin_y)).expect("connecting rod");
     let angle = Sensor::BodyAngle { body: fly, period_deg: 720.0 };
     let governor = Some(Gate { sensor: Sensor::BodyRpm { body: fly }, threshold: MAX_RPM, mode: ThresholdMode::ActivateBelow });
     let valve_x = mx(head_x0);
@@ -763,7 +763,7 @@ pub fn windmill_demo() -> (Grid, (isize, isize)) {
     }
     let rotor = g.spawn_rotating_body(0.0, 0.0, cells).expect("wirnik");
     let (ox, oy, _, _) = g.body_kinematics(rotor).unwrap();
-    g.add_revolute_joint(None, rotor, (ox, oy), None, 0.3).expect("oś wirnika");
+    g.add_revolute_joint(None, rotor, (ox, oy), None, 0.3).expect("rotor axle");
     // Duct with fans directing the wind at the lower blades.
     let (cy0, cy1) = (rcy as usize + 2, rcy as usize + 16);
     rect(&mut g, 80, cy0 - 1, 101, cy0 - 1, steel);
@@ -779,7 +779,7 @@ pub fn windmill_demo() -> (Grid, (isize, isize)) {
     ));
     // Work wheel behind the belt.
     let pulley = gear_body(&mut g, 200, 58, 5, Material::Aluminium);
-    g.add_revolute_joint(None, pulley, (200.0, 58.0), None, 0.05).expect("oś");
+    g.add_revolute_joint(None, pulley, (200.0, 58.0), None, 0.05).expect("axle");
     g.add_gear_joint(rotor, pulley, 4.0).expect("pasek");
     (g, (0, 0))
 }
@@ -830,9 +830,9 @@ pub fn water_wheel_demo() -> (Grid, (isize, isize)) {
             t += 0.5;
         }
     }
-    let wheel = g.spawn_rotating_body(0.0, 0.0, cells).expect("koło");
+    let wheel = g.spawn_rotating_body(0.0, 0.0, cells).expect("wheel");
     let (ox, oy, _, _) = g.body_kinematics(wheel).unwrap();
-    g.add_revolute_joint(None, wheel, (ox, oy), None, 0.3).expect("oś koła");
+    g.add_revolute_joint(None, wheel, (ox, oy), None, 0.3).expect("wheel axle");
     // Upper tank x 10..90, y 10..50, outlet at the bottom of the right wall.
     rect(&mut g, 10, 50, 90, 50, steel);
     rect(&mut g, 10, 10, 10, 50, steel);
@@ -925,13 +925,13 @@ pub fn water_pump_demo() -> (Grid, (isize, isize)) {
         }
     }
     let crank = g.spawn_rotating_body(0.0, 0.0, cells).expect("korba");
-    let crank_joint = g.add_revolute_joint(None, crank, (cx, cy), None, 50.0).expect("łożysko");
+    let crank_joint = g.add_revolute_joint(None, crank, (cx, cy), None, 50.0).expect("bearing");
     // Piston 20×4 (cells 90..109), gudgeon pin at the crank's bottom position.
     let pin = (cx, cy + r_crank);
     let piston_y = pin.1 + rod;
     let piston = block_body(&mut g, 90, piston_y as i32 - 2, 20, 4, Material::Iron);
     g.add_prismatic_joint(None, piston, (cx, piston_y), (0.0, 1.0), None, 50.0).expect("prowadnica");
-    g.add_distance_joint(Some(crank), pin, piston, (cx, piston_y)).expect("korbowód");
+    g.add_distance_joint(Some(crank), pin, piston, (cx, piston_y)).expect("connecting rod");
     // Cylinder with chamber: walls x 87..89 and 110..112, bottom y = 150.
     rect(&mut g, 87, 60, 89, 150, steel);
     rect(&mut g, 110, 60, 112, 150, steel);
@@ -1201,7 +1201,7 @@ pub fn engine_wankel() -> EngineScene {
     // O.y ± 3, at the waist, where the chamber is at compression TDC.
     let mut plugs = Vec::new();
     for y in [oy - 3, oy + 3] {
-        let x = (ox..ox + WK_R as i32).find(|&x| g.material_at(x as usize, y as usize) == steel).expect("ściana obudowy");
+        let x = (ox..ox + WK_R as i32).find(|&x| g.material_at(x as usize, y as usize) == steel).expect("housing wall");
         g.set_material(x as usize, y as usize, Material::SparkPlug);
         plugs.push((x as usize, y as usize));
     }
@@ -1229,10 +1229,10 @@ pub fn engine_wankel() -> EngineScene {
             }
         }
     }
-    let shaft = g.spawn_rotating_body(0.0, 0.0, shaft_cells).expect("wał mimośrodowy");
-    g.add_revolute_joint(None, shaft, (ox as f32, oy as f32), None, 20.0).expect("łożysko wału");
-    g.add_revolute_joint(Some(shaft), rotor, (c.0 as f32, c.1 as f32), None, 0.0).expect("łożysko wirnika");
-    g.add_gear_joint(shaft, rotor, 1.0 / 3.0).expect("przekładnia wirnika");
+    let shaft = g.spawn_rotating_body(0.0, 0.0, shaft_cells).expect("eccentric shaft");
+    g.add_revolute_joint(None, shaft, (ox as f32, oy as f32), None, 20.0).expect("shaft bearing");
+    g.add_revolute_joint(Some(shaft), rotor, (c.0 as f32, c.1 as f32), None, 0.0).expect("rotor bearing");
+    g.add_gear_joint(shaft, rotor, 1.0 / 3.0).expect("rotor gear");
 
     // Flywheel below the housing on a 1:1 chain.
     let (fx, fy) = (ox as f32, 206.0f32);
@@ -1245,9 +1245,9 @@ pub fn engine_wankel() -> EngineScene {
             }
         }
     }
-    let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("koło zamachowe");
-    let crank_joint = g.add_revolute_joint(None, flywheel, (fx, fy), None, CRANK_LOAD_NM).expect("łożysko koła");
-    g.add_gear_joint(shaft, flywheel, 1.0).expect("łańcuch");
+    let flywheel = g.spawn_rotating_body(0.0, 0.0, fly_cells).expect("flywheel");
+    let crank_joint = g.add_revolute_joint(None, flywheel, (fx, fy), None, CRANK_LOAD_NM).expect("wheel bearing");
+    g.add_gear_joint(shaft, flywheel, 1.0).expect("chain");
 
     let starter_rule = add_starter(&mut g, flywheel, crank_joint, 40_000.0);
     // ECU: compression TDC at shaft angle 270° (the eccentric and the rotor flank

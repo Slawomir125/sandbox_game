@@ -2533,7 +2533,7 @@ mod tests {
                 app.step_frame(dt);
                 real += dt;
                 let sim = app.grid.sim_time_s - t0;
-                assert!(sim <= real * speed as f64 + SIM_DT + 1e-9, "speed {speed}: symulacja {sim:.4} s wyprzedziła zegar {real:.4} s");
+                assert!(sim <= real * speed as f64 + SIM_DT + 1e-9, "speed {speed}: simulation {sim:.4} s got ahead of the clock {real:.4} s");
             }
             let sim = app.grid.sim_time_s - t0;
             // A light scene keeps up (except for 120 ms frames, of which at most a few
