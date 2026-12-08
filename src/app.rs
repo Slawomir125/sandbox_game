@@ -38,7 +38,24 @@ const SPARK_TEMPERATURE: f32 = 1400.0;
 const BLAST_RADIUS_CELLS: isize = 6;
 const BLAST_ENERGY_J: f32 = 1.0e6;
 const PROBE_HISTORY: usize = 240;
-const SCENE_DIR: &str = "scenes";
+
+/// Saves live in `./scenes` if that folder exists (dev checkout, portable copy),
+/// otherwise in the per-user data folder so the game works from any launcher.
+fn scene_dir() -> std::path::PathBuf {
+    let local = std::path::PathBuf::from("scenes");
+    if local.is_dir() {
+        return local;
+    }
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
+    };
+    base.map_or(local, |b| b.join("sandbox_game").join("scenes"))
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Tab {
@@ -467,12 +484,12 @@ impl App {
     }
 
     fn slot_path(name: &str) -> std::path::PathBuf {
-        std::path::Path::new(SCENE_DIR).join(format!("{name}.sbx"))
+        scene_dir().join(format!("{name}.sbx"))
     }
 
     pub(crate) fn save_to(&mut self, name: &str) {
         let path = Self::slot_path(name);
-        let res = std::fs::create_dir_all(SCENE_DIR).and_then(|_| self.grid.save_scene_file(&path, self.cam));
+        let res = std::fs::create_dir_all(scene_dir()).and_then(|_| self.grid.save_scene_file(&path, self.cam));
         match res {
             Ok(()) => self.say(format!("Saved {}", path.display())),
             Err(e) => self.warn(format!("Save failed: {e}")),
@@ -1292,7 +1309,7 @@ impl App {
     }
 
     fn refresh_scene_files(&mut self) {
-        let mut files: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(SCENE_DIR)
+        let mut files: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(scene_dir())
             .map(|rd| {
                 rd.filter_map(|e| e.ok())
                     .filter_map(|e| {
